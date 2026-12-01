@@ -6,6 +6,15 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- `jsonwebtoken` 11 to 12 (the Vertex AI service-account assertion), which
+  moves `curve25519-dalek` to 5.1.0 for RUSTSEC-2026-0620 (wrong results in
+  its AVX-512 backend). LUMEN builds on stable Rust and signs with RS256
+  only, so it was not affected, but the `audit · deny` CI job failed on it.
+  The upgrade also brings `rsa` 0.10 and `crypto-bigint` 0.7, so the
+  RUSTSEC-2023-0071 and RUSTSEC-2026-0387 exceptions are removed.
+
 ### Added
 
 - **Image generation, a fifth capability** ([ADR 024](docs/adr/024-image-generation-capability.md)).
