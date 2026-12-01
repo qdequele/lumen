@@ -254,14 +254,6 @@ async fn the_registry_builds_each_kind_on_its_own_endpoint() {
             Some("b64_json"),
         ),
         (ProviderKind::Openrouter, "/api/v1", "/api/v1/images", None),
-        // Gemini: the configured base is the API root; the gateway adds the
-        // compatibility prefix.
-        (
-            ProviderKind::Google,
-            "",
-            "/v1beta/openai/images/generations",
-            Some("b64_json"),
-        ),
     ] {
         let mock = mock_at(endpoint, json!({ "data": [{ "b64_json": PNG_B64 }] })).await;
         let reg = registry(kind, Some(format!("{}{base_suffix}", mock.uri())));

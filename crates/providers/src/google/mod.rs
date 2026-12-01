@@ -31,6 +31,7 @@
 //! `docs/providers.md`.
 
 mod embed;
+mod image;
 mod stream;
 pub mod vertex;
 

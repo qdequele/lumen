@@ -10,15 +10,15 @@ next to chat, embeddings, rerank and decisions
 | `kind` | Models (examples) | Output | Usage reported | Billed |
 |---|---|---|---|---|
 | `openai` | `gpt-image-2.6-flare`, `gpt-image-2.6-sunburst` | png, jpeg, webp | yes (GPT image models) | per token |
-| `google` | `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image` (Nano Banana) | png | no, estimated | per image or token |
+| `google` | `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3-pro-image` (Nano Banana) | png, jpeg | yes | per image or token |
 | `xai` | `grok-imagine-image-2.0` | jpeg, png | no, estimated | per image |
 | `together` | `black-forest-labs/FLUX.2-pro`, `FLUX.2-dev`, `FLUX.2-max` | jpeg, png | no, estimated | per image |
 | `openrouter` | `openai/gpt-image-2`, `black-forest-labs/flux.2-pro` | varies | yes | per token or image |
 | `quiver` | `arrow-2`, `arrow-2-telos` | svg | yes | per token |
 | `vllm` | whatever a self-hosted OpenAI-compatible server exposes | varies | if the server reports it | free |
 
-Every kind but `quiver` speaks OpenAI's Images format upstream, so the
-request body is forwarded as is: `size`, `quality`, `background`,
+Every kind but `quiver` and `google` speaks OpenAI's Images format upstream, so
+the request body is forwarded as is: `size`, `quality`, `background`,
 `aspect_ratio`, `width`, `height` and the like reach the model unchanged.
 See [Providers](../providers.md#image-generation-by-provider-kind) for the
 per-kind notes.

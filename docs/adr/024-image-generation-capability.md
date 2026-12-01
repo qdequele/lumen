@@ -30,6 +30,20 @@ cannot ride on the OpenAI-compatible provider.
 | D8 | Virtual models, fallback chains, team and platform key pools, budgets and quotas apply as for every other capability. No request field is overridable yet, and `switch` conditions are limited to `group`, `metadata` and `input_tokens`. |
 | D9 | One attempt is given at least **120 s**, whatever `first_token_timeout_ms` says: for a non-streaming call that deadline bounds the whole generation, and its 30 s default would abandon and retry a slow image that the upstream may still bill. A larger configured value is kept; `total_timeout_ms` still caps the request. |
 
+## Amendment (2026-12-02): Gemini through its native API
+
+D10 listed `google` among the OpenAI-format hosts, through Gemini's OpenAI
+compatibility layer. In production that layer answered `404` for every
+current Gemini image model ("not supported for predict"): it only serves the
+older ones. `google` now has a native module (`google::image`) on the
+Interactions API, `POST /v1beta/interactions` with `x-goog-api-key`:
+
+- one interaction per image (`n` images are `n` concurrent calls);
+- `store = false`, so nothing is retained upstream;
+- `aspect_ratio` and `image_size` are forwarded, `output_format` becomes the
+  requested MIME type, other fields are dropped;
+- token usage is reported (thinking tokens counted as output).
+
 ## Consequences
 
 - `GET /v1/models` can list `"capabilities": ["image_generation"]`, and the
