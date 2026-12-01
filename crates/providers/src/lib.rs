@@ -21,6 +21,7 @@ pub mod decisions;
 pub mod google;
 pub mod http;
 pub mod image_fetch;
+pub mod images;
 pub mod jina;
 pub mod key_check;
 pub mod kind;
@@ -31,6 +32,7 @@ pub mod nvidia;
 pub mod ollama;
 pub mod openai;
 pub mod pinecone;
+pub mod quiver;
 pub mod registry;
 pub mod rerank;
 pub mod sse;
@@ -48,6 +50,7 @@ pub use decisions::family::FamilyDecisionProvider;
 pub use decisions::openai::OpenAiDecisionProvider;
 pub use google::vertex::VertexProvider;
 pub use google::GoogleProvider;
+pub use images::{ImageDialect, OpenAiImageProvider};
 pub use jina::JinaProvider;
 pub use key_check::KeyCheck;
 pub use kind::ProviderKind;
@@ -57,9 +60,10 @@ pub use nvidia::NvidiaProvider;
 pub use ollama::OllamaProvider;
 pub use openai::OpenAiProvider;
 pub use pinecone::PineconeProvider;
+pub use quiver::QuiverProvider;
 pub use registry::{
-    ChatRoute, DecisionRoute, EmbeddingRoute, LoadedModelSummary, ModelSpec, ProviderSet,
-    ProviderSpec, Registry, RegistryError, RerankRoute,
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec,
+    ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute,
 };
 pub use tei::TeiProvider;
 pub use together::TogetherRerankProvider;

@@ -392,6 +392,10 @@ impl HttpProber {
                 format!("{}/models", base(crate::openai::DEFAULT_BASE_URL)),
                 Auth::Bearer,
             )),
+            ProviderKind::Quiver => Some(get(
+                format!("{}/models", base(crate::quiver::DEFAULT_BASE_URL)),
+                Auth::Bearer,
+            )),
             ProviderKind::Mistral => Some(get(
                 format!("{}/models", base(crate::mistral::DEFAULT_BASE_URL)),
                 Auth::Bearer,

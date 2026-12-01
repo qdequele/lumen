@@ -24,6 +24,7 @@ pub mod chat;
 pub mod decisions;
 pub mod embed;
 pub mod error;
+pub mod image;
 pub mod media;
 pub mod provider;
 pub mod release;
@@ -48,8 +49,11 @@ pub use embed::{
 pub use error::{
     BudgetScope, ErrorBody, ErrorEnvelope, ErrorType, GatewayError, ProviderError, QuotaKind,
 };
+pub use image::{ImageData, ImageRequest, ImageResponse, ImageUsage};
 pub use media::{measure_media, MediaTypeUsage, MediaUsage};
-pub use provider::{ChatProvider, DecisionProvider, EmbeddingProvider, RerankProvider};
+pub use provider::{
+    ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, RerankProvider,
+};
 pub use release::{ReleaseDate, ReleaseDateError};
 pub use rerank::{
     RerankDocument, RerankRequest, RerankResponse, RerankResult, RerankResultDocument, RerankUsage,

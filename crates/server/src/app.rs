@@ -1,8 +1,8 @@
 //! Assembly of the axum application and its middleware stack.
 
 use crate::{
-    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, models, openapi,
-    platform_keys_admin, rerank, routes, state::AppState,
+    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, images, models,
+    openapi, platform_keys_admin, rerank, routes, state::AppState,
 };
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -91,6 +91,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/embeddings", post(embeddings::embeddings))
         .route("/v1/rerank", post(rerank::rerank_handler))
         .route("/v1/decisions", post(decisions::decisions_handler))
+        .route("/v1/images/generations", post(images::images_handler))
         // Added before the auth layer so it runs inside it: it needs the
         // `AuthedKey` extension to credit the key's bandwidth.
         .route_layer(middleware::from_fn(crate::bandwidth::count_bandwidth))

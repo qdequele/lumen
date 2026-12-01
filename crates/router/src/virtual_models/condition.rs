@@ -150,7 +150,10 @@ impl Attr {
             Self::HasTools | Self::Stream => capability == Capability::Chat,
             Self::InputTokens => matches!(
                 capability,
-                Capability::Chat | Capability::Embed | Capability::Rerank
+                Capability::Chat
+                    | Capability::Embed
+                    | Capability::Rerank
+                    | Capability::ImageGeneration
             ),
             Self::Documents => capability == Capability::Rerank,
         }

@@ -10,6 +10,7 @@ use crate::chat::{ChatChunk, ChatCompletion, ChatRequest, ChatResponse};
 use crate::decisions::{DecisionLimits, DecisionRequest, DecisionResponse};
 use crate::embed::{EmbedCompletion, EmbedRequest, EmbedResponse};
 use crate::error::{GatewayError, ProviderError};
+use crate::image::{ImageRequest, ImageResponse};
 use crate::rerank::{RerankRequest, RerankResponse};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -177,4 +178,16 @@ pub trait DecisionProvider: Send + Sync {
     fn check(&self, req: &DecisionRequest) -> Result<(), GatewayError> {
         self.limits().check(req, self.provider_name())
     }
+}
+
+/// A provider that can generate images from a prompt (ADR 024).
+#[async_trait]
+pub trait ImageProvider: Send + Sync {
+    /// Generate `req.count()` images for `req.prompt` (with `req.model`
+    /// already the upstream id); the call is aborted when `cancel` fires.
+    async fn generate_image(
+        &self,
+        req: ImageRequest,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError>;
 }

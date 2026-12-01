@@ -1,6 +1,6 @@
 # Providers
 
-LUMEN ships twenty-seven built-in provider kinds - sixteen native integrations
+LUMEN ships twenty-eight built-in provider kinds - seventeen native integrations
 (their own request/response translation, including deployment-routed `azure`,
 SigV4-signed `bedrock` and decisions-only `typesafe`) plus eleven
 **OpenAI-compatible** hosts that reuse the OpenAI path with a per-kind base
@@ -564,6 +564,90 @@ id = "mixedbread/mxbai-rerank"
 upstream_id = "mixedbread-ai/mxbai-rerank-large-v1"
 capabilities = ["rerank"]
 ```
+
+## quiver
+
+- **kind**: `quiver` · **capabilities**: image_generation (QuiverAI Arrow
+  models, SVG output). See [Image generation](images/generation.md).
+- **Auth**: `api_key_env` (e.g. `QUIVERAI_API_KEY`), bearer token. A project
+  key, not an organization admin key (those cannot run inference). Team keys
+  (BYOK) are accepted.
+- **base_url**: optional; defaults to `https://api.quiver.ai/v1`.
+- **Schema note**: the gateway calls `POST /v1/svgs/generations` and returns
+  each SVG as base64 in `b64_json` with `output_format: "svg"`. A request
+  `output_format` other than `svg` is 400 `LM-1001`.
+- **Forwarded fields**: `instructions`, `references`, `temperature`, `top_p`,
+  `presence_penalty`, `max_output_tokens`, `reasoning_effort`, `attributes`.
+  Other unknown fields (`size`, `quality`, ...) are dropped. Arrow Telos
+  rejects the three sampling fields upstream.
+- **Usage**: token-priced models report real `usage`; fixed-credit models
+  report none, so the gateway returns an `estimated` count (ADR 003).
+- **Not served**: streaming, image-to-SVG vectorization, SVG edits and
+  animations.
+
+```toml
+[[providers]]
+name = "quiver"
+kind = "quiver"
+api_key_env = "QUIVERAI_API_KEY"
+
+[[providers.models]]
+id = "quiver/arrow-2"
+upstream_id = "arrow-2"
+capabilities = ["image_generation"]
+cost_per_1m_input = 4.0
+cost_per_1m_output = 20.0
+```
+
+## Image generation by provider kind
+
+`POST /v1/images/generations` ([Image generation](images/generation.md),
+[ADR 024](adr/024-image-generation-capability.md)) is served by the kinds
+below. Declare the model with `capabilities = ["image_generation"]` in the
+provider block you already have; no second block is needed. Every kind except
+`quiver` forwards the client body unchanged and only sets `response_format`
+so the upstream answers with inline base64.
+
+| `kind` | Upstream call | `response_format` sent | Notes |
+|---|---|---|---|
+| `openai` | `POST {base_url}/images/generations` | none for `gpt-image-*` (always base64), `b64_json` for the legacy `dall-e-*` | Reports token usage. `output_format` may be `png`, `jpeg` or `webp`. |
+| `google` | `POST {base_url}/v1beta/openai/images/generations` | `b64_json` | Gemini's OpenAI compatibility layer, with the API key as a bearer token. Fields it does not know are ignored upstream. No usage. |
+| `xai` | `POST {base_url}/images/generations` | `b64_json` | Flat price per image: use `cost_per_image`. No usage. |
+| `together` | `POST {base_url}/images/generations` | `base64` | Takes `width` and `height` (or `aspect_ratio` on some models), not `size`. No usage. |
+| `openrouter` | `POST {base_url}/images` | none (base64 is the default) | Reports usage. |
+| `vllm` | `POST {base_url}/images/generations` | `b64_json` | Any self-hosted OpenAI-compatible server that serves images. |
+| `quiver` | `POST {base_url}/svgs/generations` | n/a | SVG only, see [quiver](#quiver). |
+
+Not served: `azure`, `vertex_ai`, `bedrock`, `cloudflare`, `deepinfra`,
+`fireworks`, `huggingface`. A model that declares `image_generation` on a kind
+with no implementation logs a warning at load and answers `400 LM-2002`.
+
+```toml
+[[providers]]
+name = "openai"
+kind = "openai"
+api_key_env = "OPENAI_API_KEY"
+
+[[providers.models]]
+id = "openai/gpt-image-2.6-flare"
+upstream_id = "gpt-image-2.6-flare"
+capabilities = ["image_generation"]
+cost_per_1m_input = 5.0
+cost_per_1m_output = 30.0
+
+[[providers]]
+name = "google"
+kind = "google"
+api_key_env = "GEMINI_API_KEY"
+
+[[providers.models]]
+id = "google/nano-banana-2.1"
+upstream_id = "gemini-nano-banana-2.1"
+capabilities = ["image_generation"]
+cost_per_image = 0.0336
+```
+
+Prices above are examples: check the vendor's pricing page before use.
 
 ## pinecone
 

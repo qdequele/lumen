@@ -477,7 +477,14 @@ async fn invalid_parameters_are_400_lm1001() {
 #[tokio::test]
 async fn every_capability_is_an_accepted_filter() {
     let h = spawn_admin(common::empty_registry()).await;
-    for capability in ["chat", "embed", "rerank", "decisions", "systemone"] {
+    for capability in [
+        "chat",
+        "embed",
+        "rerank",
+        "decisions",
+        "systemone",
+        "image_generation",
+    ] {
         let resp = h.usage(&format!("?capability={capability}")).await;
         assert_eq!(resp.status(), 200, "capability {capability}");
     }
@@ -549,6 +556,84 @@ async fn gateway_requests_show_up_with_their_provider() {
     // Upstream reported the usage: nothing was estimated.
     assert_eq!(openai["estimated_requests"], 0);
     assert_eq!(openai["upstream_requests"], 1);
+}
+
+/// ADR 024: an image generation is accounted like every other capability,
+/// with its own `capability` value and the upstream's token counts.
+#[tokio::test]
+async fn an_image_generation_is_logged_under_its_capability() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/svgs/generations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 1,
+            "data": [{ "svg": "<svg/>" }],
+            "usage": { "input_tokens": 11, "output_tokens": 222, "total_tokens": 233 }
+        })))
+        .mount(&upstream)
+        .await;
+    let registry = Arc::new(
+        Registry::build(
+            vec![ProviderSpec {
+                name: "quiver".to_owned(),
+                kind: ProviderKind::Quiver,
+                api_key: Some("sk-test-xxx".to_owned()),
+                base_url: Some(upstream.uri()),
+                strict: false,
+                connect_timeout_ms: None,
+                api_version: None,
+                models: vec![ModelSpec {
+                    id: "quiver/arrow-2".to_owned(),
+                    upstream_id: "arrow-2".to_owned(),
+                    capabilities: vec![Capability::ImageGeneration],
+                    modalities: vec!["text".to_owned()],
+                    release_date: None,
+                }],
+                decisions_path: None,
+                forward_unknown_fields: None,
+            }],
+            http::build_client(),
+            std::time::Duration::from_secs(300),
+        )
+        .expect("registry builds"),
+    );
+    let h = spawn_admin(registry).await;
+    let key = h.create_key().await;
+
+    let resp = h
+        .client
+        .post(format!("{}/v1/images/generations", h.base))
+        .bearer_auth(&key)
+        .json(&json!({ "model": "quiver/arrow-2", "prompt": "a fox" }))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 200);
+    h.wait_usage_rows(1).await;
+
+    let body: Value = h
+        .usage("?capability=image_generation&group_by=capability")
+        .await
+        .json()
+        .await
+        .expect("json");
+    let images = group(&body, "image_generation");
+    assert_eq!(images["requests"], 1);
+    assert_eq!(images["tokens_in"], 11);
+    assert_eq!(images["tokens_out"], 222);
+    assert_eq!(images["estimated_requests"], 0);
+
+    // The filter is real: no chat row exists.
+    let chat: Value = h
+        .usage("?capability=chat&group_by=capability")
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert!(
+        chat.to_string().find("image_generation").is_none(),
+        "{chat}"
+    );
 }
 
 // ---- Group attribution (ADR 009 §5) --------------------------------------------

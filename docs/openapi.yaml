@@ -148,7 +148,7 @@ components:
         detail: { type: string }
     Capability:
       type: string
-      enum: [chat, embed, rerank, decisions]
+      enum: [chat, embed, rerank, decisions, image_generation]
     Model:
       type: object
       required: [id, object, owned_by, capabilities, modalities, virtual]
@@ -337,6 +337,42 @@ components:
             estimated: { type: boolean, description: "True when the gateway derived `search_units` (ADR 003); absent otherwise." }
             total_tokens: { type: integer }
             tokens_estimated: { type: boolean, description: "True when the gateway derived `total_tokens` (ADR 003); absent otherwise." }
+    ImageRequest:
+      type: object
+      required: [model, prompt]
+      additionalProperties: true
+      description: Other fields (`size`, `quality`, vendor options such as Quiver's `instructions`) are forwarded when the model's provider understands them and dropped otherwise.
+      properties:
+        model: { type: string }
+        prompt: { type: string, minLength: 1, description: "What to draw. Blank is 400 `LM-1001`." }
+        n: { type: integer, minimum: 1, maximum: 16, default: 1, description: "Number of images. Outside 1 to 16 is 400 `LM-1001`; a provider may allow fewer." }
+        response_format: { type: string, enum: [b64_json], default: b64_json, description: "Images are always returned inline. `url` is 400 `LM-1001`." }
+        output_format: { type: string, description: "The image encoding wanted (`svg`, `png`, `jpeg`, `webp`). Omit it to get the model's own format; one the model cannot produce is 400 `LM-1001`." }
+        stream: { type: boolean, default: false, description: "Not served: `true` is 400 `LM-1001`." }
+    ImageResponse:
+      type: object
+      required: [created, data, usage]
+      properties:
+        created: { type: integer, description: "Unix timestamp, in seconds." }
+        data:
+          type: array
+          items: { $ref: "#/components/schemas/ImageData" }
+        output_format: { type: string, description: "What the bytes in `b64_json` are: `svg`, `png`, `jpeg` or `webp`." }
+        usage: { $ref: "#/components/schemas/ImageUsage" }
+    ImageData:
+      type: object
+      required: [b64_json]
+      properties:
+        b64_json: { type: string, description: "The image, base64-encoded. For `svg`, the base64 of the SVG markup." }
+        revised_prompt: { type: string, description: "The prompt the model used, when the upstream rewrote it." }
+    ImageUsage:
+      type: object
+      required: [input_tokens, output_tokens, total_tokens]
+      properties:
+        input_tokens: { type: integer }
+        output_tokens: { type: integer }
+        total_tokens: { type: integer }
+        estimated: { type: boolean, description: "True when the gateway estimated the counts (ADR 003); absent otherwise." }
     DecisionsTypeSafeRequest:
       type: object
       description: The TypeSafe format (also Perplexity's), detected by `state` plus an object `questions`.
@@ -830,6 +866,7 @@ components:
         cost_per_1m_cache_write: { type: number, minimum: 0, description: "USD per million input tokens written to the provider's prompt cache. Unset: `cost_per_1m_input`." }
         cost_per_1m_output: { type: number, minimum: 0 }
         cost_per_1k_searches: { type: number, minimum: 0 }
+        cost_per_image: { type: number, minimum: 0, description: "USD per generated image, for image models billed per image. Added to the token cost." }
         release_date: { type: string, format: date }
         disabled:
           type: boolean
@@ -873,7 +910,7 @@ components:
       required: [id, capability, strategy, targets]
       properties:
         id: { type: string }
-        capability: { type: string, enum: [chat, embed, rerank, decisions, systemone], description: "`systemone` is accepted on writes as an alias of `decisions`." }
+        capability: { type: string, enum: [chat, embed, rerank, decisions, image_generation, systemone], description: "`systemone` is accepted on writes as an alias of `decisions`." }
         strategy: { type: string, enum: [single, fallback, split, switch] }
         targets:
           type: array
@@ -1093,6 +1130,34 @@ paths:
                 oneOf:
                   - $ref: "#/components/schemas/DecisionsOpenAiResponse"
                   - $ref: "#/components/schemas/DecisionsTypeSafeResponse"
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "504": { $ref: "#/components/responses/Error" }
+  /v1/images/generations:
+    post:
+      summary: Generate images from a prompt (OpenAI Images shape, ADR 024)
+      operationId: generateImages
+      security: [{ virtualKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/ImageRequest" } }
+      responses:
+        "200":
+          description: One entry per generated image, inline as base64.
+          headers:
+            x-lumen-model-used: { $ref: "#/components/headers/ModelUsed" }
+            x-lumen-route: { $ref: "#/components/headers/Route" }
+            x-request-id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/ImageResponse" } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "402": { $ref: "#/components/responses/Error" }
@@ -1395,7 +1460,7 @@ paths:
         - { name: group_id, in: query, schema: { type: string } }
         - { name: model, in: query, schema: { type: string } }
         - { name: provider, in: query, schema: { type: string } }
-        - { name: capability, in: query, schema: { type: string, enum: [chat, embed, rerank, decisions, systemone] }, description: "`systemone` is accepted for rows written before the rename." }
+        - { name: capability, in: query, schema: { type: string, enum: [chat, embed, rerank, decisions, image_generation, systemone] }, description: "`systemone` is accepted for rows written before the rename." }
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
         - { name: group_by, in: query, schema: { type: string, enum: [model, model_used, provider, capability, key_id, group_id, status, total], default: model } }

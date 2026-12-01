@@ -362,7 +362,7 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 image content parts on chat (vision), /v1/embeddings (M9) and
 #                 /v1/decisions. Image input to a model without "image" is
 #                 rejected with LM-2003.
-#   cost_per_1m_input / cost_per_1m_output / cost_per_1k_searches
+#   cost_per_1m_input / cost_per_1m_output / cost_per_1k_searches / cost_per_image
 #                 optional prices (USD), the source of cost counting and hard
 #                 budgets
 #   cost_per_1m_cached_input / cost_per_1m_cache_write
@@ -635,6 +635,41 @@ api_key_env = "MXBAI_API_KEY"
 id = "mixedbread/mxbai-rerank"
 upstream_id = "mixedbread-ai/mxbai-rerank-large-v1"
 capabilities = ["rerank"]
+
+# QuiverAI: SVG image generation (Arrow models), served on
+# POST /v1/images/generations in the OpenAI Images format. Each SVG comes back
+# as base64 in `b64_json` with `output_format = "svg"` (ADR 024). Billed by
+# token: set the prices so cost and budgets work.
+# [[providers]]
+# name = "quiver"
+# kind = "quiver"
+# api_key_env = "QUIVERAI_API_KEY"
+#
+# [[providers.models]]
+# id = "quiver/arrow-2"
+# upstream_id = "arrow-2"
+# capabilities = ["image_generation"]
+# cost_per_1m_input = 4.0
+# cost_per_1m_output = 20.0
+
+# Image generation on a provider you already have: add a model with the
+# `image_generation` capability to its block. Served for openai, google
+# (Gemini image models, "Nano Banana"), xai, together, openrouter and vllm.
+# Vendors that bill per image take `cost_per_image` (USD, added to the token
+# cost). Prices below are examples: check the vendor's pricing page.
+#
+# [[providers.models]]            # under the `openai` provider
+# id = "openai/gpt-image-2.6-flare"
+# upstream_id = "gpt-image-2.6-flare"
+# capabilities = ["image_generation"]
+# cost_per_1m_input = 5.0
+# cost_per_1m_output = 30.0
+#
+# [[providers.models]]            # under the `google` provider
+# id = "google/nano-banana-2.1"
+# upstream_id = "gemini-nano-banana-2.1"
+# capabilities = ["image_generation"]
+# cost_per_image = 0.0336
 
 # Pinecone: hosted reranking. Auth is the `Api-Key` header (not a bearer token).
 # Pinecone reports real usage (rerank_units), carried through as search_units.

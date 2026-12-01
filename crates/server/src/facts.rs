@@ -6,7 +6,7 @@
 use std::cell::OnceCell;
 
 use axum::http::HeaderMap;
-use lumen_core::{tokens, ChatRequest, EmbedRequest, MessageContent, RerankRequest};
+use lumen_core::{tokens, ChatRequest, EmbedRequest, ImageRequest, MessageContent, RerankRequest};
 use lumen_router::virtual_models::FactSource;
 use serde_json::Value;
 
@@ -86,6 +86,17 @@ impl<'a> Facts<'a> {
         let mut facts = Self::new(headers, key, Box::new(move || tokens::estimate_rerank(req)));
         facts.documents = u64::try_from(req.documents.len()).ok();
         facts
+    }
+
+    /// Facts of an image generation request (group, metadata and the prompt
+    /// token estimate).
+    #[must_use]
+    pub fn image(headers: &'a HeaderMap, key: Option<&AuthedKey>, req: &'a ImageRequest) -> Self {
+        Self::new(
+            headers,
+            key,
+            Box::new(move || tokens::estimate_image_prompt(req)),
+        )
     }
 
     /// Facts of a decisions request (group and metadata only).
