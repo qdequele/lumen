@@ -32,6 +32,9 @@ pub enum ProviderKind {
     Pinecone,
     /// NVIDIA NIM reranking (`/v1/ranking`); `base_url` required, key optional.
     Nvidia,
+    /// QuiverAI SVG generation (Arrow models, `/v1/svgs/generations`); bearer
+    /// auth (ADR 024).
+    Quiver,
     /// AWS Bedrock via the Converse API (SigV4 auth, per-region endpoint).
     Bedrock,
     /// TypeSafe typed decisions (Jev) via `/v1/systemone`; bearer
@@ -76,6 +79,7 @@ impl ProviderKind {
             ProviderKind::Mixedbread => "mixedbread",
             ProviderKind::Pinecone => "pinecone",
             ProviderKind::Nvidia => "nvidia",
+            ProviderKind::Quiver => "quiver",
             ProviderKind::Bedrock => "bedrock",
             ProviderKind::Typesafe => "typesafe",
             ProviderKind::Groq => "groq",
@@ -115,6 +119,7 @@ impl ProviderKind {
                 | ProviderKind::Xai
                 | ProviderKind::Deepinfra
                 | ProviderKind::Google
+                | ProviderKind::Quiver
         )
     }
 
@@ -238,6 +243,7 @@ mod tests {
             ProviderKind::Xai,
             ProviderKind::Deepinfra,
             ProviderKind::Google,
+            ProviderKind::Quiver,
         ];
         for kind in eligible {
             assert!(kind.byok_eligible(), "{kind:?}");

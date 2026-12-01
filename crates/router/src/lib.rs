@@ -8,7 +8,7 @@
 //!
 //! Fallback chains, weighted splits and conditional routing are virtual models
 //! (ADR 014, [`virtual_models`]). The decisions capability (ADR 017) resolves
-//! exactly like the other three.
+//! exactly like the other three, and so does image generation (ADR 024).
 
 #![forbid(unsafe_code)]
 
@@ -22,11 +22,13 @@ pub mod virtual_models;
 
 pub use attempts::{
     decision_links, resolve_chat_decision, resolve_decisions, resolve_embedding_decision,
-    resolve_rerank_decision,
+    resolve_image_decision, resolve_rerank_decision,
 };
 
 use lumen_core::{Capability, GatewayError};
-use lumen_providers::{ChatRoute, DecisionRoute, EmbeddingRoute, Registry, RerankRoute};
+use lumen_providers::{
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, Registry, RerankRoute,
+};
 
 /// Resolve a model id to a chat route, or the appropriate routing error.
 ///
@@ -99,6 +101,15 @@ pub struct RerankChainLink {
 pub struct DecisionChainLink {
     /// The resolved route.
     pub route: DecisionRoute,
+    /// The foundation model id of this attempt.
+    pub model_id: String,
+}
+
+/// One resolved attempt of an image generation request (ADR 024).
+#[derive(Debug, Clone)]
+pub struct ImageChainLink {
+    /// The resolved route.
+    pub route: ImageRoute,
     /// The foundation model id of this attempt.
     pub model_id: String,
 }

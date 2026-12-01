@@ -6,6 +6,33 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Image generation, a fifth capability** ([ADR 024](docs/adr/024-image-generation-capability.md)).
+  `POST /v1/images/generations` takes the OpenAI Images format (`model`,
+  `prompt`, `n`) and returns each image inline as `b64_json`, with an
+  `output_format` saying what the bytes are and a token `usage` (estimated
+  and flagged when the upstream reports none). Models declare
+  `capabilities = ["image_generation"]`; `GET /v1/models`, the `capability`
+  metric label, `usage_log` and the usage admin filter gain that value.
+  Virtual models, fallbacks, budgets, quotas and team or platform key pools
+  apply as for the other capabilities. Not served yet: streaming,
+  `response_format = "url"` and image edits (each is a `400 LM-1001`).
+- **Image generation on six existing provider kinds**: `openai`
+  (`gpt-image-*`), `google` (Gemini image models, "Nano Banana",
+  through Gemini's OpenAI compatibility layer), `xai`, `together` (FLUX),
+  `openrouter` and `vllm`. Add a model with
+  `capabilities = ["image_generation"]` to the provider block you already
+  have. The request body is forwarded unchanged (`size`, `quality`,
+  `aspect_ratio`, ...). See
+  [Providers](docs/providers.md#image-generation-by-provider-kind).
+- **`cost_per_image`** on a model: USD per generated image, added to the
+  token cost, for vendors that bill image generation per image.
+- **QuiverAI provider** (`kind = "quiver"`): SVG generation with the Arrow
+  models, the first provider of the new capability. The SVG comes back as
+  base64 with `output_format = "svg"`. Bearer key, eligible for team keys.
+  See [Providers](docs/providers.md#quiver).
+
 ## [0.11.1] - 2026-11-26
 
 This is the release once tagged `v0.11.0`. That tag was never published and,

@@ -5,7 +5,7 @@ use std::fmt;
 
 /// A capability that a model (and the provider backing it) can serve.
 ///
-/// A single provider may implement one to four of the capability traits;
+/// A single provider may implement one to five of the capability traits;
 /// the router dispatches by `(capability, model)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -20,6 +20,9 @@ pub enum Capability {
     /// `"systemone"` (ADR 013) is accepted as an alias.
     #[serde(rename = "decisions", alias = "systemone")]
     Decisions,
+    /// Image generation (`POST /v1/images/generations`, ADR 024).
+    #[serde(rename = "image_generation")]
+    ImageGeneration,
 }
 
 impl Capability {
@@ -31,6 +34,7 @@ impl Capability {
             Capability::Embed => "embed",
             Capability::Rerank => "rerank",
             Capability::Decisions => "decisions",
+            Capability::ImageGeneration => "image_generation",
         }
     }
 }
@@ -44,6 +48,17 @@ impl fmt::Display for Capability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_generation_uses_its_full_name_on_the_wire() {
+        assert_eq!(Capability::ImageGeneration.as_str(), "image_generation");
+        assert_eq!(
+            serde_json::to_string(&Capability::ImageGeneration).unwrap(),
+            "\"image_generation\""
+        );
+        let parsed: Capability = serde_json::from_str("\"image_generation\"").unwrap();
+        assert_eq!(parsed, Capability::ImageGeneration);
+    }
 
     #[test]
     fn decisions_serializes_as_decisions_and_accepts_the_systemone_alias() {

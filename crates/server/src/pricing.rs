@@ -1,7 +1,8 @@
 //! Per-model cost table (M5 §5.4b) - a consumer of the ADR 003 token counts.
 //!
 //! Prices come from the operator's config (`cost_per_1m_input`,
-//! `cost_per_1m_output`, `cost_per_1k_searches` on each model). A model with
+//! `cost_per_1m_output`, `cost_per_1k_searches`, `cost_per_image` on each
+//! model). A model with
 //! no configured price costs 0 - budgets then only bite on priced models,
 //! which is the operator's deliberate choice.
 //!
@@ -28,6 +29,8 @@ struct ModelPrice {
     cache_write_token: f64,
     output_token: f64,
     search_unit: f64,
+    /// One generated image (ADR 024).
+    image: f64,
 }
 
 /// Price lookup by client-facing model id.
@@ -48,6 +51,7 @@ impl CostTable {
                     && model.cost_per_1m_cache_write.is_none()
                     && model.cost_per_1m_output.is_none()
                     && model.cost_per_1k_searches.is_none()
+                    && model.cost_per_image.is_none()
                 {
                     continue;
                 }
@@ -64,6 +68,7 @@ impl CostTable {
                             / 1_000_000.0,
                         output_token: model.cost_per_1m_output.unwrap_or(0.0) / 1_000_000.0,
                         search_unit: model.cost_per_1k_searches.unwrap_or(0.0) / 1_000.0,
+                        image: model.cost_per_image.unwrap_or(0.0),
                     },
                 );
             }
@@ -136,6 +141,15 @@ impl CostTable {
         self.prices
             .get(model)
             .map_or(0.0, |p| to_f64(search_units) * p.search_unit)
+    }
+
+    /// The per-image part of an image generation's cost (ADR 024): zero for a
+    /// model priced by token only.
+    #[must_use]
+    pub fn image_cost(&self, model: &str, images: u64) -> f64 {
+        self.prices
+            .get(model)
+            .map_or(0.0, |p| to_f64(images) * p.image)
     }
 }
 
@@ -304,6 +318,30 @@ mod tests {
         // More cached than input: everything at the cached rate, never more.
         let cost = t.token_cost_with_cache("anthropic/claude", 100, 0, Some(500), Some(500));
         assert!((cost - 100.0 * 0.3 / 1_000_000.0).abs() < 1e-12, "{cost}");
+    }
+
+    #[test]
+    fn image_cost_is_per_image_and_zero_when_unpriced() {
+        let t = table(
+            r#"
+            [[providers]]
+            name = "xai"
+            kind = "xai"
+            api_key_env = "XAI_API_KEY"
+            [[providers.models]]
+            id = "xai/img"
+            capabilities = ["image_generation"]
+            cost_per_image = 0.04
+            [[providers.models]]
+            id = "xai/chat"
+            capabilities = ["chat"]
+            cost_per_1m_input = 1.0
+            "#,
+        );
+        assert!((t.image_cost("xai/img", 3) - 0.12).abs() < 1e-12);
+        assert!(t.token_cost("xai/img", 1000, 1000).abs() < f64::EPSILON);
+        assert!(t.image_cost("xai/chat", 3).abs() < f64::EPSILON);
+        assert!(t.image_cost("unknown", 3).abs() < f64::EPSILON);
     }
 
     #[test]

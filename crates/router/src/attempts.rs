@@ -12,7 +12,9 @@ use lumen_telemetry::DecisionMetrics;
 
 use crate::executor::Link;
 use crate::virtual_models::decide::{Attempt, Decision};
-use crate::{ChatChainLink, DecisionChainLink, EmbeddingChainLink, RerankChainLink};
+use crate::{
+    ChatChainLink, DecisionChainLink, EmbeddingChainLink, ImageChainLink, RerankChainLink,
+};
 
 /// Resolve every attempt; a missing primary is the routing error, a missing
 /// later attempt (a hot-reload race) is skipped with a warning.
@@ -87,6 +89,27 @@ pub fn resolve_embedding_decision(
         .into_iter()
         .zip(&decision.attempts)
         .map(|(route, a)| EmbeddingChainLink {
+            route,
+            model_id: a.model_id.clone(),
+        })
+        .collect())
+}
+
+/// Resolve an image generation decision (ADR 024).
+///
+/// # Errors
+/// The primary's routing miss.
+pub fn resolve_image_decision(
+    registry: &Registry,
+    decision: &mut Decision,
+) -> Result<Vec<ImageChainLink>, GatewayError> {
+    let routes = resolve(registry, decision, Capability::ImageGeneration, |r, a| {
+        r.image_route(&a.model_id)
+    })?;
+    Ok(routes
+        .into_iter()
+        .zip(&decision.attempts)
+        .map(|(route, a)| ImageChainLink {
             route,
             model_id: a.model_id.clone(),
         })

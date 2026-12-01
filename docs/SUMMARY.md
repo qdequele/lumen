@@ -29,6 +29,10 @@
 
 - [Decisions](decisions/decisions.md)
 
+# Image generation
+
+- [Image generation](images/generation.md)
+
 # Routing
 
 - [Virtual models](virtual-models.md)
@@ -82,6 +86,7 @@
 - [021 - Upstream cold-start retry](adr/021-upstream-cold-start-retry.md)
 - [022 - Account virtual models](adr/022-account-virtual-models.md)
 - [023 - Admin listing pagination](adr/023-admin-listing-pagination.md)
+- [024 - Image generation capability](adr/024-image-generation-capability.md)
 
 # Project
 

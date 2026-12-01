@@ -10,7 +10,8 @@
 
 use arc_swap::ArcSwap;
 use lumen_core::{
-    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ReleaseDate, RerankProvider,
+    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, ReleaseDate,
+    RerankProvider,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +28,7 @@ use crate::decisions::family::FamilyDecisionProvider;
 use crate::decisions::openai::OpenAiDecisionProvider;
 use crate::google::vertex::VertexProvider;
 use crate::google::GoogleProvider;
+use crate::images::{ImageDialect, OpenAiImageProvider};
 use crate::jina::JinaProvider;
 use crate::key_check::{HttpProber, KeyCheck, KeyProber};
 use crate::kind::ProviderKind;
@@ -36,6 +38,7 @@ use crate::nvidia::NvidiaProvider;
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
 use crate::pinecone::PineconeProvider;
+use crate::quiver::QuiverProvider;
 use crate::tei::TeiProvider;
 use crate::together::TogetherRerankProvider;
 use crate::voyage::VoyageProvider;
@@ -256,6 +259,28 @@ impl std::fmt::Debug for DecisionRoute {
     }
 }
 
+/// A resolved image generation route: the provider to call and the upstream
+/// model id (ADR 024).
+#[derive(Clone)]
+pub struct ImageRoute {
+    /// The provider serving the model.
+    pub provider: Arc<dyn ImageProvider>,
+    /// The configured provider name (for attributing upstream errors).
+    pub provider_name: String,
+    /// The upstream model id to send (already alias-resolved).
+    pub upstream_id: String,
+}
+
+impl std::fmt::Debug for ImageRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageRoute")
+            .field("provider_name", &self.provider_name)
+            .field("upstream_id", &self.upstream_id)
+            .field("provider", &"<dyn ImageProvider>")
+            .finish()
+    }
+}
+
 /// A resolved chat route: the provider to call and the upstream model id.
 #[derive(Clone)]
 pub struct ChatRoute {
@@ -302,6 +327,8 @@ struct Inner {
     rerank: HashMap<String, RerankRoute>,
     /// model id -> decision route (ADR 017).
     decisions: HashMap<String, DecisionRoute>,
+    /// model id -> image generation route (ADR 024).
+    image: HashMap<String, ImageRoute>,
     /// model id -> declared capabilities (all of them, even not-yet-served
     /// ones like chat). Lets the router tell "unknown model" apart from
     /// "known model, wrong capability".
@@ -333,6 +360,8 @@ pub struct ProviderSet {
     pub rerank: Option<Arc<dyn RerankProvider>>,
     /// The decision provider, if the kind serves decisions (ADR 017).
     pub decide: Option<Arc<dyn DecisionProvider>>,
+    /// The image provider, if the kind serves image generation (ADR 024).
+    pub image: Option<Arc<dyn ImageProvider>>,
 }
 
 impl std::fmt::Debug for ProviderSet {
@@ -342,6 +371,7 @@ impl std::fmt::Debug for ProviderSet {
             .field("embed", &self.embed.is_some())
             .field("rerank", &self.rerank.is_some())
             .field("decide", &self.decide.is_some())
+            .field("image", &self.image.is_some())
             .finish()
     }
 }
@@ -354,6 +384,7 @@ struct BuiltProviders {
     embed: Option<Arc<dyn EmbeddingProvider>>,
     rerank: Option<Arc<dyn RerankProvider>>,
     decisions: Option<Arc<dyn DecisionProvider>>,
+    image: Option<Arc<dyn ImageProvider>>,
 }
 
 /// The process-wide provider registry.
@@ -460,6 +491,7 @@ impl Registry {
                 embed: built.embed,
                 rerank: built.rerank,
                 decide: built.decisions,
+                image: built.image,
             })),
             Err(error) => {
                 // Unreachable in practice (the same spec built at reload);
@@ -492,6 +524,12 @@ impl Registry {
     #[must_use]
     pub fn decision_route(&self, model_id: &str) -> Option<DecisionRoute> {
         self.inner.load().decisions.get(model_id).cloned()
+    }
+
+    /// Resolve an image generation model to its route (ADR 024).
+    #[must_use]
+    pub fn image_route(&self, model_id: &str) -> Option<ImageRoute> {
+        self.inner.load().image.get(model_id).cloned()
     }
 
     /// Whether any provider declares this model id (for any capability).
@@ -680,6 +718,21 @@ fn build_inner(
                     warn_unsupported(spec, &model.id, "decisions");
                 }
             }
+
+            if model.capabilities.contains(&Capability::ImageGeneration) {
+                if let Some(provider) = &built.image {
+                    inner.image.insert(
+                        model.id.clone(),
+                        ImageRoute {
+                            provider: provider.clone(),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                        },
+                    );
+                } else {
+                    warn_unsupported(spec, &model.id, "image_generation");
+                }
+            }
         }
     }
 
@@ -705,6 +758,23 @@ fn has_native_developer_role(kind: ProviderKind, base_url: Option<&str>) -> bool
 /// so a configured `/v1` breaks all three.
 fn ollama_base_url_has_v1_suffix(base_url: &str) -> bool {
     base_url.trim_end_matches('/').ends_with("/v1")
+}
+
+/// The OpenAI-format image provider for `spec`'s kind under `base_url`, or
+/// `None` when the kind's upstream has no Images endpoint (ADR 024).
+fn openai_format_images(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<Arc<dyn ImageProvider>> {
+    let dialect = ImageDialect::for_kind(spec.kind)?;
+    Some(Arc::new(OpenAiImageProvider::new(
+        client.clone(),
+        spec.name.clone(),
+        base_url,
+        spec.api_key.clone(),
+        dialect,
+    )))
 }
 
 /// Warn that a model declares a capability its provider kind cannot serve yet.
@@ -885,6 +955,13 @@ fn build_providers(
                 }),
                 _ => None,
             };
+            let image = openai_format_images(
+                spec,
+                client,
+                base_url
+                    .as_deref()
+                    .unwrap_or(crate::openai::DEFAULT_BASE_URL),
+            );
             // Same instance shape behind the embedding trait object.
             let embed: Arc<dyn EmbeddingProvider> = Arc::new(OpenAiProvider::new(
                 client.clone(),
@@ -897,6 +974,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions,
+                image,
             })
         }
         // Cloudflare Workers AI: chat + embed via the same OpenAI-compatible
@@ -936,6 +1014,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: Some(decisions),
+                image: None,
             })
         }
         // Together AI: chat + embed via the same OpenAI-compatible wiring as
@@ -959,6 +1038,9 @@ fn build_providers(
                 base_url.clone(),
                 spec.api_key.clone(),
             ));
+            let image = base_url
+                .as_deref()
+                .and_then(|base| openai_format_images(spec, client, base));
             let rerank: Arc<dyn RerankProvider> = Arc::new(TogetherRerankProvider::new(
                 client.clone(),
                 spec.name.clone(),
@@ -970,6 +1052,22 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: None,
+                image,
+            })
+        }
+        ProviderKind::Quiver => {
+            let image: Arc<dyn ImageProvider> = Arc::new(QuiverProvider::new(
+                client.clone(),
+                spec.name.clone(),
+                spec.base_url.clone(),
+                spec.api_key.clone(),
+            ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: Some(image),
             })
         }
         ProviderKind::Mixedbread => {
@@ -984,6 +1082,7 @@ fn build_providers(
                 embed: None,
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Pinecone => {
@@ -998,6 +1097,7 @@ fn build_providers(
                 embed: None,
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         // NVIDIA NIM: rerank via `/v1/ranking`. `base_url` is required (the NIM
@@ -1015,6 +1115,7 @@ fn build_providers(
                 embed: None,
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         // TypeSafe: typed decisions only (ADR 013, 016). `base_url`
@@ -1033,6 +1134,7 @@ fn build_providers(
                 embed: None,
                 rerank: None,
                 decisions: Some(decisions),
+                image: None,
             })
         }
         ProviderKind::Mistral => {
@@ -1049,6 +1151,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Anthropic => {
@@ -1066,6 +1169,7 @@ fn build_providers(
                 embed: None,
                 rerank: None,
                 decisions: None,
+                image: None,
             })
         }
         // Ollama: native embeddings via `{root}/api/embed`, chat via its
@@ -1118,6 +1222,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions: Some(decisions),
+                image: None,
             })
         }
         ProviderKind::Cohere => {
@@ -1138,6 +1243,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Jina => {
@@ -1154,6 +1260,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Tei => {
@@ -1171,6 +1278,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Voyage => {
@@ -1187,6 +1295,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: Some(rerank),
                 decisions: None,
+                image: None,
             })
         }
         // Gemini Developer API: chat via `generateContent`, embeddings via
@@ -1203,11 +1312,21 @@ fn build_providers(
             );
             let chat: Arc<dyn ChatProvider> = provider.clone();
             let embed: Arc<dyn EmbeddingProvider> = provider;
+            // Gemini image models ("Nano Banana") are served through the
+            // Gemini API's OpenAI compatibility layer, which takes the key as
+            // a bearer token (ADR 024).
+            let root = spec
+                .base_url
+                .as_deref()
+                .unwrap_or(crate::google::DEFAULT_BASE_URL)
+                .trim_end_matches('/');
+            let image = openai_format_images(spec, client, &format!("{root}/v1beta/openai"));
             Ok(BuiltProviders {
                 chat: Some(chat),
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
+                image,
             })
         }
         ProviderKind::Azure => {
@@ -1228,6 +1347,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::VertexAi => {
@@ -1242,6 +1362,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
+                image: None,
             })
         }
         ProviderKind::Bedrock => {
@@ -1256,6 +1377,7 @@ fn build_providers(
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
+                image: None,
             })
         }
     }

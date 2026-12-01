@@ -168,6 +168,39 @@ pub fn estimate_rerank(req: &RerankRequest) -> u64 {
         .sum()
 }
 
+/// Estimate the input tokens of an image generation request (ADR 024): the
+/// prompt, plus the vendor `instructions` when the body carries them.
+/// Reference images are not counted (their bytes are never read here).
+#[must_use]
+pub fn estimate_image_prompt(req: &crate::image::ImageRequest) -> u64 {
+    let instructions = req
+        .extra
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .map_or(0, estimate_text);
+    estimate_text(&req.prompt) + instructions
+}
+
+/// Output tokens assumed for one raster image when the upstream reports no
+/// usage: what Gemini bills for an image up to 1024x1024. A flat figure, like
+/// [`estimate_image_tokens`] on the input side: the size in bytes of a
+/// compressed image says nothing about its token count.
+const DEFAULT_OUTPUT_IMAGE_TOKENS: u64 = 1_290;
+
+/// Estimate the output tokens of generated images (ADR 003 fallback when the
+/// upstream reports no usage). `format` is the response's `output_format`.
+/// SVG is text, so its markup is estimated like any text from
+/// `decoded_bytes`; every other format gets a flat per-image figure. Never
+/// zero for a non-empty response.
+#[must_use]
+pub fn estimate_image_output(format: Option<&str>, images: u64, decoded_bytes: u64) -> u64 {
+    if format.is_some_and(|f| f.eq_ignore_ascii_case("svg")) {
+        decoded_bytes.div_ceil(BYTES_PER_TOKEN)
+    } else {
+        images.saturating_mul(DEFAULT_OUTPUT_IMAGE_TOKENS)
+    }
+}
+
 /// Estimate the input tokens of a decision request (ADR 003, 016): the
 /// input once (text, raw state, and the flat per-image estimate per
 /// `detail`), plus every question as sent. A question that carries its

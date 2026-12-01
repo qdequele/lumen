@@ -777,6 +777,10 @@ pub struct ModelConfig {
     /// Price per **thousand rerank searches**, USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_1k_searches: Option<f64>,
+    /// Price per **generated image**, USD (ADR 024), for vendors that bill
+    /// image generation per image and not per token. Added to the token cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_image: Option<f64>,
     /// Legacy per-model fallback chain. Removed by ADR 014; still parsed
     /// only so validation can point at `lumen config migrate`, and so the
     /// migrator can read old documents.
@@ -817,6 +821,7 @@ impl ModelConfig {
             cost_per_1m_cache_write: None,
             cost_per_1m_output: None,
             cost_per_1k_searches: None,
+            cost_per_image: None,
             fallbacks: Vec::new(),
             rerank: None,
             release_date: None,
@@ -1980,6 +1985,7 @@ impl Config {
                     ("cost_per_1m_cache_write", model.cost_per_1m_cache_write),
                     ("cost_per_1m_output", model.cost_per_1m_output),
                     ("cost_per_1k_searches", model.cost_per_1k_searches),
+                    ("cost_per_image", model.cost_per_image),
                 ] {
                     if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
                         return Err(err(format!(
