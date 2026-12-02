@@ -414,3 +414,39 @@ async fn an_openai_format_host_serves_raster_images() {
         })
     );
 }
+
+/// An image attempt is never repeated on the same model: one that failed or
+/// timed out may still be generating (and billed) upstream. The default retry
+/// policy (three attempts) applies to the other capabilities only.
+#[tokio::test]
+async fn a_failed_image_attempt_is_not_retried_on_the_same_model() {
+    let upstream = MockServer::start().await;
+    mount(
+        &upstream,
+        503,
+        json!({ "code": "model_unavailable", "message": "busy", "status": 503 }),
+    )
+    .await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), LIMIT).await;
+
+    let resp = post(&base, json!({ "model": "quiver/arrow", "prompt": "a fox" })).await;
+    assert!(resp.status().is_server_error());
+    assert_eq!(upstream.received_requests().await.unwrap().len(), 1);
+
+    // The same failure on chat is retried: the single attempt is the image
+    // handler's choice, not the test setup's.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&upstream)
+        .await;
+    let before = upstream.received_requests().await.unwrap().len();
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({ "model": "chat-only", "messages": [{ "role": "user", "content": "hi" }] }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.status().is_server_error());
+    assert!(upstream.received_requests().await.unwrap().len() - before > 1);
+}

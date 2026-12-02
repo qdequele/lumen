@@ -44,6 +44,15 @@ Interactions API, `POST /v1beta/interactions` with `x-goog-api-key`:
   requested MIME type, other fields are dropped;
 - token usage is reported (thinking tokens counted as output).
 
+## Amendment (2026-12-02): one attempt, 270 seconds
+
+D9 gave an attempt at least 120 s and left the usual three retries. In
+production a detailed SVG took longer than that, so each request was cut and
+restarted three times: six minutes, three generations billed upstream, then a
+504. An attempt now gets at least **270 s** (under the 300 s at which clients
+and proxies commonly drop a response with no header) and is **never retried
+on the same model**. Fallback targets still run.
+
 ## Consequences
 
 - `GET /v1/models` can list `"capabilities": ["image_generation"]`, and the

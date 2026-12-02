@@ -14,6 +14,7 @@ use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use lumen_core::{tokens, Capability, ImageResponse, ImageUsage, ProviderError};
+use lumen_router::retry::RetryPolicy;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -33,9 +34,12 @@ const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 8_192;
 
 /// The least time one attempt is given. The executor's "first token" deadline
 /// bounds the whole call for a non-streaming request, and its 30 s default is
-/// a chat value: an image takes longer, and an attempt abandoned on a timeout
-/// is retried while the upstream may still bill the first one.
-const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120);
+/// a chat value. An image takes far longer: a detailed SVG is tens of
+/// thousands of output tokens, several minutes of generation. Kept under the
+/// 300 s at which HTTP clients and proxies commonly give up on a response
+/// that has sent no header, so the caller gets the gateway's own 504 and not
+/// an opaque proxy error.
+const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(270);
 
 /// Handle an image generation request.
 // One straight-line request pipeline, like the other capability handlers.
@@ -80,6 +84,14 @@ pub async fn images_handler(
     for link in &mut links {
         let configured = link.first_token.unwrap_or(exec.first_token);
         link.first_token = Some(configured.max(MIN_ATTEMPT_TIMEOUT));
+        // One attempt per target, never a retry on the same one: an image
+        // that timed out is usually still being generated (and billed)
+        // upstream, and asking again only starts a second one that takes as
+        // long. A fallback target, if the virtual model has one, still runs.
+        link.retry = Some(RetryPolicy {
+            max_attempts: 1,
+            ..link.retry.unwrap_or(exec.retry)
+        });
     }
     // Admission BEFORE the upstream call (M5 5.2). Image cost is mostly
     // output, so the reservation covers it: the request's own cap per image,
