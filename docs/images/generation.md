@@ -117,10 +117,16 @@ them when it reports one.
 
 ## Timeouts
 
-One attempt is given at least 120 seconds, even when
-`first_token_timeout_ms` is lower (its 30 second default is a chat value).
-Set a larger `first_token_timeout_ms` on the provider for slow models;
-`total_timeout_ms` still caps the whole request, retries included.
+One attempt is given at least 270 seconds, even when
+`first_token_timeout_ms` is lower (its 30 second default is a chat value): a
+detailed image, a long SVG above all, takes minutes. Set a larger
+`first_token_timeout_ms` on the provider for slower models, and check that
+every proxy in front of the gateway waits as long (many give up at 300
+seconds on a response that has sent no header).
+
+An attempt is never retried on the same model: an image that timed out is
+usually still being generated, and billed, upstream. A virtual model's
+fallback targets still run. `total_timeout_ms` caps the whole request.
 
 ## Errors
 

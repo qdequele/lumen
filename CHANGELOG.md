@@ -6,6 +6,16 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **An image generation is attempted once per model, for up to 270 seconds.**
+  Each attempt was cut at 120 seconds and repeated up to three times, so a
+  detailed image (a long SVG takes minutes) ended in a `504 LM-3011` after six
+  minutes, with three generations started upstream and possibly billed. An
+  attempt now gets at least 270 seconds and is never retried on the same
+  model; a fallback target of a virtual model still runs. A larger
+  `first_token_timeout_ms` on the provider is kept.
+
 ### Security
 
 - `sqlx` 0.9.0 to 0.9.1, which accepts `libsqlite3-sys` 0.40 and so bundles
