@@ -168,6 +168,13 @@ Releases are automated; nobody edits a version by hand.
    so it re-vendors `docs/openapi.yaml` (only when `LAB_DISPATCH_TOKEN` is set;
    otherwise the Lab's daily contracts run picks it up).
 
+**In one go.** With its `ship` box ticked, the same "Prepare release" run does
+steps 2 and 3 with nobody in between: it waits for CI on the release PR,
+merges it, tags the merge commit and runs `release.yml`. The Lab's Admin >
+Deploys starts it this way (**Release**, with the bump the merged commits
+suggest preselected). A red CI or a release PR that no longer merges into
+`main` stops the run before the merge: fix `main`, then run it again.
+
 Locally, `scripts/prepare-release.sh` with no argument prints the suggested
 bump without changing anything; `scripts/prepare-release.sh patch` (or
 `minor`, `major`, `auto`, `X.Y.Z`) prepares the same commit the workflow makes,

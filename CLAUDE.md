@@ -124,6 +124,9 @@ in `Cargo.toml`, the workspace crates in `Cargo.lock`, `info.version` in
   binaries, `ghcr.io/qdequele/lumen:vX.Y.Z`) and sends `lumen-released` to
   the Lab. Tags come only from that merge: never push or move one by hand.
   Details: CONTRIBUTING.md, "Cutting a release".
+  With `ship` ticked the run also waits for the PR's CI, merges it and
+  releases, with no human step: the Lab's Admin > Deploys **Release** button
+  starts it that way.
 - **Contract change** (`docs/openapi.yaml`): merge it here, release, then the
   Lab's Contracts sync PR re-vendors it (or re-vendor in the Lab in the same
   cross-repo task, same branch name, linked PRs). The Lab ships code that

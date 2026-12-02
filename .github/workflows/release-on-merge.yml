@@ -10,10 +10,25 @@ name: Release on merge
 # flow on GITHUB_TOKEN, with no PAT or app secret. Pushing a tag by hand still
 # triggers release.yml directly, as before.
 
+#
+# prepare-release.yml with `ship` on merges the release PR itself, with
+# GITHUB_TOKEN, so no `pull_request` run starts here: it calls this workflow
+# instead (workflow_call) with the merge commit and the PR's title.
+
 on:
   pull_request:
     types: [closed]
     branches: [main]
+  workflow_call:
+    inputs:
+      sha:
+        description: "The merge commit of the release PR"
+        type: string
+        required: true
+      title:
+        description: "The release PR's title: chore(release): vX.Y.Z"
+        type: string
+        required: true
 
 permissions:
   contents: read
@@ -27,6 +42,7 @@ jobs:
     name: tag the release commit
     # Only merged release PRs from this repository's own release/* branches.
     if: >-
+      inputs.sha != '' ||
       github.event.pull_request.merged == true &&
       startsWith(github.event.pull_request.title, 'chore(release): v') &&
       startsWith(github.event.pull_request.head.ref, 'release/v') &&
@@ -39,14 +55,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ inputs.sha || github.event.pull_request.merge_commit_sha }}
           fetch-depth: 0
           fetch-tags: true
 
       - name: Check the merged tree is a consistent release
         id: version
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_TITLE: ${{ inputs.title || github.event.pull_request.title }}
         run: |
           scripts/prepare-release.sh --check
           version=$(awk '/^\[workspace\.package\]/{p=1;next} /^\[/{p=0} p && /^version[ \t]*=/{gsub(/"/,"",$3); print $3; exit}' Cargo.toml)
@@ -61,7 +77,7 @@ jobs:
         id: tag
         env:
           TAG: ${{ steps.version.outputs.tag }}
-          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          SHA: ${{ inputs.sha || github.event.pull_request.merge_commit_sha }}
         run: |
           if existing=$(git rev-parse -q --verify "refs/tags/$TAG^{commit}"); then
             if [ "$existing" != "$SHA" ]; then
