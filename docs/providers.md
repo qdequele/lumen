@@ -605,13 +605,13 @@ cost_per_1m_output = 20.0
 [ADR 024](adr/024-image-generation-capability.md)) is served by the kinds
 below. Declare the model with `capabilities = ["image_generation"]` in the
 provider block you already have; no second block is needed. Every kind except
-`quiver` forwards the client body unchanged and only sets `response_format`
+`quiver` and `google` forwards the client body unchanged and only sets `response_format`
 so the upstream answers with inline base64.
 
 | `kind` | Upstream call | `response_format` sent | Notes |
 |---|---|---|---|
 | `openai` | `POST {base_url}/images/generations` | none for `gpt-image-*` (always base64), `b64_json` for the legacy `dall-e-*` | Reports token usage. `output_format` may be `png`, `jpeg` or `webp`. |
-| `google` | `POST {base_url}/v1beta/openai/images/generations` | `b64_json` | Gemini's OpenAI compatibility layer, with the API key as a bearer token. Fields it does not know are ignored upstream. No usage. |
+| `google` | `POST {base_url}/v1beta/interactions` | n/a | Gemini's native Interactions API (`x-goog-api-key`), one call per image, never stored upstream. Takes `aspect_ratio` (`16:9`, ...) and `image_size` (`1K`, `2K`, `4K`); other fields such as `size` are dropped. Reports token usage. |
 | `xai` | `POST {base_url}/images/generations` | `b64_json` | Flat price per image: use `cost_per_image`. No usage. |
 | `together` | `POST {base_url}/images/generations` | `base64` | Takes `width` and `height` (or `aspect_ratio` on some models), not `size`. No usage. |
 | `openrouter` | `POST {base_url}/images` | none (base64 is the default) | Reports usage. |

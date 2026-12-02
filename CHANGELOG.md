@@ -6,6 +6,16 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Gemini image models answered `502` (`LM-3003`, upstream 404).** 0.12.0
+  called them through Gemini's OpenAI compatibility layer, which does not
+  serve the current image models (`gemini-nano-banana-2.1`,
+  `gemini-3.1-flash-lite-image`, `gemini-3-pro-image`). The `google` kind now
+  calls Gemini's native Interactions API: one call per image, never stored
+  upstream, with `aspect_ratio` and `image_size` forwarded and token usage
+  reported. No config change: the models keep their ids.
+
 ## [0.12.0] - 2026-12-01
 
 ### Security

@@ -1311,22 +1311,16 @@ fn build_providers(
                 .with_strict(spec.strict),
             );
             let chat: Arc<dyn ChatProvider> = provider.clone();
+            // Gemini image models ("Nano Banana"): the native Interactions
+            // API, same instance and key (ADR 024, 2026-12-02 amendment).
+            let image: Arc<dyn ImageProvider> = provider.clone();
             let embed: Arc<dyn EmbeddingProvider> = provider;
-            // Gemini image models ("Nano Banana") are served through the
-            // Gemini API's OpenAI compatibility layer, which takes the key as
-            // a bearer token (ADR 024).
-            let root = spec
-                .base_url
-                .as_deref()
-                .unwrap_or(crate::google::DEFAULT_BASE_URL)
-                .trim_end_matches('/');
-            let image = openai_format_images(spec, client, &format!("{root}/v1beta/openai"));
             Ok(BuiltProviders {
                 chat: Some(chat),
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
-                image,
+                image: Some(image),
             })
         }
         ProviderKind::Azure => {

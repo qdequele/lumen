@@ -9,8 +9,7 @@
 //! * how to ask for inline base64. The gateway always answers `b64_json`
 //!   (ADR 024, D3), so it must get base64 from the upstream. OpenAI's GPT
 //!   image models always return it and reject `response_format`; the
-//!   `dall-e` models, Gemini's compatibility layer and xAI default to a URL
-//!   and take `response_format = "b64_json"`; Together spells it `"base64"`;
+//!   `dall-e` models and xAI default to a URL and take `response_format = "b64_json"`; Together spells it `"base64"`;
 //!   OpenRouter returns base64 by default;
 //! * usage: OpenAI and OpenRouter report tokens, the others report nothing
 //!   (the gateway then estimates, ADR 003).
@@ -44,8 +43,8 @@ pub enum ImageDialect {
     /// OpenAI itself: GPT image models always return base64 and reject
     /// `response_format`; the legacy `dall-e-*` models need `b64_json`.
     OpenAi,
-    /// `response_format = "b64_json"` on every call (Gemini's OpenAI
-    /// compatibility layer, xAI, self-hosted OpenAI-compatible servers).
+    /// `response_format = "b64_json"` on every call (xAI, self-hosted
+    /// OpenAI-compatible servers).
     B64Json,
     /// Together: `response_format = "base64"`.
     Together,
@@ -56,13 +55,14 @@ pub enum ImageDialect {
 impl ImageDialect {
     /// The dialect of an OpenAI-compatible kind, or `None` when the kind's
     /// upstream has no Images endpoint in this format (checked against vendor
-    /// docs, 2026-12). `google` is handled by the registry: its endpoint
-    /// lives under the Gemini API's `/v1beta/openai` prefix.
+    /// docs, 2026-12). `google` is not one of them: Gemini's compatibility
+    /// layer does not serve its current image models, so it has a native
+    /// module (`crate::google::image`).
     #[must_use]
     pub const fn for_kind(kind: ProviderKind) -> Option<Self> {
         match kind {
             ProviderKind::Openai => Some(Self::OpenAi),
-            ProviderKind::Google | ProviderKind::Xai | ProviderKind::Vllm => Some(Self::B64Json),
+            ProviderKind::Xai | ProviderKind::Vllm => Some(Self::B64Json),
             ProviderKind::Together => Some(Self::Together),
             ProviderKind::Openrouter => Some(Self::OpenRouter),
             _ => None,
@@ -257,7 +257,7 @@ impl ImageProvider for OpenAiImageProvider {
 }
 
 /// `image/png` -> `png`, `image/svg+xml` -> `svg`.
-fn format_of_media_type(media_type: &str) -> Option<String> {
+pub(crate) fn format_of_media_type(media_type: &str) -> Option<String> {
     let subtype = media_type.strip_prefix("image/")?;
     let name = subtype.split(['+', ';']).next()?.trim();
     (!name.is_empty()).then(|| name.to_ascii_lowercase())
@@ -265,7 +265,7 @@ fn format_of_media_type(media_type: &str) -> Option<String> {
 
 /// The image format from the first bytes of its base64 text (the encoded
 /// file signature), without decoding anything.
-fn sniff_format(b64: &str) -> Option<String> {
+pub(crate) fn sniff_format(b64: &str) -> Option<String> {
     const SIGNATURES: &[(&str, &str)] = &[
         ("iVBORw0KGgo", "png"),
         ("/9j/", "jpeg"),
@@ -281,7 +281,7 @@ fn sniff_format(b64: &str) -> Option<String> {
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before it).
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -309,7 +309,6 @@ mod tests {
     fn only_kinds_with_an_images_endpoint_have_a_dialect() {
         for kind in [
             ProviderKind::Openai,
-            ProviderKind::Google,
             ProviderKind::Xai,
             ProviderKind::Together,
             ProviderKind::Openrouter,
@@ -319,6 +318,8 @@ mod tests {
         }
         for kind in [
             ProviderKind::Groq,
+            // Gemini has its own native module (`google::image`).
+            ProviderKind::Google,
             ProviderKind::Mistral,
             ProviderKind::Anthropic,
             ProviderKind::Deepseek,
@@ -336,7 +337,7 @@ mod tests {
         assert_eq!(openai.response_format("gpt-image-2"), None);
         assert_eq!(openai.response_format("dall-e-3"), Some("b64_json"));
         assert_eq!(
-            ImageDialect::B64Json.response_format("gemini-3.1-flash-image"),
+            ImageDialect::B64Json.response_format("grok-imagine-image-2.0"),
             Some("b64_json")
         );
         assert_eq!(ImageDialect::Together.response_format("x"), Some("base64"));
