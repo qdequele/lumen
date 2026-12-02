@@ -6,6 +6,24 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- `sqlx` 0.9.0 to 0.9.1, which accepts `libsqlite3-sys` 0.40 and so bundles
+  a SQLite with the fix for RUSTSEC-2026-0459 (uninitialized page-cache
+  memory read through a crafted `-wal` file). The advisory exception is
+  removed from `deny.toml` and the `cargo audit` CI step.
+
+### Changed
+
+- Dependency refresh: `notify` 8 to 9 (config hot reload), `toml` 0.8 to 1
+  (boot-key classification and `lumen config migrate`), `jsonschema` 0.61
+  to 0.64 (dev only), `hyper` 1.13, plus semver-compatible updates across
+  the lockfile. `reqwest` stays on 0.12: 0.13 swaps the TLS crypto provider
+  and the root store, a change to every upstream call that needs its own
+  rollout. The Docker build stage moves to `rust:1.100-alpine`, and the
+  `monitoring/` stack to Prometheus v3.16.0 and Grafana 12.4.16. The
+  licence allowlist gains `BSL-1.0` (`xxhash-rust`, via `notify` 9).
+
 ### Fixed
 
 - **Gemini image models answered `502` (`LM-3003`, upstream 404).** 0.12.0

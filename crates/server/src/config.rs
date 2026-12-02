@@ -1645,13 +1645,15 @@ enum Layer {
 
 /// Every key of `toml_text` with its layer, in document order: top-level
 /// keys by name, except `[auth]`, which is split into its own dotted keys
-/// (`auth.enabled`, `auth.retention_days`, ...). Parses with plain
-/// `toml::Value`, not `Config`, so a document that is otherwise invalid still
+/// (`auth.enabled`, `auth.retention_days`, ...). Parses with a plain
+/// `toml::Table`, not `Config`, so a document that is otherwise invalid still
 /// gets the specific boot/dynamic error from the callers below instead of a
 /// generic parse failure. The single source of the classification both
 /// [`ensure_boot_only`] and [`ensure_dynamic_only`] enforce.
 fn classify_keys(toml_text: &str, label: &str) -> Result<Vec<(String, Layer)>, ConfigError> {
-    let value: toml::Value =
+    // Parse as a document (`toml::Table`): since toml 1, `toml::Value`'s
+    // `FromStr` parses a single TOML value, not a whole document.
+    let table: toml::Table =
         toml_text
             .parse()
             .map_err(|e: toml::de::Error| ConfigError::Parse {
@@ -1660,12 +1662,7 @@ fn classify_keys(toml_text: &str, label: &str) -> Result<Vec<(String, Layer)>, C
                 summary: format!("TOML parse error at {}", toml_position(toml_text, e.span())),
             })?;
     let mut keys = Vec::new();
-    // A syntactically valid TOML document is always a table at the top
-    // level; `toml::Value::parse` cannot produce anything else here.
-    let Some(table) = value.as_table() else {
-        return Ok(keys);
-    };
-    for (key, entry) in table {
+    for (key, entry) in &table {
         if BOOT_TOP_LEVEL_KEYS.contains(&key.as_str()) {
             keys.push((key.clone(), Layer::Boot));
         } else if key == "auth" {

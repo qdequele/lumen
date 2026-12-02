@@ -70,12 +70,12 @@ prometheus = { version = "0.14", default-features = false }
 
 # Config
 figment = { version = "0.10", features = ["toml", "env"] }
-notify = "8"
+notify = "9"
 # Direct TOML parsing (ADR 012 boot-vs-dynamic layer classification): figment
 # does not expose a generic `Value`, so the boot-only key allowlist walks a
-# `toml::Value` table directly. Same version figment vendors internally, so
-# this adds no new major version to the dependency graph.
-toml = "0.8"
+# `toml::Value` table directly. toml 1 shares its parser and datetime crates
+# with toml_edit 0.25 below; figment still vendors its own toml 0.8.
+toml = "1"
 # Format-preserving TOML document editing (ADR 012 Task 7): comments and
 # formatting outside the edited table survive an admin `upsert_provider` /
 # `replace_section`, unlike a parse-mutate-reserialize round trip through
