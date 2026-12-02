@@ -10,6 +10,15 @@ name: Prepare release
 # pull requests" (Settings > Actions > General). A PR opened with
 # GITHUB_TOKEN gets no `pull_request` CI run, so this workflow dispatches
 # ci.yml on the release branch: its checks report on the PR's head commit.
+#
+# With `ship` on, the same run does the whole release with no human step: it
+# waits for that CI run, merges the release PR, then tags the merge commit and
+# runs release.yml (through release-on-merge.yml, called here because a merge
+# made with GITHUB_TOKEN starts no workflow of its own; for the same reason it
+# dispatches ci.yml on main, so the merge commit gets its checks). The Lab's
+# Admin > Deploys starts it this way ("Release").
+
+run-name: "Prepare release (${{ inputs.version || inputs.bump }})${{ inputs.ship && ', then ship it' || '' }}"
 
 on:
   workflow_dispatch:
@@ -23,6 +32,10 @@ on:
         description: "Exact X.Y.Z instead of a bump (optional)"
         type: string
         required: false
+      ship:
+        description: "Also merge the release PR once its CI is green, tag it and publish the release"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -39,6 +52,12 @@ jobs:
       contents: write # push the release branch
       pull-requests: write # open or edit the release PR
       actions: write # dispatch ci.yml on the release branch
+    outputs:
+      tag: ${{ steps.prepare.outputs.tag }}
+      branch: ${{ steps.pr.outputs.branch }}
+      pr: ${{ steps.pr.outputs.pr }}
+      sha: ${{ steps.pr.outputs.sha }}
+      title: ${{ steps.pr.outputs.title }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -54,6 +73,7 @@ jobs:
         run: scripts/prepare-release.sh "${VERSION:-$BUMP}"
 
       - name: Commit, push and open or update the PR
+        id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.prepare.outputs.version }}
@@ -82,7 +102,102 @@ jobs:
             echo "updated PR #$pr"
           else
             gh pr create --base main --head "$branch" --title "$title" --body-file "$RUNNER_TEMP/body.md"
+            pr=$(gh pr list --head "$branch" --base main --state open --json number --jq '.[0].number // empty')
           fi
+          {
+            echo "branch=$branch"
+            echo "pr=$pr"
+            echo "sha=$(git rev-parse HEAD)"
+            echo "title=$title"
+          } >> "$GITHUB_OUTPUT"
 
           gh workflow run ci.yml --ref "$branch"
           echo "### Release PR for $TAG is open; CI was dispatched on $branch" >> "$GITHUB_STEP_SUMMARY"
+
+  # --- ship: the rest of the release, in this run ----------------------------
+
+  ci:
+    name: wait for CI on the release PR
+    if: inputs.ship
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      checks: read
+    steps:
+      - name: Wait for the CI run dispatched on the release branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          run=""
+          for _ in $(seq 1 30); do
+            run=$(gh run list --workflow ci.yml --branch "$BRANCH" --commit "$SHA" --event workflow_dispatch \
+              --json databaseId --jq '.[0].databaseId // empty')
+            [ -n "$run" ] && break
+            sleep 10
+          done
+          if [ -z "$run" ]; then
+            echo "::error::no CI run found for $SHA on $BRANCH" >&2
+            exit 1
+          fi
+          echo "waiting for CI run $run"
+          gh run watch "$run" --exit-status --interval 30 >/dev/null || {
+            echo "::error::CI failed on the release PR: fix main, then run this workflow again" >&2
+            gh run view "$run" --json jobs --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"' >&2
+            exit 1
+          }
+
+  merge:
+    name: merge the release PR
+    needs: [prepare, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # merge into main
+      pull-requests: write
+      actions: write # dispatch ci.yml on main
+    outputs:
+      sha: ${{ steps.merge.outputs.sha }}
+    steps:
+      - name: Merge
+        id: merge
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ needs.prepare.outputs.pr }}
+          SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          # Only the commit CI just checked: a push to the branch since then refuses the merge.
+          gh pr merge "$PR" --merge --match-head-commit "$SHA"
+          sha=$(gh pr view "$PR" --json mergeCommit --jq '.mergeCommit.oid // empty')
+          if [ -z "$sha" ]; then
+            echo "::error::PR #$PR has no merge commit" >&2
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # A push made with GITHUB_TOKEN starts no CI: without this run the merge
+      # commit would have no checks, and a box that deploys green main commits
+      # would wait on it forever. Never fails the release: the merge is done.
+      - name: Run CI on main
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: gh workflow run ci.yml --ref main
+
+  release:
+    name: tag and release
+    needs: [prepare, merge]
+    uses: ./.github/workflows/release-on-merge.yml
+    with:
+      sha: ${{ needs.merge.outputs.sha }}
+      title: ${{ needs.prepare.outputs.title }}
+    permissions:
+      contents: write
+      packages: write
+    # LAB_DISPATCH_TOKEN (optional) for the Lab notification.
+    secrets: inherit
