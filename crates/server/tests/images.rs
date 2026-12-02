@@ -450,3 +450,115 @@ async fn a_failed_image_attempt_is_not_retried_on_the_same_model() {
     assert!(resp.status().is_server_error());
     assert!(upstream.received_requests().await.unwrap().len() - before > 1);
 }
+
+// ---- POST /v1/images/edits (ADR 025) ----
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+async fn mount_vectorize(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/svgs/vectorizations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 5,
+            "data": [{ "mime_type": "image/svg+xml", "svg": SVG }],
+            "usage": { "input_tokens": 1100, "output_tokens": 800, "total_tokens": 1900 }
+        })))
+        .mount(upstream)
+        .await;
+}
+
+#[tokio::test]
+async fn a_json_edit_vectorizes_through_quiver() {
+    let upstream = MockServer::start().await;
+    mount_vectorize(&upstream).await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), LIMIT).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/images/edits"))
+        .json(&json!({
+            "model": "quiver/arrow",
+            "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["output_format"], "svg");
+    assert_eq!(decode(&body["data"][0]["b64_json"]), SVG);
+    assert_eq!(body["usage"]["total_tokens"], 1900);
+
+    let requests = upstream.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent["model"], "arrow-2");
+    assert_eq!(sent["image"], json!({ "base64": "iVBORw0KGgo" }));
+}
+
+#[tokio::test]
+async fn a_multipart_edit_as_the_openai_sdks_send_it_is_served() {
+    let upstream = MockServer::start().await;
+    mount_vectorize(&upstream).await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), LIMIT).await;
+
+    let boundary = "lumen-test-boundary";
+    let mut body = Vec::new();
+    for (name, value) in [("model", "quiver/arrow"), ("target_size", "512")] {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"logo.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(PNG);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/images/edits"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+
+    let requests = upstream.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let b64 = base64::engine::general_purpose::STANDARD.encode(PNG);
+    assert_eq!(sent["image"], json!({ "base64": b64 }));
+    // A numeric form field is forwarded as a number.
+    assert_eq!(sent["target_size"], 512);
+}
+
+#[tokio::test]
+async fn edit_contract_violations_are_lm_1001_before_any_upstream_call() {
+    let upstream = MockServer::start().await;
+    mount_vectorize(&upstream).await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), LIMIT).await;
+
+    for body in [
+        json!({ "model": "quiver/arrow" }),
+        json!({ "model": "quiver/arrow", "images": [{ "image_url": "file:///etc/passwd" }] }),
+        json!({ "model": "quiver/arrow", "stream": true, "images": [{ "image_url": "https://x/a.png" }] }),
+        // Quiver refuses a mask: a client fault, not an upstream one.
+        json!({ "model": "quiver/arrow", "prompt": "p", "images": [{ "image_url": "https://x/a.png" }], "mask": { "image_url": "https://x/m.png" } }),
+    ] {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/images/edits"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{body}");
+        let err: Value = resp.json().await.unwrap();
+        assert_eq!(err["error"]["code"], "LM-1001", "{body}: {err}");
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+}

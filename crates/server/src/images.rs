@@ -1,4 +1,10 @@
-//! `POST /v1/images/generations` - OpenAI-format image generation (ADR 024).
+//! `POST /v1/images/generations` - OpenAI-format image generation (ADR 024)
+//! and `POST /v1/images/edits` - image in, image out (ADR 025).
+//!
+//! Both run the same pipeline; only the request and the provider method
+//! differ (see [`ImageJob`]). An edit body is JSON in OpenAI's shape
+//! (`images: [{ image_url }]`) or `multipart/form-data` as the OpenAI SDKs
+//! send it (see [`crate::image_multipart`]).
 //!
 //! Flow: validate -> route (model -> provider chain) -> admit (budget/quota,
 //! memory only) -> generate (retry/fallback) -> settle (ADR 003 tokens, cost)
@@ -13,8 +19,12 @@ use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
-use lumen_core::{tokens, Capability, ImageResponse, ImageUsage, ProviderError};
+use lumen_core::{
+    tokens, Capability, ImageEditRequest, ImageProvider, ImageRequest, ImageResponse, ImageUsage,
+    ProviderError,
+};
 use lumen_router::retry::RetryPolicy;
+use serde_json::{Map, Value};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -41,33 +51,125 @@ const DEFAULT_RESERVED_OUTPUT_TOKENS: u64 = 8_192;
 /// an opaque proxy error.
 const MIN_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(270);
 
+/// What an image request asks a provider to do.
+#[derive(Debug, Clone)]
+pub enum ImageJob {
+    /// Text to image (`/v1/images/generations`).
+    Generate(ImageRequest),
+    /// Image(s) to image (`/v1/images/edits`).
+    Edit(ImageEditRequest),
+}
+
+impl ImageJob {
+    fn model(&self) -> &str {
+        match self {
+            Self::Generate(r) => &r.model,
+            Self::Edit(r) => &r.model,
+        }
+    }
+
+    fn count(&self) -> u32 {
+        match self {
+            Self::Generate(r) => r.count(),
+            Self::Edit(r) => r.count(),
+        }
+    }
+
+    fn extra(&self) -> &Map<String, Value> {
+        match self {
+            Self::Generate(r) => &r.extra,
+            Self::Edit(r) => &r.extra,
+        }
+    }
+
+    fn estimated_input(&self) -> u64 {
+        match self {
+            Self::Generate(r) => tokens::estimate_image_prompt(r),
+            Self::Edit(r) => tokens::estimate_image_edit_prompt(r),
+        }
+    }
+
+    fn facts<'a>(&'a self, headers: &'a HeaderMap, key: Option<&AuthedKey>) -> Facts<'a> {
+        match self {
+            Self::Generate(r) => Facts::image(headers, key, r),
+            Self::Edit(r) => Facts::image_edit(headers, key, r),
+        }
+    }
+
+    /// Call `provider` with a copy of the request carrying `upstream_id`.
+    async fn call(
+        &self,
+        provider: &dyn ImageProvider,
+        upstream_id: &str,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        match self {
+            Self::Generate(r) => {
+                let mut r = r.clone();
+                upstream_id.clone_into(&mut r.model);
+                provider.generate_image(r, cancel).await
+            }
+            Self::Edit(r) => {
+                let mut r = r.clone();
+                upstream_id.clone_into(&mut r.model);
+                provider.edit_image(r, cancel).await
+            }
+        }
+    }
+}
+
 /// Handle an image generation request.
-// One straight-line request pipeline, like the other capability handlers.
-#[allow(clippy::too_many_lines)]
 pub async fn images_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
     key: Option<Extension<AuthedKey>>,
     Extension(mark): Extension<UpstreamMark>,
-    payload: Result<Json<lumen_core::ImageRequest>, JsonRejection>,
+    payload: Result<Json<ImageRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     // Malformed body -> LM-1001 in our envelope; over the limit -> LM-1002.
     let Json(req) = payload.map_err(|e| body_rejection(&e, state.body_limit))?;
     // Blank prompt, `n` out of range, `response_format = "url"`, `stream`:
     // LM-1001 before any routing.
     req.validate()?;
+    run(state, &headers, key, &mark, ImageJob::Generate(req)).await
+}
 
+/// Handle an image edit request (JSON or multipart body).
+pub async fn image_edits_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    key: Option<Extension<AuthedKey>>,
+    Extension(mark): Extension<UpstreamMark>,
+    request: axum::extract::Request,
+) -> Result<Response, ApiError> {
+    let req = crate::image_multipart::edit_request(&state, request).await?;
+    // No images, a bad image URL, `n` out of range, `response_format =
+    // "url"`, `stream`: LM-1001 before any routing.
+    req.validate()?;
+    run(state, &headers, key, &mark, ImageJob::Edit(req)).await
+}
+
+/// The shared pipeline of both image routes.
+// One straight-line request pipeline, like the other capability handlers.
+#[allow(clippy::too_many_lines)]
+async fn run(
+    state: AppState,
+    headers: &HeaderMap,
+    key: Option<Extension<AuthedKey>>,
+    mark: &UpstreamMark,
+    job: ImageJob,
+) -> Result<Response, ApiError> {
     // A deprecated bare id resolves to its `provider/model` id. An account
     // key also resolves its account's own virtual models (ADR 022).
     let account = key.as_deref().and_then(|k| k.0.account_ref());
     let account = account.as_deref().map(String::as_str);
-    let client_model = state.resilience.canonical_model_for(account, &req.model);
+    let client_model = state.resilience.canonical_model_for(account, job.model());
     // Facts are only built for a virtual model (ADR 014).
     let mut decision =
         state
             .resilience
             .decide_for(Capability::ImageGeneration, account, &client_model, |_| {
-                Facts::image(&headers, key.as_deref(), &req)
+                job.facts(headers, key.as_deref())
             })?;
     let chain = lumen_router::resolve_image_decision(&state.registry, &mut decision)?;
     let Some(first) = chain.first() else {
@@ -97,8 +199,8 @@ pub async fn images_handler(
     // output, so the reservation covers it: the request's own cap per image,
     // or a default, times `n`. Settled to the real count below.
     let pricing = state.pricing();
-    let estimated_input = tokens::estimate_image_prompt(&req);
-    let reserved_output = reserved_output_tokens(&req);
+    let estimated_input = job.estimated_input();
+    let reserved_output = reserved_output_tokens(job.extra(), job.count());
     // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
@@ -110,11 +212,11 @@ pub async fn images_handler(
         0.0
     } else {
         pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.image_cost(&primary, u64::from(req.count()))
+            + pricing.image_cost(&primary, u64::from(job.count()))
     };
     let mut accounting = Accounting::begin(
         &state,
-        &headers,
+        headers,
         key.as_deref(),
         Target {
             capability: "image_generation",
@@ -140,8 +242,7 @@ pub async fn images_handler(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
-            let (keys, registry, mark, req, cancel) =
-                (&keys, &*state.registry, &mark, &req, &cancel);
+            let (keys, registry, job, cancel) = (&keys, &*state.registry, &job, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::ImageProvider>>| async move {
@@ -149,9 +250,8 @@ pub async fn images_handler(
                         provider: provider_name.to_owned(),
                     })?;
                     mark.mark();
-                    let mut attempt_req = req.clone();
-                    link.upstream_id.clone_into(&mut attempt_req.model);
-                    provider.generate_image(attempt_req, cancel.clone()).await
+                    job.call(provider.as_ref(), &link.upstream_id, cancel.clone())
+                        .await
                 };
                 keys.attempt(
                     registry,
@@ -201,13 +301,13 @@ pub async fn images_handler(
 /// The output tokens to reserve before the call: the request's
 /// `max_output_tokens` per image when it sets one, else
 /// [`DEFAULT_RESERVED_OUTPUT_TOKENS`], times the image count.
-fn reserved_output_tokens(req: &lumen_core::ImageRequest) -> u64 {
-    req.extra
+fn reserved_output_tokens(extra: &Map<String, Value>, count: u32) -> u64 {
+    extra
         .get("max_output_tokens")
-        .and_then(serde_json::Value::as_u64)
+        .and_then(Value::as_u64)
         .filter(|v| u32::try_from(*v).is_ok())
         .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
-        .saturating_mul(u64::from(req.count()))
+        .saturating_mul(u64::from(count))
 }
 
 /// ADR 003: upstream-reported usage wins; a count the upstream left at zero
@@ -303,19 +403,20 @@ mod tests {
 
     #[test]
     fn the_reservation_covers_every_image() {
-        let req = |json: &str| serde_json::from_str::<lumen_core::ImageRequest>(json).unwrap();
+        let reserved = |json: &str| {
+            let r = serde_json::from_str::<ImageRequest>(json).unwrap();
+            reserved_output_tokens(&r.extra, r.count())
+        };
         assert_eq!(
-            reserved_output_tokens(&req(r#"{"model":"m","prompt":"p"}"#)),
+            reserved(r#"{"model":"m","prompt":"p"}"#),
             DEFAULT_RESERVED_OUTPUT_TOKENS
         );
         assert_eq!(
-            reserved_output_tokens(&req(r#"{"model":"m","prompt":"p","n":4}"#)),
+            reserved(r#"{"model":"m","prompt":"p","n":4}"#),
             4 * DEFAULT_RESERVED_OUTPUT_TOKENS
         );
         assert_eq!(
-            reserved_output_tokens(&req(
-                r#"{"model":"m","prompt":"p","n":2,"max_output_tokens":1000}"#
-            )),
+            reserved(r#"{"model":"m","prompt":"p","n":2,"max_output_tokens":1000}"#),
             2000
         );
     }

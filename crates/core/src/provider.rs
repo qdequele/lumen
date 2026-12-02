@@ -10,7 +10,7 @@ use crate::chat::{ChatChunk, ChatCompletion, ChatRequest, ChatResponse};
 use crate::decisions::{DecisionLimits, DecisionRequest, DecisionResponse};
 use crate::embed::{EmbedCompletion, EmbedRequest, EmbedResponse};
 use crate::error::{GatewayError, ProviderError};
-use crate::image::{ImageRequest, ImageResponse};
+use crate::image::{ImageEditRequest, ImageRequest, ImageResponse};
 use crate::rerank::{RerankRequest, RerankResponse};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -190,4 +190,23 @@ pub trait ImageProvider: Send + Sync {
         req: ImageRequest,
         cancel: CancellationToken,
     ) -> Result<ImageResponse, ProviderError>;
+
+    /// Produce `req.count()` images from the input images in `req` (ADR
+    /// 025), with `req.model` already the upstream id. A provider whose
+    /// upstream takes no input image keeps this default: a client fault
+    /// (`LM-1001`), refused before any upstream call.
+    async fn edit_image(
+        &self,
+        req: ImageEditRequest,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        let _ = (req, cancel);
+        Err(ProviderError::UnsupportedInput {
+            provider: self.image_provider_name().to_owned(),
+            reason: "image edits (input images)".to_owned(),
+        })
+    }
+
+    /// The configured provider name, for errors.
+    fn image_provider_name(&self) -> &str;
 }

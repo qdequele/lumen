@@ -49,7 +49,7 @@ pub use embed::{
 pub use error::{
     BudgetScope, ErrorBody, ErrorEnvelope, ErrorType, GatewayError, ProviderError, QuotaKind,
 };
-pub use image::{ImageData, ImageRequest, ImageResponse, ImageUsage};
+pub use image::{ImageData, ImageEditRequest, ImageInput, ImageRequest, ImageResponse, ImageUsage};
 pub use media::{measure_media, MediaTypeUsage, MediaUsage};
 pub use provider::{
     ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, RerankProvider,

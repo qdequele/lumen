@@ -32,6 +32,7 @@
 # Image generation
 
 - [Image generation](images/generation.md)
+- [Image edits](images/edits.md)
 
 # Routing
 

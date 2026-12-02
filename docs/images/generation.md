@@ -142,5 +142,6 @@ The prompt and the generated images are never logged and never stored.
 
 ## Not served yet
 
-Streaming (partial images), image edits (`/v1/images/edits`), image-to-SVG
-vectorization and hosted image URLs.
+Streaming (partial images) and hosted image URLs. Image edits and
+image-to-SVG vectorization are served by `POST /v1/images/edits`, see
+[Image edits](edits.md).

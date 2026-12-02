@@ -92,6 +92,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/v1/rerank", post(rerank::rerank_handler))
         .route("/v1/decisions", post(decisions::decisions_handler))
         .route("/v1/images/generations", post(images::images_handler))
+        .route("/v1/images/edits", post(images::image_edits_handler))
         // Added before the auth layer so it runs inside it: it needs the
         // `AuthedKey` extension to credit the key's bandwidth.
         .route_layer(middleware::from_fn(crate::bandwidth::count_bandwidth))

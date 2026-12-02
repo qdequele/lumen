@@ -6,7 +6,10 @@
 use std::cell::OnceCell;
 
 use axum::http::HeaderMap;
-use lumen_core::{tokens, ChatRequest, EmbedRequest, ImageRequest, MessageContent, RerankRequest};
+use lumen_core::{
+    tokens, ChatRequest, EmbedRequest, ImageEditRequest, ImageRequest, MessageContent,
+    RerankRequest,
+};
 use lumen_router::virtual_models::FactSource;
 use serde_json::Value;
 
@@ -96,6 +99,20 @@ impl<'a> Facts<'a> {
             headers,
             key,
             Box::new(move || tokens::estimate_image_prompt(req)),
+        )
+    }
+
+    /// Facts of an image edit request (ADR 025).
+    #[must_use]
+    pub fn image_edit(
+        headers: &'a HeaderMap,
+        key: Option<&AuthedKey>,
+        req: &'a ImageEditRequest,
+    ) -> Self {
+        Self::new(
+            headers,
+            key,
+            Box::new(move || tokens::estimate_image_edit_prompt(req)),
         )
     }
 

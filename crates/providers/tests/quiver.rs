@@ -249,3 +249,124 @@ async fn cancellation_aborts_the_upstream_call() {
     assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
     assert!(started.elapsed() < Duration::from_secs(5));
 }
+
+// ---- Image in, SVG out (ADR 025) ----
+
+fn edit(body: Value) -> lumen_core::ImageEditRequest {
+    serde_json::from_value(body).expect("valid edit request")
+}
+
+async fn mock_at(endpoint: &str) -> MockServer {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(endpoint))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 1,
+            "data": [{ "mime_type": "image/svg+xml", "svg": SVG }],
+            "credits": 1,
+            "usage": { "input_tokens": 0, "output_tokens": 0, "total_tokens": 0 }
+        })))
+        .mount(&mock)
+        .await;
+    mock
+}
+
+#[tokio::test]
+async fn an_edit_without_prompt_vectorizes_the_image() {
+    let mock = mock_at("/v1/svgs/vectorizations").await;
+    let resp = provider(&mock)
+        .edit_image(
+            edit(json!({
+                "model": "arrow-2",
+                "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo" }],
+                "auto_crop": true,
+                "target_size": 512,
+                "size": "1024x1024"
+            })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("vectorization succeeds");
+    assert_eq!(resp.output_format.as_deref(), Some("svg"));
+    assert_eq!(decode(&resp.data[0].b64_json), SVG);
+    // Compatibility zeros of a fixed-credit model: estimated by the gateway.
+    assert!(resp.usage.is_none());
+
+    let requests = mock.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    // The data URI is sent as bare base64; Quiver options are forwarded,
+    // OpenAI-only ones dropped.
+    assert_eq!(
+        body,
+        json!({
+            "model": "arrow-2",
+            "image": { "base64": "iVBORw0KGgo" },
+            "stream": false,
+            "auto_crop": true,
+            "target_size": 512
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_edit_with_prompt_generates_with_the_images_as_references() {
+    let mock = mock_at("/v1/svgs/generations").await;
+    provider(&mock)
+        .edit_image(
+            edit(json!({
+                "model": "arrow-2",
+                "prompt": "the same logo, in blue",
+                "images": [
+                    { "image_url": "https://example.com/logo.png" },
+                    { "image_url": "data:image/webp;base64,UklGR" }
+                ],
+                "references": ["https://ignored.example"],
+                "instructions": "flat"
+            })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("generation succeeds");
+
+    let requests = mock.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body,
+        json!({
+            "model": "arrow-2",
+            "prompt": "the same logo, in blue",
+            "stream": false,
+            "instructions": "flat",
+            "references": [
+                { "url": "https://example.com/logo.png" },
+                { "base64": "UklGR" }
+            ]
+        })
+    );
+}
+
+#[tokio::test]
+async fn edits_quiver_cannot_serve_are_refused_before_any_upstream_call() {
+    let mock = MockServer::start().await;
+    let img = json!({ "image_url": "https://example.com/a.png" });
+    for body in [
+        // Vectorizing takes exactly one image, one output.
+        json!({ "model": "arrow-2", "images": [img, img] }),
+        json!({ "model": "arrow-2", "n": 2, "images": [img] }),
+        // No masks, no raster output.
+        json!({ "model": "arrow-2", "prompt": "p", "images": [img], "mask": img }),
+        json!({ "model": "arrow-2", "output_format": "png", "images": [img] }),
+        // At most 14 references.
+        json!({ "model": "arrow-2", "prompt": "p", "images": vec![img.clone(); 15] }),
+    ] {
+        let err = provider(&mock)
+            .edit_image(edit(body.clone()), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::UnsupportedInput { .. }),
+            "{body}: {err:?}"
+        );
+    }
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}

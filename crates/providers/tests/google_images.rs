@@ -259,3 +259,71 @@ async fn cancellation_aborts_the_upstream_call() {
     assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+// ---- Edits (ADR 025) ----
+
+fn edit(body: Value) -> lumen_core::ImageEditRequest {
+    let mut req: lumen_core::ImageEditRequest =
+        serde_json::from_value(body).expect("valid edit request");
+    "gemini-nano-banana-2.1".clone_into(&mut req.model);
+    req
+}
+
+#[tokio::test]
+async fn an_edit_sends_the_input_images_as_inline_parts_after_the_prompt() {
+    let mock = mock_returning(
+        200,
+        interaction(&json!({ "type": "image", "mime_type": "image/png", "data": PNG_B64 })),
+    )
+    .await;
+    let resp = route(&mock)
+        .provider
+        .edit_image(
+            edit(json!({
+                "model": "x",
+                "prompt": "put the cat on the sofa",
+                "images": [
+                    { "image_url": "data:image/jpeg;base64,/9j/AAAA" },
+                    { "image_url": "data:image/png;base64,iVBORw0KGgo" }
+                ]
+            })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("edit succeeds");
+    assert_eq!(resp.data[0].b64_json, PNG_B64);
+
+    let requests = mock.received_requests().await.unwrap();
+    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(
+        body["input"],
+        json!([
+            { "type": "text", "text": "put the cat on the sofa" },
+            { "type": "image", "data": "/9j/AAAA", "mime_type": "image/jpeg" },
+            { "type": "image", "data": "iVBORw0KGgo", "mime_type": "image/png" }
+        ])
+    );
+    assert_eq!(body["store"], false);
+}
+
+#[tokio::test]
+async fn edits_gemini_cannot_serve_are_refused_before_any_upstream_call() {
+    let mock = MockServer::start().await;
+    let data = json!({ "image_url": "data:image/png;base64,iVBO" });
+    for body in [
+        json!({ "model": "x", "images": [data] }),
+        json!({ "model": "x", "prompt": "p", "images": [{ "image_url": "https://x/a.png" }] }),
+        json!({ "model": "x", "prompt": "p", "images": [data], "mask": data }),
+    ] {
+        let err = route(&mock)
+            .provider
+            .edit_image(edit(body.clone()), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::UnsupportedInput { .. }),
+            "{body}: {err:?}"
+        );
+    }
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}

@@ -181,6 +181,26 @@ pub fn estimate_image_prompt(req: &crate::image::ImageRequest) -> u64 {
     estimate_text(&req.prompt) + instructions
 }
 
+/// Estimate the input tokens of an image edit request (ADR 025): the prompt
+/// and any `instructions` as text, plus the flat per-image estimate for each
+/// input image and the mask (the bytes are never decoded).
+#[must_use]
+pub fn estimate_image_edit_prompt(req: &crate::image::ImageEditRequest) -> u64 {
+    let instructions = req
+        .extra
+        .get("instructions")
+        .and_then(serde_json::Value::as_str)
+        .map_or(0, estimate_text);
+    let images = u64::try_from(req.images.len() + usize::from(req.mask.is_some()))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(estimate_image_tokens(None));
+    req.prompt
+        .as_deref()
+        .map_or(0, estimate_text)
+        .saturating_add(instructions)
+        .saturating_add(images)
+}
+
 /// Output tokens assumed for one raster image when the upstream reports no
 /// usage: what Gemini bills for an image up to 1024x1024. A flat figure, like
 /// [`estimate_image_tokens`] on the input side: the size in bytes of a

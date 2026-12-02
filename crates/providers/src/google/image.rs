@@ -14,13 +14,20 @@
 //!
 //! `store = false` on every call: the gateway keeps no state, and nothing the
 //! caller sends should be retained upstream for a later turn.
+//!
+//! An edit (ADR 025) is the same interaction with the input images added
+//! after the prompt as inline `image` parts. Only base64 data URIs are
+//! accepted: the gateway never fetches a remote URL, and the Interactions
+//! API does not take arbitrary ones. Masks are not supported.
 
 use async_trait::async_trait;
 use futures::future::try_join_all;
 use lumen_core::{
-    ImageData, ImageProvider, ImageRequest, ImageResponse, ImageUsage, ProviderError,
+    ImageData, ImageEditRequest, ImageProvider, ImageRequest, ImageResponse, ImageUsage,
+    ProviderError,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Map;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -34,7 +41,7 @@ const API_REVISION: &str = "2026-05-20";
 #[derive(Serialize)]
 struct InteractionRequest<'a> {
     model: &'a str,
-    input: [InteractionInput<'a>; 1],
+    input: &'a [InteractionInput<'a>],
     response_format: ResponseFormat<'a>,
     store: bool,
 }
@@ -43,7 +50,22 @@ struct InteractionRequest<'a> {
 struct InteractionInput<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
-    text: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    /// Base64 bytes of an `image` part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mime_type: Option<&'a str>,
+}
+
+/// What one interaction is asked to do: the prompt, any input images, and
+/// the output options.
+struct Job<'a> {
+    model: &'a str,
+    input: Vec<InteractionInput<'a>>,
+    output_format: Option<&'a str>,
+    extra: &'a Map<String, Value>,
 }
 
 #[derive(Serialize)]
@@ -115,21 +137,17 @@ struct Generated {
 impl GoogleProvider {
     async fn generate_one(
         &self,
-        req: &ImageRequest,
+        job: &Job<'_>,
         cancel: &CancellationToken,
     ) -> Result<Generated, ProviderError> {
-        let text_field = |name: &str| req.extra.get(name).and_then(Value::as_str);
+        let text_field = |name: &str| job.extra.get(name).and_then(Value::as_str);
         let body = InteractionRequest {
-            model: &req.model,
-            input: [InteractionInput {
-                kind: "text",
-                text: &req.prompt,
-            }],
+            model: job.model,
+            input: &job.input,
             response_format: ResponseFormat {
                 kind: "image",
-                mime_type: req
+                mime_type: job
                     .output_format
-                    .as_deref()
                     .map(|format| format!("image/{}", format.to_ascii_lowercase())),
                 aspect_ratio: text_field("aspect_ratio"),
                 image_size: text_field("image_size"),
@@ -188,7 +206,78 @@ impl ImageProvider for GoogleProvider {
         req: ImageRequest,
         cancel: CancellationToken,
     ) -> Result<ImageResponse, ProviderError> {
-        let calls = (0..req.count()).map(|_| self.generate_one(&req, &cancel));
+        let job = Job {
+            model: &req.model,
+            input: vec![text_part(&req.prompt)],
+            output_format: req.output_format.as_deref(),
+            extra: &req.extra,
+        };
+        self.run(&job, req.count(), &cancel).await
+    }
+
+    async fn edit_image(
+        &self,
+        req: ImageEditRequest,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        let unsupported = |reason: &str| ProviderError::UnsupportedInput {
+            provider: self.provider_name.clone(),
+            reason: reason.to_owned(),
+        };
+        let Some(prompt) = req.prompt() else {
+            return Err(unsupported("an image edit without a `prompt`"));
+        };
+        if req.mask.is_some() {
+            return Err(unsupported("a mask"));
+        }
+        let mut input = Vec::with_capacity(req.images.len() + 1);
+        input.push(text_part(prompt));
+        for image in &req.images {
+            let Some((mime_type, data)) = image.as_data_uri() else {
+                return Err(unsupported(
+                    "a remote image URL (send the image as a base64 data URI)",
+                ));
+            };
+            input.push(InteractionInput {
+                kind: "image",
+                text: None,
+                data: Some(data),
+                mime_type: Some(mime_type),
+            });
+        }
+        let job = Job {
+            model: &req.model,
+            input,
+            output_format: req.output_format.as_deref(),
+            extra: &req.extra,
+        };
+        self.run(&job, req.count(), &cancel).await
+    }
+
+    fn image_provider_name(&self) -> &str {
+        &self.provider_name
+    }
+}
+
+fn text_part(text: &str) -> InteractionInput<'_> {
+    InteractionInput {
+        kind: "text",
+        text: Some(text),
+        data: None,
+        mime_type: None,
+    }
+}
+
+impl GoogleProvider {
+    /// `count` concurrent interactions of `job`, their images and usage added
+    /// up.
+    async fn run(
+        &self,
+        job: &Job<'_>,
+        count: u32,
+        cancel: &CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        let calls = (0..count).map(|_| self.generate_one(job, cancel));
         let images = try_join_all(calls).await?;
 
         let input_tokens = images
@@ -213,7 +302,7 @@ impl ImageProvider for GoogleProvider {
                     revised_prompt: None,
                 })
                 .collect(),
-            output_format: output_format.or(req.output_format),
+            output_format: output_format.or_else(|| job.output_format.map(str::to_owned)),
             // No counts: the gateway estimates (ADR 003).
             usage: (input_tokens > 0 || output_tokens > 0).then_some(ImageUsage {
                 input_tokens,
