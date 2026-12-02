@@ -7,7 +7,7 @@
 # --- build stage: static musl binary --------------------------------------
 # Alpine's Rust defaults to the *-musl target, producing a fully static binary.
 # build-base gives the C toolchain that libsqlite3-sys (bundled) needs.
-FROM rust:1.99-alpine AS builder
+FROM rust:1.100-alpine AS builder
 RUN apk add --no-cache musl-dev build-base
 WORKDIR /build
 COPY . .
