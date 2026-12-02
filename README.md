@@ -41,6 +41,7 @@ reference.
 | `POST /v1/rerank`              | Reranking, Cohere format (`query`, `documents`, `top_n`).|
 | `POST /v1/decisions`           | Typed decisions (calibrated probabilities) from TypeSafe, Perplexity, OpenAI, Cloudflare and Ollama models, in the OpenAI format (`input`, `questions` array) or the TypeSafe format (`state`, `questions` object), answered in the format received. See [Decisions](docs/decisions/decisions.md). Replaces `POST /v1/systemone`, removed in 0.7.0 ([Migrating](docs/decisions/decisions.md#migrating-from-v1systemone)). |
 | `POST /v1/images/generations`  | Image generation, OpenAI Images format (`prompt`, `n`), images returned inline as `b64_json`. Served by `openai`, `google` (Nano Banana), `xai`, `together`, `openrouter`, `vllm` and `quiver` (SVG). See [Image generation](docs/images/generation.md). |
+| `POST /v1/images/edits`        | Image in, image out, OpenAI edit format (`images`, optional `prompt` and `mask`), JSON or multipart. Served by `openai`, `xai`, `google`, `vllm` and `quiver` (raster to SVG vectorization, or SVG from references). See [Image edits](docs/images/edits.md). |
 | `GET  /v1/models`              | Lists configured models with a `capabilities` array and `"virtual": true/false` (virtual models also carry an optional `description`; `listed = false` hides one), plus `release_date` / `created` when configured, to sort by release. |
 | `GET  /v1/models/{id}`         | Retrieves one model (same object as the list entry); unknown id is a 404 (`LM-2001`). |
 | `GET  /health`                 | Liveness. No I/O, never touches the DB or providers.    |
@@ -195,7 +196,7 @@ Twenty-eight provider kinds: seventeen **native** integrations plus eleven
 | `typesafe`  |      |       |        |    ✅     | `api_key_env`         | Jev and any TypeSafe-format vendor (`decisions_path`); input-only pricing |
 | `perplexity`|  ✅  |       |        |    ✅     | `api_key_env`         | `pplx-decider-*`; one block can mix chat and decision models |
 | `cloudflare`|  ✅  |  ✅   |   ✅   |    ✅     | `api_key_env`, **`base_url`** | Workers AI; decisions: Clef |
-| `quiver`    |      |       |        |           | `api_key_env`         | image generation only (`/v1/images/generations`): QuiverAI Arrow, SVG |
+| `quiver`    |      |       |        |           | `api_key_env`         | image generation and edits (`/v1/images/generations`, `/v1/images/edits`): QuiverAI Arrow, SVG |
 
 **OpenAI-compatible hosts** (chat + embed, reusing the OpenAI path with a
 built-in base URL): `groq`, `together`, `fireworks`, `deepseek`, `openrouter`,

@@ -6,6 +6,21 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Image in, image out: `POST /v1/images/edits`** (ADR 025). OpenAI's edit
+  format, as JSON (`images: [{ image_url }]`, optional `prompt` and `mask`)
+  or as `multipart/form-data` the way the OpenAI SDKs' `images.edit` sends
+  it; the response is the one of `/v1/images/generations`. Served by
+  `quiver` (no prompt: the image is vectorized into SVG; with a prompt: a new
+  SVG drawn from the images as references), `openai`, `xai`, `google` (data
+  URIs only, the gateway never fetches a URL) and `vllm`. Any model that
+  declares `image_generation` serves it; a provider that cannot do the edit
+  answers `400 LM-1001` before any upstream call. Each input image adds a
+  flat per-image token estimate to the admission reservation. Contract
+  change: `docs/openapi.yaml` gains the route and the `ImageEditRequest`
+  and `ImageInput` schemas.
+
 ### Changed
 
 - **An image generation is attempted once per model, for up to 270 seconds.**

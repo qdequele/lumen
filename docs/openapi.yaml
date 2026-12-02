@@ -349,6 +349,29 @@ components:
         response_format: { type: string, enum: [b64_json], default: b64_json, description: "Images are always returned inline. `url` is 400 `LM-1001`." }
         output_format: { type: string, description: "The image encoding wanted (`svg`, `png`, `jpeg`, `webp`). Omit it to get the model's own format; one the model cannot produce is 400 `LM-1001`." }
         stream: { type: boolean, default: false, description: "Not served: `true` is 400 `LM-1001`." }
+    ImageInput:
+      type: object
+      required: [image_url]
+      properties:
+        image_url: { type: string, description: "An `http(s)` URL or a `data:<media_type>;base64,<payload>` URI. The gateway never fetches a URL: providers that need the bytes (Gemini) refuse one with 400 `LM-1001`." }
+    ImageEditRequest:
+      type: object
+      required: [model, images]
+      additionalProperties: true
+      description: Image in, image out (ADR 025). Other fields (`size`, `quality`, Quiver's `auto_crop` or `target_size`) are forwarded when the model's provider understands them and dropped otherwise. As `multipart/form-data`, each `image` or `image[]` file part is one input image and `mask` the mask.
+      properties:
+        model: { type: string }
+        prompt: { type: string, minLength: 1, description: "What to do with the images. Optional: Quiver vectorizes the one image when it is absent; other providers require it (400 `LM-1001`)." }
+        images:
+          type: array
+          minItems: 1
+          maxItems: 16
+          items: { $ref: "#/components/schemas/ImageInput" }
+        mask: { $ref: "#/components/schemas/ImageInput" }
+        n: { type: integer, minimum: 1, maximum: 16, default: 1 }
+        response_format: { type: string, enum: [b64_json], default: b64_json, description: "Images are always returned inline. `url` is 400 `LM-1001`." }
+        output_format: { type: string, description: "The image encoding wanted; one the model cannot produce is 400 `LM-1001`." }
+        stream: { type: boolean, default: false, description: "Not served: `true` is 400 `LM-1001`." }
     ImageResponse:
       type: object
       required: [created, data, usage]
@@ -1152,6 +1175,45 @@ paths:
       responses:
         "200":
           description: One entry per generated image, inline as base64.
+          headers:
+            x-lumen-model-used: { $ref: "#/components/headers/ModelUsed" }
+            x-lumen-route: { $ref: "#/components/headers/Route" }
+            x-request-id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/ImageResponse" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "504": { $ref: "#/components/responses/Error" }
+  /v1/images/edits:
+    post:
+      summary: Produce images from input images (image in, image out, ADR 025)
+      operationId: editImages
+      security: [{ virtualKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/ImageEditRequest" } }
+          multipart/form-data:
+            schema:
+              type: object
+              required: [model, image]
+              additionalProperties: true
+              properties:
+                model: { type: string }
+                prompt: { type: string }
+                image: { type: string, format: binary, description: "An input image; repeat the part (or name it `image[]`) for several." }
+                mask: { type: string, format: binary }
+                n: { type: integer }
+      responses:
+        "200":
+          description: One entry per produced image, inline as base64.
           headers:
             x-lumen-model-used: { $ref: "#/components/headers/ModelUsed" }
             x-lumen-route: { $ref: "#/components/headers/Route" }

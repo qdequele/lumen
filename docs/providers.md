@@ -576,14 +576,19 @@ capabilities = ["rerank"]
 - **Schema note**: the gateway calls `POST /v1/svgs/generations` and returns
   each SVG as base64 in `b64_json` with `output_format: "svg"`. A request
   `output_format` other than `svg` is 400 `LM-1001`.
+- **Image in, SVG out** (`POST /v1/images/edits`, [Image edits](images/edits.md)):
+  without a `prompt`, `POST /v1/svgs/vectorizations` traces the one input
+  image into SVG (`auto_crop`, `target_size`, `max_output_tokens`,
+  `reasoning_effort`, `attributes` and the sampling fields are forwarded);
+  with a `prompt`, `POST /v1/svgs/generations` with the input images as
+  `references` (at most 14). No mask.
 - **Forwarded fields**: `instructions`, `references`, `temperature`, `top_p`,
   `presence_penalty`, `max_output_tokens`, `reasoning_effort`, `attributes`.
   Other unknown fields (`size`, `quality`, ...) are dropped. Arrow Telos
   rejects the three sampling fields upstream.
 - **Usage**: token-priced models report real `usage`; fixed-credit models
   report none, so the gateway returns an `estimated` count (ADR 003).
-- **Not served**: streaming, image-to-SVG vectorization, SVG edits and
-  animations.
+- **Not served**: streaming, SVG edits (SVG in) and animations.
 
 ```toml
 [[providers]]
@@ -617,6 +622,9 @@ so the upstream answers with inline base64.
 | `openrouter` | `POST {base_url}/images` | none (base64 is the default) | Reports usage. |
 | `vllm` | `POST {base_url}/images/generations` | `b64_json` | Any self-hosted OpenAI-compatible server that serves images. |
 | `quiver` | `POST {base_url}/svgs/generations` | n/a | SVG only, see [quiver](#quiver). |
+
+Edits (`POST /v1/images/edits`) are served by `openai`, `xai`, `google`,
+`vllm` and `quiver`, see [Image edits](images/edits.md#providers).
 
 Not served: `azure`, `vertex_ai`, `bedrock`, `cloudflare`, `deepinfra`,
 `fireworks`, `huggingface`. A model that declares `image_generation` on a kind

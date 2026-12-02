@@ -14,11 +14,23 @@
 //! (see [`FORWARDED_FIELDS`]); every other unknown field is dropped. Arrow
 //! Telos rejects the sampling fields with a 400, which reaches the client as
 //! the upstream error it is.
+//!
+//! Image in, SVG out (ADR 025) takes one of two Quiver endpoints:
+//!
+//! * no `prompt`: `POST /v1/svgs/vectorizations`, which traces one raster
+//!   image into SVG (see [`VECTORIZE_FIELDS`] for the options forwarded);
+//! * a `prompt`: `POST /v1/svgs/generations` with the input images as
+//!   `references` (at most [`MAX_REFERENCES`]), which draws a new SVG guided
+//!   by them.
+//!
+//! An input image goes to Quiver as `{ url }` or, for a data URI, as
+//! `{ base64 }` without the `data:` prefix. Masks are not supported.
 
 use async_trait::async_trait;
 use base64::Engine;
 use lumen_core::{
-    ImageData, ImageProvider, ImageRequest, ImageResponse, ImageUsage, ProviderError,
+    ImageData, ImageEditRequest, ImageInput, ImageProvider, ImageRequest, ImageResponse,
+    ImageUsage, ProviderError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -45,6 +57,21 @@ const FORWARDED_FIELDS: &[&str] = &[
     "reasoning_effort",
     "attributes",
 ];
+
+/// Vectorization request fields forwarded verbatim from the client body.
+const VECTORIZE_FIELDS: &[&str] = &[
+    "auto_crop",
+    "target_size",
+    "max_output_tokens",
+    "reasoning_effort",
+    "temperature",
+    "top_p",
+    "presence_penalty",
+    "attributes",
+];
+
+/// The most reference images Quiver takes on a generation.
+pub const MAX_REFERENCES: usize = 14;
 
 /// A QuiverAI provider serving image generation.
 pub struct QuiverProvider {
@@ -100,6 +127,35 @@ struct QuiverRequest<'a> {
     forwarded: Map<String, Value>,
 }
 
+#[derive(Serialize)]
+struct QuiverVectorizeRequest<'a> {
+    model: &'a str,
+    image: QuiverImage<'a>,
+    /// Always `false` (ADR 024, D5).
+    stream: bool,
+    #[serde(flatten)]
+    forwarded: Map<String, Value>,
+}
+
+/// Quiver's image input: a URL, or base64 bytes without a `data:` prefix.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum QuiverImage<'a> {
+    Url { url: &'a str },
+    Base64 { base64: &'a str },
+}
+
+impl<'a> From<&'a ImageInput> for QuiverImage<'a> {
+    fn from(image: &'a ImageInput) -> Self {
+        match image.as_data_uri() {
+            Some((_, base64)) => Self::Base64 { base64 },
+            None => Self::Url {
+                url: &image.image_url,
+            },
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct QuiverResponse {
     #[serde(default)]
@@ -134,37 +190,104 @@ impl ImageProvider for QuiverProvider {
         mut req: ImageRequest,
         cancel: CancellationToken,
     ) -> Result<ImageResponse, ProviderError> {
-        // Quiver only draws SVG: asking it for a raster format is a client
-        // fault, refused before any upstream call (ADR 024, D4).
-        if let Some(format) = req.output_format.as_deref() {
-            if !format.eq_ignore_ascii_case(OUTPUT_FORMAT) {
-                return Err(ProviderError::UnsupportedInput {
-                    provider: self.provider_name.clone(),
-                    reason: format!("the '{format}' output format (it returns svg)"),
-                });
-            }
-        }
-
-        let forwarded: Map<String, Value> = FORWARDED_FIELDS
-            .iter()
-            .filter_map(|name| req.extra.remove(*name).map(|v| ((*name).to_owned(), v)))
-            .collect();
+        self.check_output_format(req.output_format.as_deref())?;
         let body = QuiverRequest {
             model: &req.model,
             prompt: &req.prompt,
             n: req.n,
             stream: false,
-            forwarded,
+            forwarded: take_fields(&mut req.extra, FORWARDED_FIELDS),
+        };
+        self.send("svgs/generations", &body, &cancel).await
+    }
+
+    async fn edit_image(
+        &self,
+        mut req: ImageEditRequest,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        self.check_output_format(req.output_format.as_deref())?;
+        if req.mask.is_some() {
+            return Err(self.unsupported("a mask"));
+        }
+
+        let Some(prompt) = req.prompt.clone().filter(|p| !p.trim().is_empty()) else {
+            // No prompt: trace the one image into SVG.
+            let [image] = req.images.as_slice() else {
+                return Err(self
+                    .unsupported("vectorizing more than one image (send one, or add a `prompt`)"));
+            };
+            if req.count() != 1 {
+                return Err(self.unsupported("`n` above 1 when vectorizing"));
+            }
+            let body = QuiverVectorizeRequest {
+                model: &req.model,
+                image: image.into(),
+                stream: false,
+                forwarded: take_fields(&mut req.extra, VECTORIZE_FIELDS),
+            };
+            return self.send("svgs/vectorizations", &body, &cancel).await;
         };
 
-        let url = format!("{}/svgs/generations", self.base_url);
+        // A prompt: a new SVG guided by the images as references.
+        if req.images.len() > MAX_REFERENCES {
+            return Err(self.unsupported(&format!("more than {MAX_REFERENCES} reference images")));
+        }
+        req.extra.remove("references");
+        let mut forwarded = take_fields(&mut req.extra, FORWARDED_FIELDS);
+        let references: Vec<QuiverImage<'_>> = req.images.iter().map(QuiverImage::from).collect();
+        let references = serde_json::to_value(references)
+            .map_err(|e| ProviderError::Translation(format!("quiver references: {e}")))?;
+        forwarded.insert("references".to_owned(), references);
+        let body = QuiverRequest {
+            model: &req.model,
+            prompt: &prompt,
+            n: req.n,
+            stream: false,
+            forwarded,
+        };
+        self.send("svgs/generations", &body, &cancel).await
+    }
+
+    fn image_provider_name(&self) -> &str {
+        &self.provider_name
+    }
+}
+
+impl QuiverProvider {
+    fn unsupported(&self, reason: &str) -> ProviderError {
+        ProviderError::UnsupportedInput {
+            provider: self.provider_name.clone(),
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// Quiver only draws SVG: asking it for a raster format is a client
+    /// fault, refused before any upstream call (ADR 024, D4).
+    fn check_output_format(&self, format: Option<&str>) -> Result<(), ProviderError> {
+        match format {
+            Some(format) if !format.eq_ignore_ascii_case(OUTPUT_FORMAT) => {
+                Err(self.unsupported(&format!("the '{format}' output format (it returns svg)")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// POST `body` to `{base}/{path}` and translate Quiver's SVG response.
+    async fn send<B: Serialize + Sync>(
+        &self,
+        path: &str,
+        body: &B,
+        cancel: &CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        let url = format!("{}/{path}", self.base_url);
         let bytes = post_json(
             &self.client,
             &url,
-            &body,
+            body,
             self.api_key.as_deref(),
             &self.provider_name,
-            &cancel,
+            cancel,
         )
         .await?;
 
@@ -203,6 +326,14 @@ impl ImageProvider for QuiverProvider {
                 }),
         })
     }
+}
+
+/// Move the `names` fields out of a client body's extras.
+fn take_fields(extra: &mut Map<String, Value>, names: &[&str]) -> Map<String, Value> {
+    names
+        .iter()
+        .filter_map(|name| extra.remove(*name).map(|v| ((*name).to_owned(), v)))
+        .collect()
 }
 
 /// Seconds since the Unix epoch (0 if the clock is before it).

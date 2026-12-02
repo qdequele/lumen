@@ -292,3 +292,114 @@ fn kinds_without_an_images_endpoint_have_no_route() {
         );
     }
 }
+
+// ---- Edits (ADR 025) ----
+
+fn edit(body: Value) -> lumen_core::ImageEditRequest {
+    serde_json::from_value(body).expect("valid edit request")
+}
+
+#[tokio::test]
+async fn openai_edits_post_the_json_shape_to_images_edits() {
+    let mock = mock_at(
+        "/v1/images/edits",
+        json!({
+            "created": 7,
+            "data": [{ "b64_json": PNG_B64 }],
+            "output_format": "png",
+            "usage": { "input_tokens": 300, "output_tokens": 1000 }
+        }),
+    )
+    .await;
+    let resp = provider(&mock, ImageDialect::OpenAi)
+        .edit_image(
+            edit(json!({
+                "model": "gpt-image-2",
+                "prompt": "add a hat",
+                "images": [{ "image_url": "data:image/png;base64,iVBO" }],
+                "mask": { "image_url": "https://example.com/mask.png" },
+                "quality": "high"
+            })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("edit succeeds");
+    assert_eq!(resp.output_format.as_deref(), Some("png"));
+    assert_eq!(resp.usage.unwrap().output_tokens, 1000);
+    assert_eq!(
+        sent_body(&mock).await,
+        json!({
+            "model": "gpt-image-2",
+            "prompt": "add a hat",
+            "images": [{ "image_url": "data:image/png;base64,iVBO" }],
+            "mask": { "image_url": "https://example.com/mask.png" },
+            "quality": "high"
+        })
+    );
+}
+
+#[tokio::test]
+async fn xai_edits_send_one_image_object() {
+    let mock = mock_at(
+        "/v1/images/edits",
+        json!({ "data": [{ "b64_json": PNG_B64 }] }),
+    )
+    .await;
+    provider(&mock, ImageDialect::Xai)
+        .edit_image(
+            edit(json!({
+                "model": "grok-imagine-image-2.0",
+                "prompt": "make it night",
+                "images": [{ "image_url": "https://example.com/a.png" }]
+            })),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("edit succeeds");
+    assert_eq!(
+        sent_body(&mock).await,
+        json!({
+            "model": "grok-imagine-image-2.0",
+            "prompt": "make it night",
+            "image": { "url": "https://example.com/a.png", "type": "image_url" },
+            "response_format": "b64_json"
+        })
+    );
+}
+
+#[tokio::test]
+async fn edits_a_host_cannot_serve_are_refused_before_any_upstream_call() {
+    let mock = MockServer::start().await;
+    let img = json!({ "image_url": "https://example.com/a.png" });
+    for (dialect, body) in [
+        // No edit endpoint.
+        (
+            ImageDialect::Together,
+            json!({ "model": "m", "prompt": "p", "images": [img] }),
+        ),
+        (
+            ImageDialect::OpenRouter,
+            json!({ "model": "m", "prompt": "p", "images": [img] }),
+        ),
+        // A prompt is required.
+        (
+            ImageDialect::OpenAi,
+            json!({ "model": "m", "images": [img] }),
+        ),
+        // xAI: one image, no mask.
+        (
+            ImageDialect::Xai,
+            json!({ "model": "m", "prompt": "p", "images": [img, img] }),
+        ),
+    ] {
+        let err = provider(&mock, dialect)
+            .edit_image(edit(body.clone()), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::UnsupportedInput { .. }),
+            "{dialect:?} {body}: {err:?}"
+        );
+    }
+    assert!(mock.received_requests().await.unwrap().is_empty());
+}

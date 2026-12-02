@@ -20,10 +20,17 @@
 //!
 //! An upstream that answers with a URL only is a translation error: the
 //! gateway does not fetch generated images on the caller's behalf.
+//!
+//! Edits (ADR 025) go to `POST {base}/images/edits` in OpenAI's JSON shape
+//! (`images: [{ image_url }]`, `mask`), except on xAI, which takes one
+//! `image: { url, type: "image_url" }`. Together and OpenRouter have no edit
+//! endpoint in this format: an edit sent to them is refused before any
+//! upstream call.
 
 use async_trait::async_trait;
 use lumen_core::{
-    ImageData, ImageProvider, ImageRequest, ImageResponse, ImageUsage, ProviderError,
+    ImageData, ImageEditRequest, ImageInput, ImageProvider, ImageRequest, ImageResponse,
+    ImageUsage, ProviderError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -35,7 +42,16 @@ use crate::http::post_json;
 use crate::kind::ProviderKind;
 
 /// Request fields the gateway owns; never forwarded from the client's extras.
-const RESERVED_FIELDS: &[&str] = &["model", "prompt", "n", "response_format", "stream"];
+const RESERVED_FIELDS: &[&str] = &[
+    "model",
+    "prompt",
+    "n",
+    "response_format",
+    "stream",
+    "images",
+    "image",
+    "mask",
+];
 
 /// How one host's Images endpoint differs from the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +59,12 @@ pub enum ImageDialect {
     /// OpenAI itself: GPT image models always return base64 and reject
     /// `response_format`; the legacy `dall-e-*` models need `b64_json`.
     OpenAi,
-    /// `response_format = "b64_json"` on every call (xAI, self-hosted
+    /// `response_format = "b64_json"` on every call (self-hosted
     /// OpenAI-compatible servers).
     B64Json,
+    /// xAI: `response_format = "b64_json"`, and an edit takes a single
+    /// `image: { url, type }` instead of `images`.
+    Xai,
     /// Together: `response_format = "base64"`.
     Together,
     /// OpenRouter: `POST /images`, base64 by default.
@@ -62,7 +81,8 @@ impl ImageDialect {
     pub const fn for_kind(kind: ProviderKind) -> Option<Self> {
         match kind {
             ProviderKind::Openai => Some(Self::OpenAi),
-            ProviderKind::Xai | ProviderKind::Vllm => Some(Self::B64Json),
+            ProviderKind::Xai => Some(Self::Xai),
+            ProviderKind::Vllm => Some(Self::B64Json),
             ProviderKind::Together => Some(Self::Together),
             ProviderKind::Openrouter => Some(Self::OpenRouter),
             _ => None,
@@ -76,11 +96,19 @@ impl ImageDialect {
         }
     }
 
+    /// The edit endpoint's path, or `None` when the host has none.
+    const fn edit_path(self) -> Option<&'static str> {
+        match self {
+            Self::OpenAi | Self::B64Json | Self::Xai => Some("/images/edits"),
+            Self::Together | Self::OpenRouter => None,
+        }
+    }
+
     /// The `response_format` to send for `model`, if any.
     fn response_format(self, model: &str) -> Option<&'static str> {
         match self {
             Self::OpenAi => model.starts_with("dall-e").then_some("b64_json"),
-            Self::B64Json => Some("b64_json"),
+            Self::B64Json | Self::Xai => Some("b64_json"),
             Self::Together => Some("base64"),
             Self::OpenRouter => None,
         }
@@ -144,6 +172,43 @@ struct UpstreamRequest<'a> {
     forwarded: Map<String, Value>,
 }
 
+#[derive(Serialize)]
+struct UpstreamEditRequest<'a> {
+    model: &'a str,
+    prompt: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    images: Option<&'a [ImageInput]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<XaiImage<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mask: Option<&'a ImageInput>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    n: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    response_format: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_format: Option<&'a str>,
+    #[serde(flatten)]
+    forwarded: Map<String, Value>,
+}
+
+/// xAI's input image: a URL or a data URI.
+#[derive(Serialize)]
+struct XaiImage<'a> {
+    url: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+impl<'a> From<&'a ImageInput> for XaiImage<'a> {
+    fn from(image: &'a ImageInput) -> Self {
+        Self {
+            url: &image.image_url,
+            kind: "image_url",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct UpstreamResponse {
     #[serde(default)]
@@ -197,13 +262,76 @@ impl ImageProvider for OpenAiImageProvider {
         };
 
         let url = format!("{}{}", self.base_url, self.dialect.path());
+        self.send(&url, &body, req.output_format.as_deref(), &cancel)
+            .await
+    }
+
+    async fn edit_image(
+        &self,
+        mut req: ImageEditRequest,
+        cancel: CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
+        let Some(edit_path) = self.dialect.edit_path() else {
+            return Err(self.unsupported("image edits"));
+        };
+        let Some(prompt) = req.prompt().map(str::to_owned) else {
+            return Err(self.unsupported("an image edit without a `prompt`"));
+        };
+        for reserved in RESERVED_FIELDS {
+            req.extra.remove(*reserved);
+        }
+        let (images, image) = if self.dialect == ImageDialect::Xai {
+            if req.images.len() > 1 || req.mask.is_some() {
+                return Err(self.unsupported("more than one input image, or a mask"));
+            }
+            (None, req.images.first().map(XaiImage::from))
+        } else {
+            (Some(req.images.as_slice()), None)
+        };
+        let body = UpstreamEditRequest {
+            model: &req.model,
+            prompt: &prompt,
+            images,
+            image,
+            mask: req.mask.as_ref(),
+            n: req.n,
+            response_format: self.dialect.response_format(&req.model),
+            output_format: req.output_format.as_deref(),
+            forwarded: std::mem::take(&mut req.extra),
+        };
+        let url = format!("{}{edit_path}", self.base_url);
+        self.send(&url, &body, req.output_format.as_deref(), &cancel)
+            .await
+    }
+
+    fn image_provider_name(&self) -> &str {
+        &self.provider_name
+    }
+}
+
+impl OpenAiImageProvider {
+    fn unsupported(&self, reason: &str) -> ProviderError {
+        ProviderError::UnsupportedInput {
+            provider: self.provider_name.clone(),
+            reason: reason.to_owned(),
+        }
+    }
+
+    /// POST `body` and translate the OpenAI-format Images response.
+    async fn send<B: Serialize + Sync>(
+        &self,
+        url: &str,
+        body: &B,
+        requested_format: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<ImageResponse, ProviderError> {
         let bytes = post_json(
             &self.client,
-            &url,
-            &body,
+            url,
+            body,
             self.api_key.as_deref(),
             &self.provider_name,
-            &cancel,
+            cancel,
         )
         .await?;
 
@@ -237,7 +365,7 @@ impl ImageProvider for OpenAiImageProvider {
             .output_format
             .or_else(|| media_type.as_deref().and_then(format_of_media_type))
             .or_else(|| data.first().and_then(|d| sniff_format(&d.b64_json)))
-            .or(req.output_format);
+            .or_else(|| requested_format.map(str::to_owned));
 
         Ok(ImageResponse {
             created: parsed.created.unwrap_or_else(unix_now),
@@ -337,11 +465,24 @@ mod tests {
         assert_eq!(openai.response_format("gpt-image-2"), None);
         assert_eq!(openai.response_format("dall-e-3"), Some("b64_json"));
         assert_eq!(
-            ImageDialect::B64Json.response_format("grok-imagine-image-2.0"),
+            ImageDialect::Xai.response_format("grok-imagine-image-2.0"),
             Some("b64_json")
         );
         assert_eq!(ImageDialect::Together.response_format("x"), Some("base64"));
         assert_eq!(ImageDialect::OpenRouter.response_format("x"), None);
+    }
+
+    #[test]
+    fn only_hosts_with_an_edit_endpoint_have_an_edit_path() {
+        for dialect in [
+            ImageDialect::OpenAi,
+            ImageDialect::B64Json,
+            ImageDialect::Xai,
+        ] {
+            assert_eq!(dialect.edit_path(), Some("/images/edits"), "{dialect:?}");
+        }
+        assert_eq!(ImageDialect::Together.edit_path(), None);
+        assert_eq!(ImageDialect::OpenRouter.edit_path(), None);
     }
 
     #[test]
