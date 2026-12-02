@@ -30,7 +30,7 @@ services:
       - ./lumen.toml:/config.toml:ro
 
   prometheus:
-    image: prom/prometheus:v3.5.0
+    image: prom/prometheus:v3.16.0
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.retention.time=7d
@@ -44,7 +44,7 @@ services:
       - lumen
 
   grafana:
-    image: grafana/grafana:12.2.0
+    image: grafana/grafana:12.4.16
     ports:
       - "3000:3000"
     environment:
