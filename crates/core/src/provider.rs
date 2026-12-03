@@ -12,6 +12,7 @@ use crate::embed::{EmbedCompletion, EmbedRequest, EmbedResponse};
 use crate::error::{GatewayError, ProviderError};
 use crate::image::{ImageEditRequest, ImageRequest, ImageResponse};
 use crate::rerank::{RerankRequest, RerankResponse};
+use crate::transcription::{TranscriptionRequest, TranscriptionResponse};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
@@ -209,4 +210,19 @@ pub trait ImageProvider: Send + Sync {
 
     /// The configured provider name, for errors.
     fn image_provider_name(&self) -> &str;
+}
+
+/// A provider that can transcribe speech to text (ADR 026).
+#[async_trait]
+pub trait TranscriptionProvider: Send + Sync {
+    /// Transcribe `req.file` (with `req.model` already the upstream id); the
+    /// call is aborted when `cancel` fires.
+    async fn transcribe(
+        &self,
+        req: TranscriptionRequest,
+        cancel: CancellationToken,
+    ) -> Result<TranscriptionResponse, ProviderError>;
+
+    /// The configured provider name, for errors.
+    fn transcription_provider_name(&self) -> &str;
 }

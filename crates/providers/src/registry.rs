@@ -11,7 +11,7 @@
 use arc_swap::ArcSwap;
 use lumen_core::{
     Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, ReleaseDate,
-    RerankProvider,
+    RerankProvider, TranscriptionProvider,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,7 @@ use crate::cloudflare::CloudflareRerankProvider;
 use crate::cohere::CohereProvider;
 use crate::decisions::family::FamilyDecisionProvider;
 use crate::decisions::openai::OpenAiDecisionProvider;
+use crate::elevenlabs::ElevenLabsProvider;
 use crate::google::vertex::VertexProvider;
 use crate::google::GoogleProvider;
 use crate::images::{ImageDialect, OpenAiImageProvider};
@@ -41,6 +42,7 @@ use crate::pinecone::PineconeProvider;
 use crate::quiver::QuiverProvider;
 use crate::tei::TeiProvider;
 use crate::together::TogetherRerankProvider;
+use crate::transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 use crate::voyage::VoyageProvider;
 
 /// A model exposed by a provider, with its upstream id and capabilities.
@@ -281,6 +283,28 @@ impl std::fmt::Debug for ImageRoute {
     }
 }
 
+/// A resolved speech-to-text route: the provider to call and the upstream
+/// model id (ADR 026).
+#[derive(Clone)]
+pub struct TranscriptionRoute {
+    /// The provider serving the model.
+    pub provider: Arc<dyn TranscriptionProvider>,
+    /// The configured provider name (for attributing upstream errors).
+    pub provider_name: String,
+    /// The upstream model id to send (already alias-resolved).
+    pub upstream_id: String,
+}
+
+impl std::fmt::Debug for TranscriptionRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TranscriptionRoute")
+            .field("provider_name", &self.provider_name)
+            .field("upstream_id", &self.upstream_id)
+            .field("provider", &"<dyn TranscriptionProvider>")
+            .finish()
+    }
+}
+
 /// A resolved chat route: the provider to call and the upstream model id.
 #[derive(Clone)]
 pub struct ChatRoute {
@@ -329,6 +353,8 @@ struct Inner {
     decisions: HashMap<String, DecisionRoute>,
     /// model id -> image generation route (ADR 024).
     image: HashMap<String, ImageRoute>,
+    /// model id -> speech-to-text route (ADR 026).
+    transcription: HashMap<String, TranscriptionRoute>,
     /// model id -> declared capabilities (all of them, even not-yet-served
     /// ones like chat). Lets the router tell "unknown model" apart from
     /// "known model, wrong capability".
@@ -362,6 +388,8 @@ pub struct ProviderSet {
     pub decide: Option<Arc<dyn DecisionProvider>>,
     /// The image provider, if the kind serves image generation (ADR 024).
     pub image: Option<Arc<dyn ImageProvider>>,
+    /// The speech-to-text provider, if the kind serves it (ADR 026).
+    pub transcribe: Option<Arc<dyn TranscriptionProvider>>,
 }
 
 impl std::fmt::Debug for ProviderSet {
@@ -372,6 +400,7 @@ impl std::fmt::Debug for ProviderSet {
             .field("rerank", &self.rerank.is_some())
             .field("decide", &self.decide.is_some())
             .field("image", &self.image.is_some())
+            .field("transcribe", &self.transcribe.is_some())
             .finish()
     }
 }
@@ -385,6 +414,7 @@ struct BuiltProviders {
     rerank: Option<Arc<dyn RerankProvider>>,
     decisions: Option<Arc<dyn DecisionProvider>>,
     image: Option<Arc<dyn ImageProvider>>,
+    transcribe: Option<Arc<dyn TranscriptionProvider>>,
 }
 
 /// The process-wide provider registry.
@@ -492,6 +522,7 @@ impl Registry {
                 rerank: built.rerank,
                 decide: built.decisions,
                 image: built.image,
+                transcribe: built.transcribe,
             })),
             Err(error) => {
                 // Unreachable in practice (the same spec built at reload);
@@ -530,6 +561,12 @@ impl Registry {
     #[must_use]
     pub fn image_route(&self, model_id: &str) -> Option<ImageRoute> {
         self.inner.load().image.get(model_id).cloned()
+    }
+
+    /// Resolve a speech-to-text model to its route (ADR 026).
+    #[must_use]
+    pub fn transcription_route(&self, model_id: &str) -> Option<TranscriptionRoute> {
+        self.inner.load().transcription.get(model_id).cloned()
     }
 
     /// Whether any provider declares this model id (for any capability).
@@ -733,6 +770,21 @@ fn build_inner(
                     warn_unsupported(spec, &model.id, "image_generation");
                 }
             }
+
+            if model.capabilities.contains(&Capability::SpeechToText) {
+                if let Some(provider) = &built.transcribe {
+                    inner.transcription.insert(
+                        model.id.clone(),
+                        TranscriptionRoute {
+                            provider: provider.clone(),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                        },
+                    );
+                } else {
+                    warn_unsupported(spec, &model.id, "speech_to_text");
+                }
+            }
         }
     }
 
@@ -769,6 +821,24 @@ fn openai_format_images(
 ) -> Option<Arc<dyn ImageProvider>> {
     let dialect = ImageDialect::for_kind(spec.kind)?;
     Some(Arc::new(OpenAiImageProvider::new(
+        client.clone(),
+        spec.name.clone(),
+        base_url,
+        spec.api_key.clone(),
+        dialect,
+    )))
+}
+
+/// The OpenAI-format speech-to-text provider for `spec`'s kind under
+/// `base_url`, or `None` when the kind's upstream has no transcription
+/// endpoint (ADR 026).
+fn openai_format_transcription(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+    base_url: &str,
+) -> Option<Arc<dyn TranscriptionProvider>> {
+    let dialect = TranscriptionDialect::for_kind(spec.kind)?;
+    Some(Arc::new(OpenAiTranscriptionProvider::new(
         client.clone(),
         spec.name.clone(),
         base_url,
@@ -962,6 +1032,13 @@ fn build_providers(
                     .as_deref()
                     .unwrap_or(crate::openai::DEFAULT_BASE_URL),
             );
+            let transcribe = openai_format_transcription(
+                spec,
+                client,
+                base_url
+                    .as_deref()
+                    .unwrap_or(crate::openai::DEFAULT_BASE_URL),
+            );
             // Same instance shape behind the embedding trait object.
             let embed: Arc<dyn EmbeddingProvider> = Arc::new(OpenAiProvider::new(
                 client.clone(),
@@ -975,6 +1052,7 @@ fn build_providers(
                 rerank: None,
                 decisions,
                 image,
+                transcribe,
             })
         }
         // Cloudflare Workers AI: chat + embed via the same OpenAI-compatible
@@ -1015,6 +1093,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: Some(decisions),
                 image: None,
+                transcribe: None,
             })
         }
         // Together AI: chat + embed via the same OpenAI-compatible wiring as
@@ -1041,6 +1120,9 @@ fn build_providers(
             let image = base_url
                 .as_deref()
                 .and_then(|base| openai_format_images(spec, client, base));
+            let transcribe = base_url
+                .as_deref()
+                .and_then(|base| openai_format_transcription(spec, client, base));
             let rerank: Arc<dyn RerankProvider> = Arc::new(TogetherRerankProvider::new(
                 client.clone(),
                 spec.name.clone(),
@@ -1053,6 +1135,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image,
+                transcribe,
             })
         }
         ProviderKind::Quiver => {
@@ -1068,6 +1151,23 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: Some(image),
+                transcribe: None,
+            })
+        }
+        ProviderKind::Elevenlabs => {
+            let transcribe: Arc<dyn TranscriptionProvider> = Arc::new(ElevenLabsProvider::new(
+                client.clone(),
+                spec.name.clone(),
+                spec.base_url.clone(),
+                spec.api_key.clone(),
+            ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: Some(transcribe),
             })
         }
         ProviderKind::Mixedbread => {
@@ -1083,6 +1183,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Pinecone => {
@@ -1098,6 +1199,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         // NVIDIA NIM: rerank via `/v1/ranking`. `base_url` is required (the NIM
@@ -1116,6 +1218,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         // TypeSafe: typed decisions only (ADR 013, 016). `base_url`
@@ -1135,6 +1238,7 @@ fn build_providers(
                 rerank: None,
                 decisions: Some(decisions),
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Mistral => {
@@ -1146,12 +1250,22 @@ fn build_providers(
             ));
             let chat: Arc<dyn ChatProvider> = provider.clone();
             let embed: Arc<dyn EmbeddingProvider> = provider;
+            // Voxtral speech to text (ADR 026): Mistral's own variant of the
+            // OpenAI transcription endpoint.
+            let transcribe = openai_format_transcription(
+                spec,
+                client,
+                spec.base_url
+                    .as_deref()
+                    .unwrap_or(crate::mistral::DEFAULT_BASE_URL),
+            );
             Ok(BuiltProviders {
                 chat: Some(chat),
                 embed: Some(embed),
                 rerank: None,
                 decisions: None,
                 image: None,
+                transcribe,
             })
         }
         ProviderKind::Anthropic => {
@@ -1170,6 +1284,7 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         // Ollama: native embeddings via `{root}/api/embed`, chat via its
@@ -1223,6 +1338,7 @@ fn build_providers(
                 rerank: None,
                 decisions: Some(decisions),
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Cohere => {
@@ -1244,6 +1360,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Jina => {
@@ -1261,6 +1378,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Tei => {
@@ -1279,6 +1397,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Voyage => {
@@ -1296,6 +1415,7 @@ fn build_providers(
                 rerank: Some(rerank),
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         // Gemini Developer API: chat via `generateContent`, embeddings via
@@ -1321,6 +1441,7 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: Some(image),
+                transcribe: None,
             })
         }
         ProviderKind::Azure => {
@@ -1342,6 +1463,7 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::VertexAi => {
@@ -1357,6 +1479,7 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
         ProviderKind::Bedrock => {
@@ -1372,6 +1495,7 @@ fn build_providers(
                 rerank: None,
                 decisions: None,
                 image: None,
+                transcribe: None,
             })
         }
     }

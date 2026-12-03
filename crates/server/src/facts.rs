@@ -8,7 +8,7 @@ use std::cell::OnceCell;
 use axum::http::HeaderMap;
 use lumen_core::{
     tokens, ChatRequest, EmbedRequest, ImageEditRequest, ImageRequest, MessageContent,
-    RerankRequest,
+    RerankRequest, TranscriptionRequest,
 };
 use lumen_router::virtual_models::FactSource;
 use serde_json::Value;
@@ -113,6 +113,21 @@ impl<'a> Facts<'a> {
             headers,
             key,
             Box::new(move || tokens::estimate_image_edit_prompt(req)),
+        )
+    }
+
+    /// Facts of a speech-to-text request (ADR 026): group, metadata and the
+    /// audio's estimated input tokens.
+    #[must_use]
+    pub fn transcription(
+        headers: &'a HeaderMap,
+        key: Option<&AuthedKey>,
+        req: &'a TranscriptionRequest,
+    ) -> Self {
+        Self::new(
+            headers,
+            key,
+            Box::new(move || tokens::estimate_transcription_input(req)),
         )
     }
 

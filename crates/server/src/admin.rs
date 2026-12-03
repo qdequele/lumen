@@ -1295,7 +1295,7 @@ pub struct UsageParams {
     /// Only rows served by this provider instance.
     pub provider: Option<String>,
     /// Only rows of this capability: `chat` | `embed` | `rerank` | `decisions`
-    /// | `image_generation`.
+    /// | `image_generation` | `speech_to_text`.
     pub capability: Option<String>,
     /// Window start (inclusive): unix seconds or RFC3339. Default: 24 hours
     /// before `until`.
@@ -1357,10 +1357,16 @@ pub async fn usage_report(
     if let Some(capability) = params.capability.as_deref() {
         if !matches!(
             capability,
-            "chat" | "embed" | "rerank" | "decisions" | "systemone" | "image_generation"
+            "chat"
+                | "embed"
+                | "rerank"
+                | "decisions"
+                | "systemone"
+                | "image_generation"
+                | "speech_to_text"
         ) {
             return Err(GatewayError::InvalidRequest(format!(
-                "invalid `capability` '{capability}': expected chat, embed, rerank, decisions or image_generation"
+                "invalid `capability` '{capability}': expected chat, embed, rerank, decisions, image_generation or speech_to_text"
             ))
             .into());
         }

@@ -221,6 +221,48 @@ pub fn estimate_image_output(format: Option<&str>, images: u64, decoded_bytes: u
     }
 }
 
+/// Input tokens assumed per minute of audio when the upstream reports none
+/// (ADR 026): OpenAI's own rate for its transcribe models.
+pub const AUDIO_TOKENS_PER_MINUTE: f64 = 1_000.0;
+
+/// Transcript tokens reserved per minute of audio at admission (ADR 026):
+/// fast speech is about 160 words, so 200 tokens, a minute.
+pub const TRANSCRIPT_TOKENS_PER_MINUTE: f64 = 200.0;
+
+/// Estimate the input tokens of `seconds` of audio (ADR 026), never zero for
+/// a positive duration.
+#[must_use]
+pub fn estimate_audio_tokens(seconds: f64) -> u64 {
+    per_minute(seconds, AUDIO_TOKENS_PER_MINUTE)
+}
+
+/// The transcript allowance reserved for `seconds` of audio (ADR 026).
+#[must_use]
+pub fn reserve_transcript_tokens(seconds: f64) -> u64 {
+    per_minute(seconds, TRANSCRIPT_TOKENS_PER_MINUTE)
+}
+
+/// Estimate the input tokens of a speech-to-text request: the audio by its
+/// estimated duration, plus the `prompt` as text.
+#[must_use]
+pub fn estimate_transcription_input(req: &crate::transcription::TranscriptionRequest) -> u64 {
+    estimate_audio_tokens(req.file.estimated_seconds())
+        .saturating_add(req.prompt.as_deref().map_or(0, estimate_text))
+}
+
+/// `seconds` at `rate` tokens per minute, rounded up; at least 1 for a
+/// positive duration, 0 for a non-positive or non-finite one.
+fn per_minute(seconds: f64, rate: f64) -> u64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    let tokens = (seconds / 60.0 * rate).ceil();
+    // Saturates at u64::MAX for absurd durations; never negative here.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let tokens = tokens as u64;
+    tokens.max(1)
+}
+
 /// Estimate the input tokens of a decision request (ADR 003, 016): the
 /// input once (text, raw state, and the flat per-image estimate per
 /// `detail`), plus every question as sent. A question that carries its
@@ -288,6 +330,16 @@ pub fn estimate_decisions(req: &crate::decisions::DecisionRequest) -> u64 {
 mod tests {
     use super::*;
     use crate::chat::{ChatMessage, ContentPart, ImageUrl, MessageContent};
+
+    #[test]
+    fn audio_is_estimated_per_minute_and_never_zero() {
+        assert_eq!(estimate_audio_tokens(60.0), 1_000);
+        assert_eq!(estimate_audio_tokens(90.0), 1_500);
+        assert_eq!(estimate_audio_tokens(0.01), 1);
+        assert_eq!(estimate_audio_tokens(0.0), 0);
+        assert_eq!(estimate_audio_tokens(f64::NAN), 0);
+        assert_eq!(reserve_transcript_tokens(60.0), 200);
+    }
 
     fn msg(content: &str) -> ChatMessage {
         ChatMessage {

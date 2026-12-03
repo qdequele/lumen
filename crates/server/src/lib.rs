@@ -42,6 +42,7 @@ pub mod resilience;
 pub mod routes;
 pub mod state;
 pub mod tokenizer;
+pub mod transcription;
 pub mod usage_events;
 pub mod webhooks;
 

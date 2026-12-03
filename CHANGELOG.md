@@ -6,6 +6,26 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Speech to text: `POST /v1/audio/transcriptions`** (ADR 026), a sixth
+  capability, `speech_to_text`. OpenAI's multipart format, so the OpenAI
+  SDKs' `audio.transcriptions.create` works unchanged; the answer is always
+  JSON (`json`, or `verbose_json` with `language`, `duration`, `segments`
+  and `words`). Served by `openai` (`gpt-4o-transcribe`, `whisper-1`),
+  `groq` (Whisper), `mistral` (Voxtral), `together`, `deepinfra`, `vllm` and
+  a new `elevenlabs` kind (Scribe, `xi-api-key`, BYOK eligible). Usage
+  carries the audio `seconds` next to the tokens: the upstream's when
+  reported, else read from the file (exact for WAV) and estimated at 1000
+  input tokens a minute, flagged `estimated`. The Whisper hosts (`groq`,
+  `together`, `deepinfra`, `vllm`) are always asked for `verbose_json` so
+  their `duration` prices the call. A model may set
+  `cost_per_minute` for vendors that bill by duration. An attempt gets at
+  least 270 seconds and is not retried on the same model. Contract change:
+  `docs/openapi.yaml` gains the route, the `TranscriptionResponse` and
+  `TranscriptionUsage` schemas, `speech_to_text` in `Capability` and
+  `cost_per_minute` on models.
+
 ## [0.13.0] - 2026-12-02
 
 ### Added

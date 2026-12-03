@@ -194,6 +194,26 @@ where
     send(builder, provider, cancel).await
 }
 
+/// POST a `multipart/form-data` body to `url` with the given request headers
+/// (bearer auth is one of them, or a vendor key header), honouring `cancel`.
+/// Used by speech to text (ADR 026), whose upstreams take an audio upload.
+/// Same transport handling and error classification as [`post_json`].
+/// Header values must never be logged.
+pub async fn post_multipart(
+    client: &reqwest::Client,
+    url: &str,
+    form: reqwest::multipart::Form,
+    headers: &[(&str, &str)],
+    provider: &str,
+    cancel: &CancellationToken,
+) -> Result<Bytes, ProviderError> {
+    let mut builder = client.post(url).multipart(form);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    send(builder, provider, cancel).await
+}
+
 /// Open a streaming POST: send `body` as JSON (optional bearer auth), and on a
 /// success status return the response body as a `Bytes` stream, mapping
 /// transport errors to [`ProviderError`]. The initial send honours `cancel`; the

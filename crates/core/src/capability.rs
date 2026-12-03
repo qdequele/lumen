@@ -5,7 +5,7 @@ use std::fmt;
 
 /// A capability that a model (and the provider backing it) can serve.
 ///
-/// A single provider may implement one to five of the capability traits;
+/// A single provider may implement one to six of the capability traits;
 /// the router dispatches by `(capability, model)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -23,6 +23,9 @@ pub enum Capability {
     /// Image generation (`POST /v1/images/generations`, ADR 024).
     #[serde(rename = "image_generation")]
     ImageGeneration,
+    /// Speech to text (`POST /v1/audio/transcriptions`, ADR 026).
+    #[serde(rename = "speech_to_text")]
+    SpeechToText,
 }
 
 impl Capability {
@@ -35,6 +38,7 @@ impl Capability {
             Capability::Rerank => "rerank",
             Capability::Decisions => "decisions",
             Capability::ImageGeneration => "image_generation",
+            Capability::SpeechToText => "speech_to_text",
         }
     }
 }
@@ -58,6 +62,17 @@ mod tests {
         );
         let parsed: Capability = serde_json::from_str("\"image_generation\"").unwrap();
         assert_eq!(parsed, Capability::ImageGeneration);
+    }
+
+    #[test]
+    fn speech_to_text_uses_its_full_name_on_the_wire() {
+        assert_eq!(Capability::SpeechToText.as_str(), "speech_to_text");
+        assert_eq!(
+            serde_json::to_string(&Capability::SpeechToText).unwrap(),
+            "\"speech_to_text\""
+        );
+        let parsed: Capability = serde_json::from_str("\"speech_to_text\"").unwrap();
+        assert_eq!(parsed, Capability::SpeechToText);
     }
 
     #[test]

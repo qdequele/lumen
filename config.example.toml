@@ -351,7 +351,8 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 once per alias every ten minutes).
 #   upstream_id   what LUMEN sends upstream (defaults to `id` without its
 #                 `<provider>/` prefix)
-#   capabilities  any of: "chat", "embed", "rerank", "decisions" (ADR 017; the
+#   capabilities  any of: "chat", "embed", "rerank", "image_generation",
+#                 "speech_to_text" (ADR 026), "decisions" (ADR 017; the
 #                 old spelling "systemone" is still accepted with a boot
 #                 warning, `lumen config migrate` rewrites it). A typesafe
 #                 model serves "decisions" only; any decision model can be
@@ -363,8 +364,9 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 /v1/decisions. Image input to a model without "image" is
 #                 rejected with LM-2003.
 #   cost_per_1m_input / cost_per_1m_output / cost_per_1k_searches / cost_per_image
+#   / cost_per_minute
 #                 optional prices (USD), the source of cost counting and hard
-#                 budgets
+#                 budgets (cost_per_minute: per minute of audio, speech to text)
 #   cost_per_1m_cached_input / cost_per_1m_cache_write
 #                 optional prices (USD) for the part of a chat call's input
 #                 that the provider read from, or wrote to, its prompt cache.
@@ -670,6 +672,34 @@ capabilities = ["rerank"]
 # upstream_id = "gemini-nano-banana-2.1"
 # capabilities = ["image_generation"]
 # cost_per_image = 0.0336
+
+# ElevenLabs: speech to text (Scribe models), served on
+# POST /v1/audio/transcriptions in OpenAI's multipart format (ADR 026). Auth is
+# the `xi-api-key` header. No usage reported: the duration comes from the
+# transcript's timings and the tokens are estimated. Price it per minute.
+# [[providers]]
+# name = "elevenlabs"
+# kind = "elevenlabs"
+# api_key_env = "ELEVENLABS_API_KEY"
+#
+# [[providers.models]]
+# id = "elevenlabs/scribe"
+# upstream_id = "scribe_v1"
+# capabilities = ["speech_to_text"]
+# modalities = ["audio"]
+# cost_per_minute = 0.0067
+
+# Speech to text on a provider you already have: add a model with the
+# `speech_to_text` capability to its block. Served for openai, groq, mistral
+# (Voxtral), together, deepinfra and vllm. Vendors that bill by duration take
+# `cost_per_minute` (USD per minute of audio, added to the token cost).
+#
+# [[providers.models]]            # under the `mistral` provider
+# id = "mistral/voxtral-mini"
+# upstream_id = "voxtral-mini-latest"
+# capabilities = ["speech_to_text"]
+# modalities = ["audio"]
+# cost_per_minute = 0.001
 
 # Pinecone: hosted reranking. Auth is the `Api-Key` header (not a bearer token).
 # Pinecone reports real usage (rerank_units), carried through as search_units.

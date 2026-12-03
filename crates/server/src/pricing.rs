@@ -1,7 +1,8 @@
 //! Per-model cost table (M5 §5.4b) - a consumer of the ADR 003 token counts.
 //!
 //! Prices come from the operator's config (`cost_per_1m_input`,
-//! `cost_per_1m_output`, `cost_per_1k_searches`, `cost_per_image` on each
+//! `cost_per_1m_output`, `cost_per_1k_searches`, `cost_per_image`,
+//! `cost_per_minute` on each
 //! model). A model with
 //! no configured price costs 0 - budgets then only bite on priced models,
 //! which is the operator's deliberate choice.
@@ -31,6 +32,8 @@ struct ModelPrice {
     search_unit: f64,
     /// One generated image (ADR 024).
     image: f64,
+    /// One second of transcribed audio (ADR 026).
+    audio_second: f64,
 }
 
 /// Price lookup by client-facing model id.
@@ -52,6 +55,7 @@ impl CostTable {
                     && model.cost_per_1m_output.is_none()
                     && model.cost_per_1k_searches.is_none()
                     && model.cost_per_image.is_none()
+                    && model.cost_per_minute.is_none()
                 {
                     continue;
                 }
@@ -69,6 +73,7 @@ impl CostTable {
                         output_token: model.cost_per_1m_output.unwrap_or(0.0) / 1_000_000.0,
                         search_unit: model.cost_per_1k_searches.unwrap_or(0.0) / 1_000.0,
                         image: model.cost_per_image.unwrap_or(0.0),
+                        audio_second: model.cost_per_minute.unwrap_or(0.0) / 60.0,
                     },
                 );
             }
@@ -150,6 +155,18 @@ impl CostTable {
         self.prices
             .get(model)
             .map_or(0.0, |p| to_f64(images) * p.image)
+    }
+
+    /// The duration part of a speech-to-text call's cost (ADR 026): zero for
+    /// a model priced by token only, or for a non-positive duration.
+    #[must_use]
+    pub fn audio_cost(&self, model: &str, seconds: f64) -> f64 {
+        if !seconds.is_finite() || seconds <= 0.0 {
+            return 0.0;
+        }
+        self.prices
+            .get(model)
+            .map_or(0.0, |p| seconds * p.audio_second)
     }
 }
 
@@ -318,6 +335,28 @@ mod tests {
         // More cached than input: everything at the cached rate, never more.
         let cost = t.token_cost_with_cache("anthropic/claude", 100, 0, Some(500), Some(500));
         assert!((cost - 100.0 * 0.3 / 1_000_000.0).abs() < 1e-12, "{cost}");
+    }
+
+    #[test]
+    fn audio_cost_is_per_minute_and_zero_when_unpriced() {
+        let t = table(
+            r#"
+            [[providers]]
+            name = "groq"
+            kind = "groq"
+            [[providers.models]]
+            id = "groq/whisper"
+            capabilities = ["speech_to_text"]
+            cost_per_minute = 0.006
+            [[providers.models]]
+            id = "groq/chat"
+            capabilities = ["chat"]
+            "#,
+        );
+        assert!((t.audio_cost("groq/whisper", 90.0) - 0.009).abs() < 1e-12);
+        assert!(t.audio_cost("groq/whisper", -1.0).abs() < f64::EPSILON);
+        assert!(t.audio_cost("groq/chat", 90.0).abs() < f64::EPSILON);
+        assert!(t.audio_cost("unknown", 90.0).abs() < f64::EPSILON);
     }
 
     #[test]

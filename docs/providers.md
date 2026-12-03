@@ -172,7 +172,8 @@ cost_per_1m_input = 0.10
 
 ## mistral
 
-- **kind**: `mistral` · **capabilities**: chat, embed (OpenAI-compatible).
+- **kind**: `mistral` · **capabilities**: chat, embed (OpenAI-compatible),
+  speech_to_text (Voxtral, see [Speech to text](audio/transcriptions.md)).
 - **Auth**: `api_key_env` (e.g. `MISTRAL_API_KEY`), bearer token.
 - **base_url**: optional override.
 - **Embed batch limit**: 512.
@@ -653,6 +654,78 @@ id = "google/nano-banana-2.1"
 upstream_id = "gemini-nano-banana-2.1"
 capabilities = ["image_generation"]
 cost_per_image = 0.0336
+```
+
+Prices above are examples: check the vendor's pricing page before use.
+
+## elevenlabs
+
+- **kind**: `elevenlabs` · **capabilities**: speech_to_text (Scribe models).
+  See [Speech to text](audio/transcriptions.md).
+- **Auth**: `api_key_env` (e.g. `ELEVENLABS_API_KEY`), sent as the
+  `xi-api-key` header. Team keys (BYOK) are accepted.
+- **base_url**: optional; defaults to `https://api.elevenlabs.io` (no `/v1`:
+  the gateway adds it).
+- **Schema note**: the gateway calls `POST /v1/speech-to-text`, maps `model`
+  to `model_id` and `language` to `language_code`, and returns OpenAI's
+  transcription shape. `prompt` is dropped.
+- **Forwarded fields**: `diarize`, `num_speakers`, `tag_audio_events`,
+  `timestamps_granularity`, `diarization_threshold`, `file_format`, `seed`,
+  `keyterms`. Other unknown fields are dropped (`use_multi_channel`,
+  `cloud_storage_url` and `webhook` included).
+- **Usage**: none reported. The duration is read from the end of the last
+  timed word or event, and the tokens are estimated (ADR 003). Price the
+  model with `cost_per_minute`.
+- **Key check**: `GET /v1/user`.
+
+```toml
+[[providers]]
+name = "elevenlabs"
+kind = "elevenlabs"
+api_key_env = "ELEVENLABS_API_KEY"
+
+[[providers.models]]
+id = "elevenlabs/scribe"
+upstream_id = "scribe_v1"
+capabilities = ["speech_to_text"]
+modalities = ["audio"]
+cost_per_minute = 0.0067
+```
+
+## Speech to text by provider kind
+
+`POST /v1/audio/transcriptions` ([Speech to text](audio/transcriptions.md),
+[ADR 026](adr/026-speech-to-text-capability.md)) is served by the kinds
+below. Declare the model with `capabilities = ["speech_to_text"]` in the
+provider block you already have.
+
+| `kind` | Upstream call | Notes |
+|---|---|---|
+| `openai` | `POST {base_url}/audio/transcriptions` | GPT transcribe models report tokens, `whisper-1` reports seconds. |
+| `groq` | `POST {base_url}/audio/transcriptions` | Whisper models. Always asked for `verbose_json`: its `duration` prices the call; tokens estimated. |
+| `together` | `POST {base_url}/audio/transcriptions` | Same as `groq`. |
+| `deepinfra` | `POST {base_url}/audio/transcriptions` | Same as `groq`. |
+| `vllm` | `POST {base_url}/audio/transcriptions` | Same as `groq`, for any self-hosted OpenAI-compatible server that serves transcription. |
+| `mistral` | `POST {base_url}/audio/transcriptions` | Voxtral. No `prompt` or `response_format` sent; `verbose_json` asks for segments unless `language` is set. Reports tokens and seconds. |
+| `elevenlabs` | `POST {base_url}/v1/speech-to-text` | Scribe, see [elevenlabs](#elevenlabs). |
+
+Not served yet: `azure`, `fireworks` (a separate audio host), `google`,
+`vertex_ai`, `bedrock`, `cloudflare`, `huggingface`, `openrouter`. A model
+that declares `speech_to_text` on a kind with no implementation logs a
+warning at load and answers `400 LM-2002`.
+
+```toml
+[[providers]]
+name = "groq"
+kind = "groq"
+api_key_env = "GROQ_API_KEY"
+
+[[providers.models]]
+id = "groq/whisper-large-v3-turbo"
+upstream_id = "whisper-large-v3-turbo"
+capabilities = ["speech_to_text"]
+modalities = ["audio"]
+cost_per_minute = 0.000667
 ```
 
 Prices above are examples: check the vendor's pricing page before use.
