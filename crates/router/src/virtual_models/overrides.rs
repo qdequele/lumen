@@ -53,7 +53,7 @@ const fn fields(capability: Capability) -> &'static [(&'static str, Ty)] {
         Capability::Chat => CHAT_FIELDS,
         Capability::Embed => EMBED_FIELDS,
         Capability::Rerank => RERANK_FIELDS,
-        Capability::Decisions | Capability::ImageGeneration => &[],
+        Capability::Decisions | Capability::ImageGeneration | Capability::SpeechToText => &[],
     }
 }
 

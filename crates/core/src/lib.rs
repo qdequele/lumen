@@ -2,8 +2,9 @@
 //!
 //! This crate is deliberately free of any web framework, HTTP client or
 //! database dependency: it defines the vocabulary the rest of the workspace
-//! speaks. Four capabilities are first-class citizens - chat, embeddings,
-//! reranking and typed decisions - each with its own
+//! speaks. Six capabilities are first-class citizens - chat, embeddings,
+//! reranking, typed decisions, image generation and speech to text - each
+//! with its own
 //! request/response types and provider trait.
 //!
 //! # Modules
@@ -11,6 +12,8 @@
 //! * [`embed`] - OpenAI `embeddings` types.
 //! * [`rerank`] - Cohere `rerank` types.
 //! * [`decisions`] - vendor-neutral decision types (ADR 017).
+//! * [`image`] - OpenAI Images types (ADR 024, 025).
+//! * [`transcription`] - OpenAI audio transcription types (ADR 026).
 //! * [`provider`] - the [`ChatProvider`], [`EmbeddingProvider`],
 //!   [`RerankProvider`] and [`DecisionProvider`] traits.
 //! * [`error`] - the [`ProviderError`] / [`GatewayError`] taxonomy.
@@ -30,6 +33,7 @@ pub mod provider;
 pub mod release;
 pub mod rerank;
 pub mod tokens;
+pub mod transcription;
 
 pub use capability::Capability;
 pub use chat::{
@@ -53,10 +57,14 @@ pub use image::{ImageData, ImageEditRequest, ImageInput, ImageRequest, ImageResp
 pub use media::{measure_media, MediaTypeUsage, MediaUsage};
 pub use provider::{
     ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, RerankProvider,
+    TranscriptionProvider,
 };
 pub use release::{ReleaseDate, ReleaseDateError};
 pub use rerank::{
     RerankDocument, RerankRequest, RerankResponse, RerankResult, RerankResultDocument, RerankUsage,
+};
+pub use transcription::{
+    AudioFile, TranscriptionRequest, TranscriptionResponse, TranscriptionUsage,
 };
 
 #[cfg(test)]

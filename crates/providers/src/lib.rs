@@ -18,6 +18,7 @@ pub mod chat;
 pub mod cloudflare;
 pub mod cohere;
 pub mod decisions;
+pub mod elevenlabs;
 pub mod google;
 pub mod http;
 pub mod image_fetch;
@@ -38,6 +39,7 @@ pub mod rerank;
 pub mod sse;
 pub mod tei;
 pub mod together;
+pub mod transcription;
 pub mod voyage;
 
 pub use anthropic::AnthropicProvider;
@@ -48,6 +50,7 @@ pub use cloudflare::CloudflareRerankProvider;
 pub use cohere::CohereProvider;
 pub use decisions::family::FamilyDecisionProvider;
 pub use decisions::openai::OpenAiDecisionProvider;
+pub use elevenlabs::ElevenLabsProvider;
 pub use google::vertex::VertexProvider;
 pub use google::GoogleProvider;
 pub use images::{ImageDialect, OpenAiImageProvider};
@@ -63,8 +66,9 @@ pub use pinecone::PineconeProvider;
 pub use quiver::QuiverProvider;
 pub use registry::{
     ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec,
-    ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute,
+    ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute, TranscriptionRoute,
 };
 pub use tei::TeiProvider;
 pub use together::TogetherRerankProvider;
+pub use transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 pub use voyage::VoyageProvider;

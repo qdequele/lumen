@@ -42,6 +42,7 @@ reference.
 | `POST /v1/decisions`           | Typed decisions (calibrated probabilities) from TypeSafe, Perplexity, OpenAI, Cloudflare and Ollama models, in the OpenAI format (`input`, `questions` array) or the TypeSafe format (`state`, `questions` object), answered in the format received. See [Decisions](docs/decisions/decisions.md). Replaces `POST /v1/systemone`, removed in 0.7.0 ([Migrating](docs/decisions/decisions.md#migrating-from-v1systemone)). |
 | `POST /v1/images/generations`  | Image generation, OpenAI Images format (`prompt`, `n`), images returned inline as `b64_json`. Served by `openai`, `google` (Nano Banana), `xai`, `together`, `openrouter`, `vllm` and `quiver` (SVG). See [Image generation](docs/images/generation.md). |
 | `POST /v1/images/edits`        | Image in, image out, OpenAI edit format (`images`, optional `prompt` and `mask`), JSON or multipart. Served by `openai`, `xai`, `google`, `vllm` and `quiver` (raster to SVG vectorization, or SVG from references). See [Image edits](docs/images/edits.md). |
+| `POST /v1/audio/transcriptions` | Speech to text, OpenAI multipart format (`file`, `model`, `language`), JSON response with the transcript and its usage (tokens and audio seconds). Served by `openai`, `groq`, `mistral` (Voxtral), `elevenlabs` (Scribe), `together`, `deepinfra` and `vllm`. See [Speech to text](docs/audio/transcriptions.md). |
 | `GET  /v1/models`              | Lists configured models with a `capabilities` array and `"virtual": true/false` (virtual models also carry an optional `description`; `listed = false` hides one), plus `release_date` / `created` when configured, to sort by release. |
 | `GET  /v1/models/{id}`         | Retrieves one model (same object as the list entry); unknown id is a 404 (`LM-2001`). |
 | `GET  /health`                 | Liveness. No I/O, never touches the DB or providers.    |
@@ -50,7 +51,8 @@ reference.
 | `POST/GET/PUT/PATCH/DELETE /admin/*` | Keys, budgets, budget webhooks, usage reporting & export, provider-key rotation, whole-document and granular (per-provider, per-section) config read/apply. Only mounted when auth is enabled. See [Config source modes](docs/operations/config-modes.md). |
 
 A foundation model id is owned entirely by you and may serve one or more of the
-five capabilities (`chat`, `embed`, `rerank`, `decisions`, `image_generation`); a [virtual
+six capabilities (`chat`, `embed`, `rerank`, `decisions`, `image_generation`,
+`speech_to_text`); a [virtual
 model](docs/virtual-models.md) serves exactly one. The router resolves each request by `(capability, model)`.
 
 **Vision (image input):** `POST /v1/chat/completions` also accepts OpenAI's
@@ -179,7 +181,7 @@ Twenty-eight provider kinds: seventeen **native** integrations plus eleven
 | `kind`      | Chat | Embed | Rerank | Decisions | Auth                  | Notes                          |
 |-------------|:----:|:-----:|:------:|:---------:|-----------------------|--------------------------------|
 | `openai`    |  ✅  |  ✅   |        |    ✅     | `api_key_env`         | decisions: `gpt-6-luna`        |
-| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module |
+| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module; speech to text (Voxtral) |
 | `anthropic` |  ✅  |       |        |           | `api_key_env`         | bidirectional translation      |
 | `google`    |  ✅  |  ✅   |        |           | `api_key_env`         | Gemini Developer API           |
 | `vertex_ai` |  ✅  |  ✅   |        |           | GCP service account   | Gemini on GCP; `base_url` = region |
@@ -197,6 +199,7 @@ Twenty-eight provider kinds: seventeen **native** integrations plus eleven
 | `perplexity`|  ✅  |       |        |    ✅     | `api_key_env`         | `pplx-decider-*`; one block can mix chat and decision models |
 | `cloudflare`|  ✅  |  ✅   |   ✅   |    ✅     | `api_key_env`, **`base_url`** | Workers AI; decisions: Clef |
 | `quiver`    |      |       |        |           | `api_key_env`         | image generation and edits (`/v1/images/generations`, `/v1/images/edits`): QuiverAI Arrow, SVG |
+| `elevenlabs`|      |       |        |           | `api_key_env`         | speech to text (`/v1/audio/transcriptions`): ElevenLabs Scribe |
 
 **OpenAI-compatible hosts** (chat + embed, reusing the OpenAI path with a
 built-in base URL): `groq`, `together`, `fireworks`, `deepseek`, `openrouter`,

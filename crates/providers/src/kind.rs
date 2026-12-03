@@ -35,6 +35,9 @@ pub enum ProviderKind {
     /// QuiverAI SVG generation (Arrow models, `/v1/svgs/generations`); bearer
     /// auth (ADR 024).
     Quiver,
+    /// ElevenLabs speech to text (Scribe models, `/v1/speech-to-text`);
+    /// `xi-api-key` auth (ADR 026).
+    Elevenlabs,
     /// AWS Bedrock via the Converse API (SigV4 auth, per-region endpoint).
     Bedrock,
     /// TypeSafe typed decisions (Jev) via `/v1/systemone`; bearer
@@ -80,6 +83,7 @@ impl ProviderKind {
             ProviderKind::Pinecone => "pinecone",
             ProviderKind::Nvidia => "nvidia",
             ProviderKind::Quiver => "quiver",
+            ProviderKind::Elevenlabs => "elevenlabs",
             ProviderKind::Bedrock => "bedrock",
             ProviderKind::Typesafe => "typesafe",
             ProviderKind::Groq => "groq",
@@ -120,6 +124,7 @@ impl ProviderKind {
                 | ProviderKind::Deepinfra
                 | ProviderKind::Google
                 | ProviderKind::Quiver
+                | ProviderKind::Elevenlabs
         )
     }
 
@@ -244,6 +249,7 @@ mod tests {
             ProviderKind::Deepinfra,
             ProviderKind::Google,
             ProviderKind::Quiver,
+            ProviderKind::Elevenlabs,
         ];
         for kind in eligible {
             assert!(kind.byok_eligible(), "{kind:?}");

@@ -396,6 +396,11 @@ impl HttpProber {
                 format!("{}/models", base(crate::quiver::DEFAULT_BASE_URL)),
                 Auth::Bearer,
             )),
+            // The account endpoint is free and authenticated.
+            ProviderKind::Elevenlabs => Some(get(
+                format!("{}/v1/user", base(crate::elevenlabs::DEFAULT_BASE_URL)),
+                Auth::Header(crate::elevenlabs::API_KEY_HEADER, &[]),
+            )),
             ProviderKind::Mistral => Some(get(
                 format!("{}/models", base(crate::mistral::DEFAULT_BASE_URL)),
                 Auth::Bearer,

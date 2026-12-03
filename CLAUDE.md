@@ -52,7 +52,8 @@ A provider implements 1 to N traits. The router routes by (capability, model).
 - `POST /v1/rerank` - Cohere format (`query`, `documents`, `top_n`)
 - `POST /v1/images/generations` - OpenAI Images format, images inline as `b64_json` (ADR 024)
 - `POST /v1/images/edits` - image in, image out, OpenAI edit format (JSON or multipart), same response (ADR 025)
-- `GET /v1/models` - exposes `"capabilities": ["chat"|"embed"|"rerank"|"decisions"|"image_generation"]` per model
+- `POST /v1/audio/transcriptions` - speech to text, OpenAI multipart format, JSON response (ADR 026)
+- `GET /v1/models` - exposes `"capabilities": ["chat"|"embed"|"rerank"|"decisions"|"image_generation"|"speech_to_text"]` per model
 - `GET /health` - isolated path, touches NEITHER the DB NOR the providers
 - `GET /metrics` - Prometheus
 
@@ -164,4 +165,4 @@ Classify along four independent axes. Apply one label from each relevant axis;
 - **`scope:`** (capability): `chat`, `embedding`, `reranking`. Apply one or more; omit for cross-cutting infra (config, resilience, tokenizer, testing, observability) not tied to a single capability.
 
 ## What we do NOT do (v1)
-Web UI, billing, semantic cache, guardrails/moderation, audio support, image streaming, plugin system. Note the ideas in `docs/backlog.md` and move on.
+Web UI, billing, semantic cache, guardrails/moderation, text to speech and audio streaming, image streaming, plugin system. Note the ideas in `docs/backlog.md` and move on.

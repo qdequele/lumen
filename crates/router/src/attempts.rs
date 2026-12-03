@@ -14,6 +14,7 @@ use crate::executor::Link;
 use crate::virtual_models::decide::{Attempt, Decision};
 use crate::{
     ChatChainLink, DecisionChainLink, EmbeddingChainLink, ImageChainLink, RerankChainLink,
+    TranscriptionChainLink,
 };
 
 /// Resolve every attempt; a missing primary is the routing error, a missing
@@ -110,6 +111,27 @@ pub fn resolve_image_decision(
         .into_iter()
         .zip(&decision.attempts)
         .map(|(route, a)| ImageChainLink {
+            route,
+            model_id: a.model_id.clone(),
+        })
+        .collect())
+}
+
+/// Resolve a speech-to-text decision (ADR 026).
+///
+/// # Errors
+/// The primary's routing miss.
+pub fn resolve_transcription_decision(
+    registry: &Registry,
+    decision: &mut Decision,
+) -> Result<Vec<TranscriptionChainLink>, GatewayError> {
+    let routes = resolve(registry, decision, Capability::SpeechToText, |r, a| {
+        r.transcription_route(&a.model_id)
+    })?;
+    Ok(routes
+        .into_iter()
+        .zip(&decision.attempts)
+        .map(|(route, a)| TranscriptionChainLink {
             route,
             model_id: a.model_id.clone(),
         })

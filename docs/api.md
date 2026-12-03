@@ -4,7 +4,7 @@ The gateway's HTTP contract is one OpenAPI 3.1 document,
 [`docs/openapi.yaml`](https://github.com/qdequele/lumen/blob/main/docs/openapi.yaml)
 (its `info.version` is the gateway version): the OpenAI-compatible `/v1`
 surface (chat completions, embeddings, rerank, decisions, image generation,
-models), the
+speech to text, models), the
 operational routes (`/health`, `/health/providers`, `/metrics`) and
 every master-key `/admin` route a control plane drives.
 

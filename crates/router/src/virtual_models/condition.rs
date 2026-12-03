@@ -154,6 +154,7 @@ impl Attr {
                     | Capability::Embed
                     | Capability::Rerank
                     | Capability::ImageGeneration
+                    | Capability::SpeechToText
             ),
             Self::Documents => capability == Capability::Rerank,
         }

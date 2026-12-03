@@ -22,12 +22,12 @@ pub mod virtual_models;
 
 pub use attempts::{
     decision_links, resolve_chat_decision, resolve_decisions, resolve_embedding_decision,
-    resolve_image_decision, resolve_rerank_decision,
+    resolve_image_decision, resolve_rerank_decision, resolve_transcription_decision,
 };
 
 use lumen_core::{Capability, GatewayError};
 use lumen_providers::{
-    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, Registry, RerankRoute,
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, Registry, RerankRoute, TranscriptionRoute,
 };
 
 /// Resolve a model id to a chat route, or the appropriate routing error.
@@ -110,6 +110,15 @@ pub struct DecisionChainLink {
 pub struct ImageChainLink {
     /// The resolved route.
     pub route: ImageRoute,
+    /// The foundation model id of this attempt.
+    pub model_id: String,
+}
+
+/// One resolved attempt of a speech-to-text request (ADR 026).
+#[derive(Debug, Clone)]
+pub struct TranscriptionChainLink {
+    /// The resolved route.
+    pub route: TranscriptionRoute,
     /// The foundation model id of this attempt.
     pub model_id: String,
 }
