@@ -4,8 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
-  # prepare-release.yml dispatches CI on the release branch: a PR opened with
-  # GITHUB_TOKEN gets no pull_request run of its own.
+  # prepare-release.yml dispatches CI on the release branch when it opens the
+  # release PR with GITHUB_TOKEN (no RELEASE_PR_TOKEN secret): such a PR gets
+  # no pull_request run of its own.
   workflow_dispatch:
 
 env:

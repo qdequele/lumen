@@ -7,9 +7,15 @@ name: Prepare release
 # commit and runs release.yml.
 #
 # Needs the repository setting "Allow GitHub Actions to create and approve
-# pull requests" (Settings > Actions > General). A PR opened with
-# GITHUB_TOKEN gets no `pull_request` CI run, so this workflow dispatches
-# ci.yml on the release branch: its checks report on the PR's head commit.
+# pull requests" (Settings > Actions > General).
+#
+# The release branch is pushed and the PR opened with the RELEASE_PR_TOKEN
+# secret when it is set (a fine-grained token, or a GitHub App token, with
+# Contents and Pull requests read and write on this repository): the PR then
+# gets its ordinary `pull_request` CI run. Without the secret it falls back to
+# GITHUB_TOKEN, and GitHub starts no CI for a PR opened with it (it only records
+# an empty `pull_request` run that ends red), so this workflow dispatches ci.yml
+# on the release branch instead: its checks report on the PR's head commit.
 #
 # With `ship` on, the same run does the whole release with no human step: it
 # waits for that CI run, merges the release PR, then tags the merge commit and
@@ -58,12 +64,16 @@ jobs:
       pr: ${{ steps.pr.outputs.pr }}
       sha: ${{ steps.pr.outputs.sha }}
       title: ${{ steps.pr.outputs.title }}
+      ci_event: ${{ steps.pr.outputs.ci_event }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: main
           fetch-depth: 0 # the bump is computed from the last tag
           fetch-tags: true
+          # The push of the release branch is made with it: a push or a PR
+          # made with GITHUB_TOKEN starts no CI on the PR.
+          token: ${{ secrets.RELEASE_PR_TOKEN || github.token }}
 
       - name: Prepare the release
         id: prepare
@@ -75,7 +85,8 @@ jobs:
       - name: Commit, push and open or update the PR
         id: pr
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_PR_TOKEN || secrets.GITHUB_TOKEN }}
+          HAS_RELEASE_PR_TOKEN: ${{ secrets.RELEASE_PR_TOKEN != '' }}
           VERSION: ${{ steps.prepare.outputs.version }}
           TAG: ${{ steps.prepare.outputs.tag }}
         run: |
@@ -111,8 +122,17 @@ jobs:
             echo "title=$title"
           } >> "$GITHUB_OUTPUT"
 
-          gh workflow run ci.yml --ref "$branch"
-          echo "### Release PR for $TAG is open; CI was dispatched on $branch" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$HAS_RELEASE_PR_TOKEN" = "true" ]; then
+            # The push and the PR were made with RELEASE_PR_TOKEN: the PR's own
+            # pull_request run is its CI.
+            echo "ci_event=pull_request" >> "$GITHUB_OUTPUT"
+            echo "### Release PR for $TAG is open; its pull_request CI runs on it" >> "$GITHUB_STEP_SUMMARY"
+          else
+            # Made with GITHUB_TOKEN, which starts no workflow: run CI ourselves.
+            gh workflow run ci.yml --ref "$branch"
+            echo "ci_event=workflow_dispatch" >> "$GITHUB_OUTPUT"
+            echo "### Release PR for $TAG is open; CI was dispatched on $branch (no RELEASE_PR_TOKEN)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # --- ship: the rest of the release, in this run ----------------------------
 
@@ -126,16 +146,17 @@ jobs:
       actions: read
       checks: read
     steps:
-      - name: Wait for the CI run dispatched on the release branch
+      - name: Wait for the CI run of the release PR's head commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           BRANCH: ${{ needs.prepare.outputs.branch }}
           SHA: ${{ needs.prepare.outputs.sha }}
+          CI_EVENT: ${{ needs.prepare.outputs.ci_event }}
         run: |
           run=""
           for _ in $(seq 1 30); do
-            run=$(gh run list --workflow ci.yml --branch "$BRANCH" --commit "$SHA" --event workflow_dispatch \
+            run=$(gh run list --workflow ci.yml --branch "$BRANCH" --commit "$SHA" --event "$CI_EVENT" \
               --json databaseId --jq '.[0].databaseId // empty')
             [ -n "$run" ] && break
             sleep 10
