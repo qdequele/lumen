@@ -6,6 +6,8 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-10
+
 ### Security
 
 - serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
@@ -2925,7 +2927,8 @@ This closes every remaining streaming criterion:
 - Docs: error-code reference (`docs/errors.md`), ADR 001 (crate/lib naming),
   and this changelog.
 
-[Unreleased]: https://github.com/qdequele/lumen/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/qdequele/lumen/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/qdequele/lumen/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/qdequele/lumen/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/qdequele/lumen/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/qdequele/lumen/compare/v0.11.1...v0.12.0
