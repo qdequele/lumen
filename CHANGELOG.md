@@ -6,6 +6,18 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- serde_json 1.0.157 (was 1.0.154), for RUSTSEC-2026-0649, RUSTSEC-2026-0650
+  and RUSTSEC-2026-0659 (a `RawValue` that skips JSON validation, a stack
+  overflow on crafted input, and undefined behaviour on `bool` map keys).
+  CI's `audit` job refused the old version.
+
+### Changed
+
+- The vendored `lab-events.schema.json` follows the Lab's (Connect's
+  `sync.collections_discovered` event). No change to the events Lumen sends.
+
 ## [0.14.0] - 2026-12-03
 
 ### Added
