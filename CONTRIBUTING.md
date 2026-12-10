@@ -156,8 +156,9 @@ Releases are automated; nobody edits a version by hand.
    in `Cargo.lock`, `info.version` in `docs/openapi.yaml`, and folds
    `[Unreleased]` into `## [X.Y.Z] - YYYY-MM-DD` (with the compare-link
    footer). It then opens or refreshes the PR `chore(release): vX.Y.Z` from
-   `release/vX.Y.Z`, with the new CHANGELOG section as its body, and dispatches
-   CI on that branch.
+   `release/vX.Y.Z`, with the new CHANGELOG section as its body, which gets
+   its ordinary CI run (with `RELEASE_PR_TOKEN`; without it the workflow
+   dispatches CI on that branch).
 3. **Merge the release PR** on green. `release-on-merge.yml` tags the merge
    commit `vX.Y.Z` and runs `release.yml` on it: the full test gate runs on
    the tagged commit, a **draft** release is created from the tag's CHANGELOG
@@ -192,7 +193,13 @@ was broken, for example).
 Repository setup: Settings > Actions > General > "Allow GitHub Actions to
 create and approve pull requests" must be on for the release PR. The optional
 `LAB_DISPATCH_TOKEN` secret is a fine-grained token with Contents read and
-write on `meilisearch/lab`.
+write on `meilisearch/lab`. The recommended `RELEASE_PR_TOKEN` secret is a
+fine-grained token (or a GitHub App token) with Contents and Pull requests read
+and write on this repository: "Prepare release" pushes the release branch and
+opens the PR with it, so the PR gets its own `pull_request` CI run. Without it
+the PR is opened with `GITHUB_TOKEN`, which starts no workflow: GitHub records
+an empty CI run on the PR that ends red (ignore it), and the workflow
+dispatches CI on the branch instead, which is the run that counts.
 
 **Releases are immutable.** Two consequences, both learned the hard way:
 
