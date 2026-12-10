@@ -20,12 +20,13 @@
         "source.status_changed",
         "sync.state_changed",
         "sync.health_changed",
+        "sync.collections_discovered",
         "budget.threshold",
         "budget.exhausted",
         "key.expiring",
         "provider_key.status_changed"
       ],
-      "description": "usage.recorded: billable usage. job.*: a crawl or pipeline run ended (scrapix, glutony). source.status_changed: a scheduled Pipelines source started failing or recovered (glutony). sync.state_changed: a Connect sync changed state (connect). sync.health_changed: a Connect sync's lag or the WAL its slot keeps on the source crossed a threshold, or came back under it (connect). budget.*, key.expiring, provider_key.status_changed: Gateway alerts (lumen). The Lab rejects a type it does not know without retrying it, so an engine may send a new type only once the Lab that accepts it is deployed."
+      "description": "usage.recorded: billable usage. job.*: a crawl or pipeline run ended (scrapix, glutony). source.status_changed: a scheduled Pipelines source started failing or recovered (glutony). sync.state_changed: a Connect sync changed state (connect). sync.health_changed: a Connect sync's lag or the WAL its slot keeps on the source crossed a threshold, or came back under it (connect). sync.collections_discovered: tables appeared at the origin of a Connect sync that it could sync and does not (connect). budget.*, key.expiring, provider_key.status_changed: Gateway alerts (lumen). The Lab rejects a type it does not know without retrying it, so an engine may send a new type only once the Lab that accepts it is deployed."
     },
     "occurred_at": { "type": "string", "format": "date-time" },
     "account_id": { "$ref": "#/$defs/uuid", "description": "The Lab account the usage belongs to." },
@@ -61,6 +62,10 @@
     {
       "if": { "properties": { "type": { "const": "sync.health_changed" } }, "required": ["type"] },
       "then": { "properties": { "product": { "const": "connect" }, "data": { "$ref": "#/$defs/syncHealthData" } } }
+    },
+    {
+      "if": { "properties": { "type": { "const": "sync.collections_discovered" } }, "required": ["type"] },
+      "then": { "properties": { "product": { "const": "connect" }, "data": { "$ref": "#/$defs/syncCollectionsDiscoveredData" } } }
     },
     {
       "if": { "properties": { "type": { "const": "budget.threshold" } }, "required": ["type"] },
@@ -100,7 +105,7 @@
     },
     {
       "if": { "properties": { "product": { "const": "connect" } }, "required": ["product"] },
-      "then": { "properties": { "type": { "enum": ["usage.recorded", "sync.state_changed", "sync.health_changed"] } } }
+      "then": { "properties": { "type": { "enum": ["usage.recorded", "sync.state_changed", "sync.health_changed", "sync.collections_discovered"] } } }
     }
   ],
   "$defs": {
@@ -260,6 +265,24 @@
         "retained_wal_bytes": { "type": "integer", "minimum": 0 },
         "threshold": { "type": "integer", "minimum": 0, "description": "The threshold crossed: seconds for lag, bytes for wal_retained." },
         "source_limit_bytes": { "type": "integer", "minimum": 0, "description": "wal_retained: the source's own cap on the WAL a slot may keep (Postgres max_slot_wal_keep_size), when it has one. Past it the source invalidates the slot and the sync must resync." }
+      }
+    },
+    "syncCollectionsDiscoveredData": {
+      "type": "object",
+      "description": "Collections (tables) appeared at the origin of a running Connect sync since the engine first listed it, that the sync could read (they have a key) and does not map. The engine lists the origin from time to time: what existed at its first look is never reported, and a collection is reported once. The Lab proposes each one to the team, which adds it to the sync (a stream, through PUT /syncs/{id}) or dismisses it. collections holds at most 50 names, in the sync's own naming (schema.table for Postgres); total is how many were found, the rest being on the sync's status (discovered_collections). Id: a UUIDv7 made when it is recorded and kept across retries. At least once: the same collection may come again in a later event, which changes nothing.",
+      "required": ["sync_id", "collections"],
+      "additionalProperties": false,
+      "properties": {
+        "sync_id": { "type": "string", "minLength": 1 },
+        "sync_name": { "type": "string" },
+        "source_kind": { "type": "string", "minLength": 1, "maxLength": 32, "description": "The sync's connector (postgres, supabase), for the Lab's wording." },
+        "collections": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 50,
+          "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+        },
+        "total": { "type": "integer", "minimum": 1, "description": "How many collections were found; more than collections holds when over 50." }
       }
     },
     "syncState": {
