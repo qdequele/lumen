@@ -6,6 +6,24 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **OCR: `POST /v1/ocr`** (ADR 027), a seventh capability, `ocr`. Mistral's
+  OCR format, so the Mistral SDKs' `ocr.process` works unchanged: a
+  `document` (`document_url` for a PDF, `image_url` for an image, each a
+  `data:` URI or an `http(s)` URL the upstream fetches; the gateway never
+  fetches it), optional `pages` (indexes or a range string such as
+  `"0,2-4"`), answered with Markdown per page. Served natively by `mistral`
+  (Mistral OCR): the request is forwarded as sent and every page and
+  top-level field Mistral returns is passed through. The response's `usage`
+  counts `pages` (Mistral's `pages_processed`) and tokens, estimated when the
+  upstream reports none (765 per page in, the text out). Virtual models and
+  fallbacks apply; one attempt per target with at least 270 s. See
+  [OCR](docs/ocr.md).
+- `cost_per_page` on a model: USD per OCR'd page, added to the token cost
+  and reserved per expected page at admission. The admin usage filter takes
+  `capability=ocr`.
+
 ## [0.14.1] - 2026-12-10
 
 ### Security

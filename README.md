@@ -43,6 +43,7 @@ reference.
 | `POST /v1/images/generations`  | Image generation, OpenAI Images format (`prompt`, `n`), images returned inline as `b64_json`. Served by `openai`, `google` (Nano Banana), `xai`, `together`, `openrouter`, `vllm` and `quiver` (SVG). See [Image generation](docs/images/generation.md). |
 | `POST /v1/images/edits`        | Image in, image out, OpenAI edit format (`images`, optional `prompt` and `mask`), JSON or multipart. Served by `openai`, `xai`, `google`, `vllm` and `quiver` (raster to SVG vectorization, or SVG from references). See [Image edits](docs/images/edits.md). |
 | `POST /v1/audio/transcriptions` | Speech to text, OpenAI multipart format (`file`, `model`, `language`), JSON response with the transcript and its usage (tokens and audio seconds). Served by `openai`, `groq`, `mistral` (Voxtral), `elevenlabs` (Scribe), `together`, `deepinfra` and `vllm`. See [Speech to text](docs/audio/transcriptions.md). |
+| `POST /v1/ocr`                 | OCR, Mistral format (`model`, `document` as a `data:` URI or URL, `pages`): Markdown per page, with its usage (tokens and pages). Served by `mistral` (Mistral OCR). See [OCR](docs/ocr.md). |
 | `GET  /v1/models`              | Lists configured models with a `capabilities` array and `"virtual": true/false` (virtual models also carry an optional `description`; `listed = false` hides one), plus `release_date` / `created` when configured, to sort by release. |
 | `GET  /v1/models/{id}`         | Retrieves one model (same object as the list entry); unknown id is a 404 (`LM-2001`). |
 | `GET  /health`                 | Liveness. No I/O, never touches the DB or providers.    |
@@ -181,7 +182,7 @@ Twenty-eight provider kinds: seventeen **native** integrations plus eleven
 | `kind`      | Chat | Embed | Rerank | Decisions | Auth                  | Notes                          |
 |-------------|:----:|:-----:|:------:|:---------:|-----------------------|--------------------------------|
 | `openai`    |  ✅  |  ✅   |        |    ✅     | `api_key_env`         | decisions: `gpt-6-luna`        |
-| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module; speech to text (Voxtral) |
+| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module; speech to text (Voxtral), OCR (Mistral OCR) |
 | `anthropic` |  ✅  |       |        |           | `api_key_env`         | bidirectional translation      |
 | `google`    |  ✅  |  ✅   |        |           | `api_key_env`         | Gemini Developer API           |
 | `vertex_ai` |  ✅  |  ✅   |        |           | GCP service account   | Gemini on GCP; `base_url` = region |

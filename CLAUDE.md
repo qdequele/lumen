@@ -53,7 +53,8 @@ A provider implements 1 to N traits. The router routes by (capability, model).
 - `POST /v1/images/generations` - OpenAI Images format, images inline as `b64_json` (ADR 024)
 - `POST /v1/images/edits` - image in, image out, OpenAI edit format (JSON or multipart), same response (ADR 025)
 - `POST /v1/audio/transcriptions` - speech to text, OpenAI multipart format, JSON response (ADR 026)
-- `GET /v1/models` - exposes `"capabilities": ["chat"|"embed"|"rerank"|"decisions"|"image_generation"|"speech_to_text"]` per model
+- `POST /v1/ocr` - a document or an image to Markdown per page, Mistral OCR format (ADR 027)
+- `GET /v1/models` - exposes `"capabilities": ["chat"|"embed"|"rerank"|"decisions"|"image_generation"|"speech_to_text"|"ocr"]` per model
 - `GET /health` - isolated path, touches NEITHER the DB NOR the providers
 - `GET /metrics` - Prometheus
 

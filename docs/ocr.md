@@ -1,0 +1,163 @@
+# OCR
+
+`POST /v1/ocr` turns a document (a PDF, an Office file) or an image into
+Markdown, page by page, in Mistral's OCR format, so the Mistral SDKs'
+`ocr.process` works unchanged. It is the seventh capability, `ocr`, next to
+chat, embeddings, rerank, decisions, image generation and speech to text
+([ADR 027](adr/027-ocr-capability.md)).
+
+## Providers
+
+| `kind` | Models (examples) | Takes | Usage reported | Billed |
+|---|---|---|---|---|
+| `mistral` | `mistral-ocr-latest` | PDFs and images, inline or remote | pages | per page |
+
+`mistral` is served natively: the request reaches Mistral as the client sent
+it (the model replaced by its upstream id), and every field Mistral returns
+reaches the client, so its newer options (`table_format`, `extract_header`,
+`document_annotation_format`, ...) work without a gateway release.
+
+## Configure a model
+
+```toml
+[[providers]]
+name = "mistral"
+kind = "mistral"
+api_key_env = "MISTRAL_API_KEY"
+
+[[providers.models]]
+id = "mistral/ocr"
+upstream_id = "mistral-ocr-latest"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.001
+```
+
+The model then appears in `GET /v1/models` with `"capabilities": ["ocr"]`. A
+`mistral` provider block can hold chat, embedding, speech-to-text and OCR
+models side by side.
+
+## Request
+
+```bash
+curl -s http://localhost:8080/v1/ocr \
+  -H "Authorization: Bearer $LUMEN_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "mistral/ocr",
+    "document": { "type": "document_url", "document_url": "https://arxiv.org/pdf/2201.04234" },
+    "pages": "0-2"
+  }'
+```
+
+With the Mistral Python SDK:
+
+```python
+from mistralai import Mistral
+
+client = Mistral(server_url="http://localhost:8080", api_key="<lumen key>")
+result = client.ocr.process(
+    model="mistral/ocr",
+    document={"type": "image_url", "image_url": "data:image/png;base64,iVBORw0..."},
+)
+print(result.pages[0].markdown)
+```
+
+| Field | Type | Notes |
+|---|---|---|
+| `model` | string | Required. A foundation or virtual model serving `ocr`. |
+| `document` | object | Required. `{ "type": "document_url", "document_url": ... }` for a PDF or another document, `{ "type": "image_url", "image_url": ... }` for one image (`image_url` is a string or `{ "url": ... }`). The URL is a base64 `data:` URI or an `http(s)` URL. |
+| `pages` | array or string | 0-based pages: `[0, 2]`, or a range string such as `"0-5"` or `"0,2-4"`. Forwarded as sent. |
+| `include_image_base64` | boolean | Return the images found on the pages as base64. |
+| `image_limit` | integer | The most images to extract. |
+| `image_min_size` | integer | The least size of an extracted image. |
+| `stream` | boolean | Not served; `true` is refused. |
+| other fields | any | Forwarded to a Mistral model as sent. |
+
+The gateway never fetches the document. A `data:` URI is accepted for every
+model; a remote URL goes to an upstream that fetches it itself (Mistral does).
+A `file` document (Mistral's Files API) is refused: send the document inline
+or as a URL. The whole body counts against `server.body_limit` (10 MiB by
+default): raise it to send large PDFs inline, or send them by URL.
+
+## Response
+
+```json
+{
+  "model": "mistral-ocr-2505",
+  "pages": [
+    {
+      "index": 0,
+      "markdown": "# Invoice 42\n\nTotal: 12 EUR",
+      "images": [],
+      "dimensions": { "dpi": 200, "height": 2200, "width": 1700 }
+    }
+  ],
+  "usage_info": { "pages_processed": 1, "doc_size_bytes": 3456 },
+  "usage": {
+    "prompt_tokens": 765,
+    "completion_tokens": 7,
+    "total_tokens": 772,
+    "pages": 1,
+    "estimated": true
+  }
+}
+```
+
+Every other page field Mistral returns (`tables`, `hyperlinks`, `header`,
+`footer`) and every other top-level field (`document_annotation`) is passed
+through.
+
+## Tokens and cost
+
+`usage` follows [token accounting](operations/token-accounting.md), with the
+pages as a second dimension:
+
+- **pages**: the upstream's `pages_processed`, else the number of pages
+  returned;
+- **prompt tokens**: the upstream's, else 765 per page (the flat image
+  estimate);
+- **completion tokens**: the upstream's, else estimated from the returned
+  text.
+
+`"estimated": true` marks a usage where any token count is the gateway's.
+Mistral reports pages, not tokens, so its usage is always estimated. Cost is
+`cost_per_1m_input` and `cost_per_1m_output` applied to the tokens, plus
+`cost_per_page` for the pages. Set the one your vendor bills by.
+
+Before the call, budgets and the TPM quota reserve, per expected page, the
+page price, the image estimate and 2 000 output tokens. Expected pages are 1
+for an image, the number of `pages` when given, else one per 100 KB of an
+inline document (at least 1; a remote document counts 1). The real counts are
+settled after.
+
+## Virtual models
+
+Virtual models, fallback chains, key pools, budgets and quotas apply as for
+every other capability. No request field is overridable, and `switch`
+conditions are limited to `group`, `metadata` and `input_tokens` (the page
+estimate in tokens). A fallback target that cannot take the request (a PDF to
+an image-only model, a remote URL to an upstream that takes none) is skipped
+before any upstream call: it is not an attempt and never a circuit failure.
+
+## Timeouts
+
+One attempt is given at least 270 seconds, even when
+`first_token_timeout_ms` is lower, and is never retried on the same model: a
+long PDF takes minutes, and an OCR call that timed out may still be running,
+and billed, upstream. A virtual model's fallback targets still run.
+`total_timeout_ms` caps the whole request.
+
+## Errors
+
+| Case | Answer |
+|---|---|
+| No `model`, no `document`, a `file` document, another `document.type`, a URL that is neither `data:` nor `http(s)`, a malformed `pages`, `stream: true` | `400 LM-1001`, before any upstream call |
+| A body over `server.body_limit` | `413 LM-1002` |
+| Unknown model | `404 LM-2001` |
+| A model that does not serve `ocr` | `400 LM-2002` |
+| A remote URL to a model whose upstream cannot fetch one | `400 LM-2004`, before any upstream call |
+| Upstream failure | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
+
+The document, its URL and the returned text are never logged and never
+written to `usage_log`.

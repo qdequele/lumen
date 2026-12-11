@@ -730,6 +730,28 @@ cost_per_minute = 0.000667
 
 Prices above are examples: check the vendor's pricing page before use.
 
+## OCR by provider kind
+
+`POST /v1/ocr` ([OCR](ocr.md), [ADR 027](adr/027-ocr-capability.md)) is
+served by the kinds below. Declare the model with `capabilities = ["ocr"]` in
+the provider block you already have.
+
+| `kind` | Upstream call | Notes |
+|---|---|---|
+| `mistral` | `POST {base_url}/ocr` | Native: the request is forwarded as sent and every response field passed through. Takes PDFs and images, inline or by URL. Reports pages, not tokens: price it with `cost_per_page`. |
+
+A model that declares `ocr` on a kind with no implementation logs a warning
+at load and answers `400 LM-2002`.
+
+```toml
+[[providers.models]]            # under the `mistral` provider
+id = "mistral/ocr"
+upstream_id = "mistral-ocr-latest"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.001
+```
+
 ## pinecone
 
 - **kind**: `pinecone` · **capabilities**: rerank (hosted inference).

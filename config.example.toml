@@ -352,7 +352,7 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #   upstream_id   what LUMEN sends upstream (defaults to `id` without its
 #                 `<provider>/` prefix)
 #   capabilities  any of: "chat", "embed", "rerank", "image_generation",
-#                 "speech_to_text" (ADR 026), "decisions" (ADR 017; the
+#                 "speech_to_text" (ADR 026), "ocr" (ADR 027), "decisions" (ADR 017; the
 #                 old spelling "systemone" is still accepted with a boot
 #                 warning, `lumen config migrate` rewrites it). A typesafe
 #                 model serves "decisions" only; any decision model can be
@@ -364,9 +364,10 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 /v1/decisions. Image input to a model without "image" is
 #                 rejected with LM-2003.
 #   cost_per_1m_input / cost_per_1m_output / cost_per_1k_searches / cost_per_image
-#   / cost_per_minute
+#   / cost_per_minute / cost_per_page
 #                 optional prices (USD), the source of cost counting and hard
-#                 budgets (cost_per_minute: per minute of audio, speech to text)
+#                 budgets (cost_per_minute: per minute of audio, speech to text;
+#                 cost_per_page: per OCR'd page)
 #   cost_per_1m_cached_input / cost_per_1m_cache_write
 #                 optional prices (USD) for the part of a chat call's input
 #                 that the provider read from, or wrote to, its prompt cache.
@@ -700,6 +701,17 @@ capabilities = ["rerank"]
 # capabilities = ["speech_to_text"]
 # modalities = ["audio"]
 # cost_per_minute = 0.001
+
+# OCR (ADR 027): a document or an image to Markdown on POST /v1/ocr, in
+# Mistral's format. Served natively by the mistral kind; vendors that bill by
+# page take `cost_per_page` (USD per page, added to the token cost).
+#
+# [[providers.models]]            # under the `mistral` provider
+# id = "mistral/ocr"
+# upstream_id = "mistral-ocr-latest"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# cost_per_page = 0.001
 
 # Pinecone: hosted reranking. Auth is the `Api-Key` header (not a bearer token).
 # Pinecone reports real usage (rerank_units), carried through as search_units.
