@@ -145,7 +145,15 @@ async fn mistral_takes_documents_and_remote_urls() {
 
 #[tokio::test]
 async fn upstream_errors_are_classified_and_never_quote_the_key_or_document() {
-    for (status, retryable) in [(500, true), (401, false), (422, false), (429, true)] {
+    for (status, retryable) in [
+        (500, true),
+        (502, true),
+        (503, true),
+        (401, false),
+        (403, false),
+        (404, false),
+        (429, true),
+    ] {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/ocr"))
@@ -176,6 +184,44 @@ async fn upstream_errors_are_classified_and_never_quote_the_key_or_document() {
             }
             other => panic!("{status}: unexpected {other:?}"),
         }
+    }
+}
+
+/// ADR 027, D15: an upstream 400, 413, 415 or 422 refuses the document: a
+/// client fault naming the provider and the status, never the upstream's
+/// message (which can quote the document).
+#[tokio::test]
+async fn a_refused_document_is_a_client_fault_naming_the_status_not_the_message() {
+    for status in [400, 413, 415, 422] {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/ocr"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "object": "error",
+                "message": format!("UPSTREAM-SAYS document {PDF} is not a valid PDF"),
+                "type": "invalid_request_error"
+            })))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let req = request(json!({ "model": "m", "document": { "document_url": PDF } }));
+        let err = provider(&mock)
+            .ocr(req, CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(!err.is_retryable(), "{status}");
+        assert!(!err.is_provider_fault(), "{status}");
+        let client = lumen_core::GatewayError::from_provider("mistral", err.clone());
+        assert_eq!(client.code(), "LM-1001", "{status}");
+        let message = client.to_string();
+        assert!(message.contains("mistral"), "{status}: {message}");
+        assert!(message.contains(&status.to_string()), "{status}: {message}");
+        assert!(!message.contains("UPSTREAM-SAYS"), "{status}: {message}");
+        assert!(!message.contains("JVBERi0"), "{status}: {message}");
+        assert!(
+            matches!(err, ProviderError::UnsupportedInput { ref provider, .. } if provider == "mistral"),
+            "{status}: {err:?}"
+        );
     }
 }
 

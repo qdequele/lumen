@@ -461,14 +461,14 @@ components:
               index: { type: integer, description: 0-based page index. }
               markdown: { type: string }
               images: { type: array, items: { type: object, additionalProperties: true } }
-              dimensions: { type: object, nullable: true, additionalProperties: true }
+              dimensions: { type: [object, "null"], additionalProperties: true }
               truncated: { type: boolean, description: "Present and true when the page was cut short at the token limit." }
         usage_info:
           type: object
           additionalProperties: true
           properties:
             pages_processed: { type: integer }
-            doc_size_bytes: { type: integer, nullable: true }
+            doc_size_bytes: { type: [integer, "null"] }
         usage: { $ref: "#/components/schemas/OcrUsage" }
     OcrUsage:
       type: object

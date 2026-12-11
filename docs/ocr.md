@@ -157,7 +157,17 @@ and billed, upstream. A virtual model's fallback targets still run.
 | Unknown model | `404 LM-2001` |
 | A model that does not serve `ocr` | `400 LM-2002` |
 | A remote URL to a model whose upstream cannot fetch one | `400 LM-2004`, before any upstream call |
-| Upstream failure | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
+| The upstream refuses the document: HTTP 400, 413, 415 or 422 | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
+| Other upstream failures (401, 403, 404, 429, 5xx, a timeout) | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
+
+The gateway does not check the document's base64, file type or page count,
+and forwards Mistral's fields unread, so a 400, 413, 415 or 422 from the
+upstream is the request's fault, not the provider's: the answer is a client
+error, the same document is not sent to a fallback target, and the circuit
+breaker is not touched. The upstream's own message is not returned (it can
+quote the document); the gateway logs it for the operator at `warn`, cut
+before the first URL or `data:` URI, so a signed document URL never reaches
+the logs.
 
 The document, its URL and the returned text are never logged and never
 written to `usage_log`.

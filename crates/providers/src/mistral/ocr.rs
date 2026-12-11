@@ -11,7 +11,8 @@
 //! gateway estimates the tokens (ADR 003). A `usage` object with token
 //! counts, should Mistral add one, is read and never passed through twice.
 //! The document, its URL and the returned text are never logged and never
-//! appear in an error.
+//! appear in an error. The call goes through [`ocr_upstream_call`]: an
+//! upstream 400, 413, 415 or 422 is the client's document (D15).
 
 use async_trait::async_trait;
 use lumen_core::{OcrInputSupport, OcrProvider, OcrRequest, OcrResponse, OcrUsage, ProviderError};
@@ -20,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::MistralProvider;
 use crate::http::post_json;
+use crate::ocr::ocr_upstream_call;
 
 #[async_trait]
 impl OcrProvider for MistralProvider {
@@ -29,14 +31,16 @@ impl OcrProvider for MistralProvider {
         cancel: CancellationToken,
     ) -> Result<OcrResponse, ProviderError> {
         let url = format!("{}/ocr", self.base_url);
-        let bytes = post_json(
+        // D13 and D15: a logged upstream message is cut at the first URL or
+        // `data:` URI, and a refused document is the client's fault.
+        let bytes = ocr_upstream_call(post_json(
             &self.client,
             &url,
             &req,
             self.api_key.as_deref(),
             &self.provider_name,
             &cancel,
-        )
+        ))
         .await?;
         parse_response(&bytes)
     }

@@ -18,8 +18,10 @@ All notable changes to LUMEN are documented here. The format is based on
   top-level field Mistral returns is passed through. The response's `usage`
   counts `pages` (Mistral's `pages_processed`) and tokens, estimated when the
   upstream reports none (765 per page in, the text out). Virtual models and
-  fallbacks apply; one attempt per target with at least 270 s. See
-  [OCR](docs/ocr.md).
+  fallbacks apply; one attempt per target with at least 270 s. An upstream
+  400, 413, 415 or 422 refuses the document: `400 LM-1001` naming the
+  provider and status, with no retry and no fallback; the upstream message
+  is logged cut before any URL or `data:` URI. See [OCR](docs/ocr.md).
 - `cost_per_page` on a model: USD per OCR'd page, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.

@@ -1,0 +1,188 @@
+//! Log hygiene for `POST /v1/ocr` (ADR 027, D13 and D15): an upstream
+//! error message that quotes the document's signed URL or its `data:` URI
+//! is logged cut before it, and nothing of the document reaches the client.
+//!
+//! Log capture uses a thread-local subscriber, and tracing caches per
+//! callsite whether anyone listens: two tests of one binary logging at once
+//! race on that cache. So this binary holds a single test, which runs each
+//! scenario in turn.
+
+mod common;
+
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use lumen_providers::{http, Registry};
+use lumen_server::config::Config;
+use lumen_server::pricing::CostTable;
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const LIMIT: usize = 10 * 1024 * 1024;
+const PROVIDER_KEY: &str = "sk-test-xxx-ocr-logs";
+
+const PNG_DATA_URI: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+
+fn image() -> Value {
+    json!({ "type": "image_url", "image_url": PNG_DATA_URI })
+}
+
+/// Boot the gateway (no auth) on `config`, with every provider keyed with
+/// [`PROVIDER_KEY`].
+async fn boot(config: &str) -> String {
+    let cfg = Config::load_text(config, "test").expect("config loads");
+    let mut specs = cfg.provider_specs();
+    for spec in &mut specs {
+        spec.api_key = Some(PROVIDER_KEY.to_owned());
+    }
+    let registry = Arc::new(
+        Registry::build(specs, http::build_client(), Duration::from_secs(300))
+            .expect("registry builds"),
+    );
+    let state = common::base_state(registry).with_pricing(CostTable::from_config(&cfg));
+    common::spawn_state(state, LIMIT).await
+}
+
+async fn post(base: &str, body: &Value) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{base}/v1/ocr"))
+        .json(body)
+        .send()
+        .await
+        .expect("send")
+}
+
+fn mistral_config(upstream: &str) -> String {
+    format!(
+        r#"
+        [[providers]]
+        name = "mistral-a"
+        kind = "mistral"
+        base_url = "{upstream}/v1"
+        api_key_env = "LUMEN_TEST_OCR_LOGS_KEY_UNUSED"
+        [[providers.models]]
+        id = "mistral-a/ocr"
+        upstream_id = "mistral-ocr-a"
+        capabilities = ["ocr"]
+        "#
+    )
+}
+
+async fn mount(upstream: &MockServer, route: &str, status: u16, body: Value) {
+    Mock::given(method("POST"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(status).set_body_json(body))
+        .mount(upstream)
+        .await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ocr_logs_never_carry_the_document_its_url_or_its_text() {
+    an_upstream_400_quoting_the_document_url_or_data_uri_never_logs_it().await;
+}
+
+#[derive(Clone)]
+struct BufMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufMakeWriter {
+    type Writer = BufGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        BufGuard(self.0.clone())
+    }
+}
+
+impl Write for BufGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .expect("log buffer poisoned")
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capture the gateway's DEBUG+ events on this thread (single-threaded
+/// runtime: the server task logs through this subscriber).
+fn capture_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(BufMakeWriter(buffer.clone()))
+        .with_ansi(false)
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            "debug,hyper=off,hyper_util=off,h2=off,reqwest=off,wiremock=off,tower=off",
+        ))
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    // Another test of this binary may have hit a callsite first, with no
+    // subscriber interested: recompute so this one sees every event.
+    tracing::callsite::rebuild_interest_cache();
+    (buffer, guard)
+}
+
+/// An upstream 400 whose message quotes the request's signed
+/// `document_url`, then one quoting the first characters of a `data:` URI:
+/// the client gets neither, and the logged message is cut before them.
+async fn an_upstream_400_quoting_the_document_url_or_data_uri_never_logs_it() {
+    const SIGNED_URL: &str =
+        "https://docs.example.com/private/scan.pdf?X-Amz-Signature=SIGNED-URL-SECRET-5d1e";
+    // The first characters of the inline document, as a validator quotes it.
+    let data_prefix = &PNG_DATA_URI[..60];
+    let (buffer, _guard) = capture_logs();
+    for (document, message) in [
+        (
+            json!({ "type": "document_url", "document_url": SIGNED_URL }),
+            format!("Could not download document from {SIGNED_URL}: 403 Forbidden"),
+        ),
+        (
+            image(),
+            format!("Invalid image_url: '{data_prefix}...' is not a supported image"),
+        ),
+    ] {
+        let upstream = MockServer::start().await;
+        mount(
+            &upstream,
+            "/v1/ocr",
+            400,
+            json!({ "object": "error", "message": message, "type": "invalid_request_error" }),
+        )
+        .await;
+        let base = boot(&mistral_config(&upstream.uri())).await;
+        let resp = post(
+            &base,
+            &json!({ "model": "mistral-a/ocr", "document": document }),
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+        let body = resp.text().await.expect("body");
+        assert!(!body.contains("SIGNED-URL-SECRET"), "{body}");
+        assert!(!body.contains("iVBORw0KGgo"), "{body}");
+    }
+
+    let logs = String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8");
+    // The upstream's message was logged for the operator, cut at the URL.
+    assert!(
+        logs.contains("Could not download document from"),
+        "the upstream message is still logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("SIGNED-URL-SECRET"),
+        "document URL logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("docs.example.com"),
+        "document host logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("iVBORw0KGgo"),
+        "document bytes logged:\n{logs}"
+    );
+    assert!(!logs.contains("data:image/png"), "data URI logged:\n{logs}");
+    assert!(!logs.contains(PROVIDER_KEY), "provider key logged:\n{logs}");
+}
