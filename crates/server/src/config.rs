@@ -785,6 +785,10 @@ pub struct ModelConfig {
     /// vendors that bill by duration. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_minute: Option<f64>,
+    /// Price per **OCR'd page**, USD (ADR 027), for OCR vendors that bill by
+    /// page. Added to the token cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_page: Option<f64>,
     /// Legacy per-model fallback chain. Removed by ADR 014; still parsed
     /// only so validation can point at `lumen config migrate`, and so the
     /// migrator can read old documents.
@@ -827,6 +831,7 @@ impl ModelConfig {
             cost_per_1k_searches: None,
             cost_per_image: None,
             cost_per_minute: None,
+            cost_per_page: None,
             fallbacks: Vec::new(),
             rerank: None,
             release_date: None,
@@ -1989,6 +1994,7 @@ impl Config {
                     ("cost_per_1k_searches", model.cost_per_1k_searches),
                     ("cost_per_image", model.cost_per_image),
                     ("cost_per_minute", model.cost_per_minute),
+                    ("cost_per_page", model.cost_per_page),
                 ] {
                     if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
                         return Err(err(format!(
@@ -2354,6 +2360,32 @@ mod tests {
     fn load_str(s: &str) -> Result<Config, ConfigError> {
         let figment = Figment::new().merge(Toml::string(s));
         Config::from_figment_with_env(&figment, "test.toml", |_| None)
+    }
+
+    #[test]
+    fn cost_per_page_parses_and_must_be_non_negative() {
+        let ocr = |price: &str| {
+            load_str(&format!(
+                r#"
+                [[providers]]
+                name = "mistral"
+                kind = "mistral"
+                [[providers.models]]
+                id = "mistral/ocr"
+                capabilities = ["ocr"]
+                modalities = ["image"]
+                cost_per_page = {price}
+                "#
+            ))
+        };
+        let cfg = ocr("0.001").expect("valid");
+        assert_eq!(cfg.providers[0].models[0].cost_per_page, Some(0.001));
+        assert_eq!(
+            cfg.providers[0].models[0].capabilities,
+            vec![lumen_core::Capability::Ocr]
+        );
+        let err = ocr("-1.0").unwrap_err().to_string();
+        assert!(err.contains("cost_per_page"), "{err}");
     }
 
     // ---- Outbound budget webhooks (ADR 011) --------------------------------

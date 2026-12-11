@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 
 use axum::http::HeaderMap;
 use lumen_core::{
-    tokens, ChatRequest, EmbedRequest, ImageEditRequest, ImageRequest, MessageContent,
+    tokens, ChatRequest, EmbedRequest, ImageEditRequest, ImageRequest, MessageContent, OcrRequest,
     RerankRequest, TranscriptionRequest,
 };
 use lumen_router::virtual_models::FactSource;
@@ -128,6 +128,17 @@ impl<'a> Facts<'a> {
             headers,
             key,
             Box::new(move || tokens::estimate_transcription_input(req)),
+        )
+    }
+
+    /// Facts of an OCR request (ADR 027, D12): group, metadata and the
+    /// expected pages' image-token estimate as `input_tokens`.
+    #[must_use]
+    pub fn ocr(headers: &'a HeaderMap, key: Option<&AuthedKey>, req: &'a OcrRequest) -> Self {
+        Self::new(
+            headers,
+            key,
+            Box::new(move || tokens::estimate_ocr_input(req)),
         )
     }
 

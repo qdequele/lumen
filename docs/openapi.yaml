@@ -148,7 +148,7 @@ components:
         detail: { type: string }
     Capability:
       type: string
-      enum: [chat, embed, rerank, decisions, image_generation, speech_to_text]
+      enum: [chat, embed, rerank, decisions, image_generation, speech_to_text, ocr]
     Model:
       type: object
       required: [id, object, owned_by, capabilities, modalities, virtual]
@@ -416,6 +416,69 @@ components:
         total_tokens: { type: integer }
         seconds: { type: number, description: "Seconds of audio counted: the upstream's, else read from the file (exact for WAV)." }
         estimated: { type: boolean, description: "True when the gateway derived a count or the duration (ADR 003, 026); absent otherwise." }
+    OcrRequest:
+      type: object
+      required: [model, document]
+      additionalProperties: true
+      description: "Mistral's OCR body (ADR 027). Every other field (`table_format`, `extract_header`, `document_annotation_format`, ...) is forwarded to a Mistral model as sent."
+      properties:
+        model: { type: string }
+        document:
+          type: object
+          additionalProperties: true
+          description: "`{ type: document_url, document_url }` (a PDF or another document) or `{ type: image_url, image_url }` (one image; `image_url` is a string or `{ url }`). The URL is a base64 `data:` URI or an `http(s)` URL the upstream fetches itself: the gateway never fetches it, and a model whose upstream cannot fetch one answers 400 `LM-2004`. A `file` document, another `type` or another scheme is 400 `LM-1001`."
+          properties:
+            type: { type: string, enum: [document_url, image_url] }
+            document_url: { type: string }
+            image_url:
+              oneOf:
+                - { type: string }
+                - { type: object, required: [url], properties: { url: { type: string } } }
+        pages:
+          description: "0-based pages to OCR: a list of indexes, or a range string such as `0-5` or `0,2-4`. Forwarded as sent."
+          oneOf:
+            - { type: array, minItems: 1, items: { type: integer, minimum: 0 } }
+            - { type: string }
+        include_image_base64: { type: boolean }
+        image_limit: { type: integer, minimum: 0 }
+        image_min_size: { type: integer, minimum: 0 }
+        stream: { type: boolean, default: false, description: "Not served: `true` is 400 `LM-1001`." }
+    OcrResponse:
+      type: object
+      required: [model, pages, usage_info, usage]
+      additionalProperties: true
+      description: "Other top-level fields the upstream returns (`document_annotation`, ...) are passed through."
+      properties:
+        model: { type: string }
+        pages:
+          type: array
+          items:
+            type: object
+            required: [index, markdown, images, dimensions]
+            additionalProperties: true
+            description: "Other page fields the upstream returns (`tables`, `hyperlinks`, `header`, `footer`, ...) are passed through."
+            properties:
+              index: { type: integer, description: 0-based page index. }
+              markdown: { type: string }
+              images: { type: array, items: { type: object, additionalProperties: true } }
+              dimensions: { type: object, nullable: true, additionalProperties: true }
+              truncated: { type: boolean, description: "Present and true when the page was cut short at the token limit." }
+        usage_info:
+          type: object
+          additionalProperties: true
+          properties:
+            pages_processed: { type: integer }
+            doc_size_bytes: { type: integer, nullable: true }
+        usage: { $ref: "#/components/schemas/OcrUsage" }
+    OcrUsage:
+      type: object
+      required: [prompt_tokens, completion_tokens, total_tokens, pages]
+      properties:
+        prompt_tokens: { type: integer, description: "Input tokens: the upstream's, else 765 per page (ADR 003)." }
+        completion_tokens: { type: integer, description: "Output tokens: the upstream's, else estimated from the returned text." }
+        total_tokens: { type: integer }
+        pages: { type: integer, description: "Pages counted: the upstream's `pages_processed`, else the pages returned. Billed by `cost_per_page`." }
+        estimated: { type: boolean, description: "True when the gateway derived a count (ADR 003, 027); absent otherwise." }
     DecisionsTypeSafeRequest:
       type: object
       description: The TypeSafe format (also Perplexity's), detected by `state` plus an object `questions`.
@@ -911,6 +974,7 @@ components:
         cost_per_1k_searches: { type: number, minimum: 0 }
         cost_per_image: { type: number, minimum: 0, description: "USD per generated image, for image models billed per image. Added to the token cost." }
         cost_per_minute: { type: number, minimum: 0, description: "USD per minute of audio, for speech-to-text models billed by duration. Added to the token cost." }
+        cost_per_page: { type: number, minimum: 0, description: "USD per OCR'd page, for OCR models billed by page. Added to the token cost." }
         release_date: { type: string, format: date }
         disabled:
           type: boolean
@@ -954,7 +1018,7 @@ components:
       required: [id, capability, strategy, targets]
       properties:
         id: { type: string }
-        capability: { type: string, enum: [chat, embed, rerank, decisions, image_generation, speech_to_text, systemone], description: "`systemone` is accepted on writes as an alias of `decisions`." }
+        capability: { type: string, enum: [chat, embed, rerank, decisions, image_generation, speech_to_text, ocr, systemone], description: "`systemone` is accepted on writes as an alias of `decisions`." }
         strategy: { type: string, enum: [single, fallback, split, switch] }
         targets:
           type: array
@@ -1215,6 +1279,34 @@ paths:
             x-request-id: { $ref: "#/components/headers/RequestId" }
           content:
             application/json: { schema: { $ref: "#/components/schemas/TranscriptionResponse" } }
+        "400": { $ref: "#/components/responses/Error" }
+        "401": { $ref: "#/components/responses/Error" }
+        "402": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
+        "429": { $ref: "#/components/responses/Error" }
+        "500": { $ref: "#/components/responses/Error" }
+        "502": { $ref: "#/components/responses/Error" }
+        "503": { $ref: "#/components/responses/Error" }
+        "504": { $ref: "#/components/responses/Error" }
+  /v1/ocr:
+    post:
+      summary: OCR a document or an image to Markdown (Mistral OCR shape, ADR 027)
+      operationId: createOcr
+      security: [{ virtualKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json: { schema: { $ref: "#/components/schemas/OcrRequest" } }
+      responses:
+        "200":
+          description: The pages and their usage.
+          headers:
+            x-lumen-model-used: { $ref: "#/components/headers/ModelUsed" }
+            x-lumen-route: { $ref: "#/components/headers/Route" }
+            x-request-id: { $ref: "#/components/headers/RequestId" }
+          content:
+            application/json: { schema: { $ref: "#/components/schemas/OcrResponse" } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "402": { $ref: "#/components/responses/Error" }
@@ -1584,7 +1676,7 @@ paths:
         - { name: group_id, in: query, schema: { type: string } }
         - { name: model, in: query, schema: { type: string } }
         - { name: provider, in: query, schema: { type: string } }
-        - { name: capability, in: query, schema: { type: string, enum: [chat, embed, rerank, decisions, image_generation, speech_to_text, systemone] }, description: "`systemone` is accepted for rows written before the rename." }
+        - { name: capability, in: query, schema: { type: string, enum: [chat, embed, rerank, decisions, image_generation, speech_to_text, ocr, systemone] }, description: "`systemone` is accepted for rows written before the rename." }
         - $ref: "#/components/parameters/Since"
         - $ref: "#/components/parameters/Until"
         - { name: group_by, in: query, schema: { type: string, enum: [model, model_used, provider, capability, key_id, group_id, status, total], default: model } }
