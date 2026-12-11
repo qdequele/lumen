@@ -250,6 +250,27 @@ pub fn estimate_transcription_input(req: &crate::transcription::TranscriptionReq
         .saturating_add(req.prompt.as_deref().map_or(0, estimate_text))
 }
 
+/// Estimate the input tokens of `pages` OCR'd pages (ADR 027, D9, D10): the
+/// flat per-image estimate of ADR 003 for each page.
+#[must_use]
+pub fn estimate_ocr_pages(pages: u64) -> u64 {
+    pages.saturating_mul(estimate_image_tokens(None))
+}
+
+/// Estimate the input tokens of an OCR request at admission: the image
+/// estimate for each page it is expected to have (ADR 027, D10).
+#[must_use]
+pub fn estimate_ocr_input(req: &crate::ocr::OcrRequest) -> u64 {
+    estimate_ocr_pages(req.expected_pages())
+}
+
+/// The output allowance reserved for `pages` OCR'd pages at admission
+/// (ADR 027, D10).
+#[must_use]
+pub fn reserve_ocr_output(pages: u64) -> u64 {
+    pages.saturating_mul(crate::ocr::RESERVED_TOKENS_PER_PAGE)
+}
+
 /// `seconds` at `rate` tokens per minute, rounded up; at least 1 for a
 /// positive duration, 0 for a non-positive or non-finite one.
 fn per_minute(seconds: f64, rate: f64) -> u64 {
@@ -626,5 +647,18 @@ mod tests {
             estimate_decisions(&req)
                 >= estimate_image_tokens(Some("low")) + estimate_image_tokens(None)
         );
+    }
+
+    #[test]
+    fn ocr_pages_cost_the_image_estimate_and_reserve_two_thousand_tokens_each() {
+        assert_eq!(estimate_ocr_pages(2), 2 * estimate_image_tokens(None));
+        assert_eq!(reserve_ocr_output(3), 6_000);
+        let req = crate::ocr::OcrRequest::from_json(serde_json::json!({
+            "model": "m",
+            "document": { "document_url": "https://example.com/a.pdf" },
+            "pages": [0, 1, 2]
+        }))
+        .unwrap();
+        assert_eq!(estimate_ocr_input(&req), 3 * estimate_image_tokens(None));
     }
 }

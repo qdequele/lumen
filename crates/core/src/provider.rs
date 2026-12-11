@@ -11,6 +11,7 @@ use crate::decisions::{DecisionLimits, DecisionRequest, DecisionResponse};
 use crate::embed::{EmbedCompletion, EmbedRequest, EmbedResponse};
 use crate::error::{GatewayError, ProviderError};
 use crate::image::{ImageEditRequest, ImageRequest, ImageResponse};
+use crate::ocr::{OcrInputSupport, OcrRequest, OcrResponse};
 use crate::rerank::{RerankRequest, RerankResponse};
 use crate::transcription::{TranscriptionRequest, TranscriptionResponse};
 use async_trait::async_trait;
@@ -225,4 +226,42 @@ pub trait TranscriptionProvider: Send + Sync {
 
     /// The configured provider name, for errors.
     fn transcription_provider_name(&self) -> &str;
+}
+
+/// A provider that can OCR a document or a page image (ADR 027).
+#[async_trait]
+pub trait OcrProvider: Send + Sync {
+    /// OCR `req.document` (with `req.model` already the upstream id); the
+    /// call is aborted when `cancel` fires. The response's `usage` is set
+    /// only when the upstream reported token counts: the gateway settles
+    /// the rest.
+    async fn ocr(
+        &self,
+        req: OcrRequest,
+        cancel: CancellationToken,
+    ) -> Result<OcrResponse, ProviderError>;
+
+    /// The configured provider name, for errors.
+    fn ocr_provider_name(&self) -> &str;
+
+    /// What input this target takes. The gateway refuses a request the
+    /// primary target cannot take, and skips such a fallback target, before
+    /// any upstream call (ADR 027, D3, D6, D12).
+    fn ocr_input(&self) -> OcrInputSupport;
+
+    /// Whether `req` fits this target, `model` being the client-facing id
+    /// the error names.
+    ///
+    /// # Errors
+    /// `LM-1001` for a document sent to an image-only target, `LM-2004` for
+    /// a remote URL sent to a target that cannot fetch one.
+    fn check_ocr(&self, req: &OcrRequest, model: &str) -> Result<(), GatewayError> {
+        match self
+            .ocr_input()
+            .refusal(req, model, self.ocr_provider_name())
+        {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
 }
