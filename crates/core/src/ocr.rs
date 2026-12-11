@@ -22,6 +22,7 @@ use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::fmt;
+use std::sync::Arc;
 
 /// Bytes of document counted as one expected page at admission when the
 /// request names no `pages` (ADR 027, D10).
@@ -189,9 +190,13 @@ fn has_prefix(s: &str, prefix: &str) -> bool {
 /// The `document` of an OCR request, held exactly as the client sent it so
 /// a native upstream receives it verbatim (Mistral's `document_name` and any
 /// field it adds included). [`source`](Self::source) is the parsed view.
+///
+/// The value is shared: a clone is a reference-count bump, never a copy of
+/// the document (a base64 PDF can be as large as `server.body_limit`), so
+/// the request can be copied per attempt and per key for free.
 #[derive(Clone, PartialEq, Default)]
 pub struct OcrDocument {
-    raw: Value,
+    raw: Arc<Value>,
 }
 
 impl OcrDocument {
@@ -199,7 +204,7 @@ impl OcrDocument {
     /// request's [`validate`](OcrRequest::validate) judges it).
     #[must_use]
     pub fn from_value(raw: Value) -> Self {
-        Self { raw }
+        Self { raw: Arc::new(raw) }
     }
 
     /// A `document_url` document.
@@ -208,9 +213,7 @@ impl OcrDocument {
         let mut map = Map::new();
         map.insert("type".to_owned(), Value::from(DOCUMENT_URL));
         map.insert(DOCUMENT_URL.to_owned(), Value::String(url.into()));
-        Self {
-            raw: Value::Object(map),
-        }
+        Self::from_value(Value::Object(map))
     }
 
     /// An `image_url` document (the URL as a string).
@@ -219,9 +222,7 @@ impl OcrDocument {
         let mut map = Map::new();
         map.insert("type".to_owned(), Value::from(IMAGE_URL));
         map.insert(IMAGE_URL.to_owned(), Value::String(url.into()));
-        Self {
-            raw: Value::Object(map),
-        }
+        Self::from_value(Value::Object(map))
     }
 
     /// The document as the client sent it.
@@ -249,7 +250,7 @@ impl OcrDocument {
     /// URL, any other URL scheme, or a malformed `data:` URI.
     pub fn check(&self) -> Result<DocumentSource<'_>, GatewayError> {
         let invalid = |msg: &str| Err(GatewayError::InvalidRequest(msg.to_owned()));
-        let map = match &self.raw {
+        let map = match self.raw.as_ref() {
             Value::Null => return invalid(
                 "`document` is required: { \"type\": \"document_url\", \"document_url\": ... } \
                      or { \"type\": \"image_url\", \"image_url\": ... }",
@@ -297,8 +298,15 @@ impl OcrDocument {
                     "the document's `data:` URI must be `data:<media type>;base64,<data>`",
                 );
             }
-        } else if !source.is_remote() || url.len() <= "https://".len() {
-            return invalid("the document must be a base64 `data:` URI or an `http(s)` URL");
+        } else {
+            // A remote URL needs something after its own scheme: `http://a`
+            // is a URL, a bare `https://` is not.
+            let scheme = ["http://", "https://"]
+                .into_iter()
+                .find(|scheme| has_prefix(url, scheme));
+            if scheme.is_none_or(|scheme| url.len() <= scheme.len()) {
+                return invalid("the document must be a base64 `data:` URI or an `http(s)` URL");
+            }
         }
         Ok(source)
     }
@@ -450,8 +458,9 @@ pub struct OcrRequest {
     pub stream: bool,
     /// Every other field (`table_format`, `extract_header`,
     /// `document_annotation_format`, ...), forwarded by a native upstream
-    /// and dropped by the others (D5).
-    pub extra: Map<String, Value>,
+    /// and dropped by the others (D5). Shared like the document, so a clone
+    /// of the request never copies an annotation schema.
+    pub extra: Arc<Map<String, Value>>,
 }
 
 /// Shows the document's kind, size and media type, the page count and the
@@ -523,7 +532,7 @@ impl OcrRequest {
             image_limit,
             image_min_size,
             stream,
-            extra: map,
+            extra: Arc::new(map),
         })
     }
 
@@ -620,7 +629,7 @@ impl Serialize for OcrRequest {
         if let Some(v) = self.image_min_size {
             map.serialize_entry("image_min_size", &v)?;
         }
-        for (k, v) in &self.extra {
+        for (k, v) in self.extra.iter() {
             if !OWNED_FIELDS.contains(&k.as_str()) {
                 map.serialize_entry(k, v)?;
             }
@@ -933,6 +942,41 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), "LM-1001", "{case}");
         }
+    }
+
+    #[test]
+    fn a_remote_url_needs_more_than_its_own_scheme() {
+        for url in ["http://a", "https://a", "HTTP://a"] {
+            let r = req(json!({ "model": "m", "document": { "document_url": url } }));
+            r.validate().unwrap_or_else(|e| panic!("{url}: {e}"));
+            assert!(r.is_remote(), "{url}");
+        }
+        for url in ["http://", "https://", "http:/", "https:"] {
+            let r = req(json!({ "model": "m", "document": { "document_url": url } }));
+            assert_eq!(r.validate().unwrap_err().code(), "LM-1001", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_clone_shares_the_document_and_the_extras() {
+        let r = req(json!({
+            "model": "m",
+            "document": { "document_url": PDF },
+            "document_annotation_format": { "type": "json_schema" }
+        }));
+        let mut copy = r.clone();
+        "upstream-id".clone_into(&mut copy.model);
+        assert!(std::ptr::eq(
+            r.document.as_value(),
+            copy.document.as_value()
+        ));
+        assert!(Arc::ptr_eq(&r.extra, &copy.extra));
+        // Equality and serialization see the shared values.
+        assert_eq!(copy.document, r.document);
+        let wire = serde_json::to_value(&copy).unwrap();
+        assert_eq!(wire["model"], "upstream-id");
+        assert_eq!(wire["document"]["document_url"], PDF);
+        assert_eq!(wire["document_annotation_format"]["type"], "json_schema");
     }
 
     #[test]

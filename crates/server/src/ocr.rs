@@ -162,6 +162,9 @@ async fn run(
                         provider: provider_name.to_owned(),
                     })?;
                     mark.mark();
+                    // The request copy is cheap: the document and the extra
+                    // fields are shared (`Arc`), so a copy per attempt and
+                    // per pool key only allocates the model id.
                     let mut upstream = req.clone();
                     link.upstream_id.clone_into(&mut upstream.model);
                     provider.ocr(upstream, cancel.clone()).await
