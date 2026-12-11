@@ -1,9 +1,12 @@
-//! Mistral provider - chat completions and embeddings.
+//! Mistral provider - chat completions, embeddings and OCR.
 //!
 //! Both of Mistral's `chat/completions` and `embeddings` endpoints are
 //! OpenAI-compatible, so this is a near-passthrough (like [`crate::openai`]).
 //! One exception: reasoning models answer with `content` as an array of
 //! chunks, which [`content`] flattens to the OpenAI string shape.
+//!
+//! OCR (`POST /v1/ocr`, ADR 027) is served natively by the same instance
+//! ([`ocr`]): the gateway's public OCR format is Mistral's own.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -19,6 +22,7 @@ use crate::chat::{enable_stream_usage, single_shot_stream};
 use crate::http::{open_stream, post_json};
 
 mod content;
+pub mod ocr;
 
 /// Default Mistral API base (includes the `/v1` prefix).
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.mistral.ai/v1";

@@ -10,8 +10,8 @@
 
 use arc_swap::ArcSwap;
 use lumen_core::{
-    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, ReleaseDate,
-    RerankProvider, TranscriptionProvider,
+    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, OcrProvider,
+    ReleaseDate, RerankProvider, TranscriptionProvider,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -305,6 +305,28 @@ impl std::fmt::Debug for TranscriptionRoute {
     }
 }
 
+/// A resolved OCR route: the provider to call and the upstream model id
+/// (ADR 027).
+#[derive(Clone)]
+pub struct OcrRoute {
+    /// The provider serving the model.
+    pub provider: Arc<dyn OcrProvider>,
+    /// The configured provider name (for attributing upstream errors).
+    pub provider_name: String,
+    /// The upstream model id to send (already alias-resolved).
+    pub upstream_id: String,
+}
+
+impl std::fmt::Debug for OcrRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrRoute")
+            .field("provider_name", &self.provider_name)
+            .field("upstream_id", &self.upstream_id)
+            .field("provider", &"<dyn OcrProvider>")
+            .finish()
+    }
+}
+
 /// A resolved chat route: the provider to call and the upstream model id.
 #[derive(Clone)]
 pub struct ChatRoute {
@@ -355,6 +377,8 @@ struct Inner {
     image: HashMap<String, ImageRoute>,
     /// model id -> speech-to-text route (ADR 026).
     transcription: HashMap<String, TranscriptionRoute>,
+    /// model id -> OCR route (ADR 027).
+    ocr: HashMap<String, OcrRoute>,
     /// model id -> declared capabilities (all of them, even not-yet-served
     /// ones like chat). Lets the router tell "unknown model" apart from
     /// "known model, wrong capability".
@@ -390,6 +414,8 @@ pub struct ProviderSet {
     pub image: Option<Arc<dyn ImageProvider>>,
     /// The speech-to-text provider, if the kind serves it (ADR 026).
     pub transcribe: Option<Arc<dyn TranscriptionProvider>>,
+    /// The OCR provider, if the kind serves it (ADR 027).
+    pub ocr: Option<Arc<dyn OcrProvider>>,
 }
 
 impl std::fmt::Debug for ProviderSet {
@@ -401,6 +427,7 @@ impl std::fmt::Debug for ProviderSet {
             .field("decide", &self.decide.is_some())
             .field("image", &self.image.is_some())
             .field("transcribe", &self.transcribe.is_some())
+            .field("ocr", &self.ocr.is_some())
             .finish()
     }
 }
@@ -415,6 +442,7 @@ struct BuiltProviders {
     decisions: Option<Arc<dyn DecisionProvider>>,
     image: Option<Arc<dyn ImageProvider>>,
     transcribe: Option<Arc<dyn TranscriptionProvider>>,
+    ocr: Option<Arc<dyn OcrProvider>>,
 }
 
 /// The process-wide provider registry.
@@ -523,6 +551,7 @@ impl Registry {
                 decide: built.decisions,
                 image: built.image,
                 transcribe: built.transcribe,
+                ocr: built.ocr,
             })),
             Err(error) => {
                 // Unreachable in practice (the same spec built at reload);
@@ -567,6 +596,12 @@ impl Registry {
     #[must_use]
     pub fn transcription_route(&self, model_id: &str) -> Option<TranscriptionRoute> {
         self.inner.load().transcription.get(model_id).cloned()
+    }
+
+    /// Resolve an OCR model to its route (ADR 027).
+    #[must_use]
+    pub fn ocr_route(&self, model_id: &str) -> Option<OcrRoute> {
+        self.inner.load().ocr.get(model_id).cloned()
     }
 
     /// Whether any provider declares this model id (for any capability).
@@ -783,6 +818,21 @@ fn build_inner(
                     );
                 } else {
                     warn_unsupported(spec, &model.id, "speech_to_text");
+                }
+            }
+
+            if model.capabilities.contains(&Capability::Ocr) {
+                if let Some(provider) = &built.ocr {
+                    inner.ocr.insert(
+                        model.id.clone(),
+                        OcrRoute {
+                            provider: provider.clone(),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                        },
+                    );
+                } else {
+                    warn_unsupported(spec, &model.id, "ocr");
                 }
             }
         }
@@ -1053,6 +1103,7 @@ fn build_providers(
                 decisions,
                 image,
                 transcribe,
+                ocr: None,
             })
         }
         // Cloudflare Workers AI: chat + embed via the same OpenAI-compatible
@@ -1094,6 +1145,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Together AI: chat + embed via the same OpenAI-compatible wiring as
@@ -1136,6 +1188,7 @@ fn build_providers(
                 decisions: None,
                 image,
                 transcribe,
+                ocr: None,
             })
         }
         ProviderKind::Quiver => {
@@ -1152,6 +1205,7 @@ fn build_providers(
                 decisions: None,
                 image: Some(image),
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Elevenlabs => {
@@ -1168,6 +1222,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: Some(transcribe),
+                ocr: None,
             })
         }
         ProviderKind::Mixedbread => {
@@ -1184,6 +1239,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Pinecone => {
@@ -1200,6 +1256,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // NVIDIA NIM: rerank via `/v1/ranking`. `base_url` is required (the NIM
@@ -1219,6 +1276,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // TypeSafe: typed decisions only (ADR 013, 016). `base_url`
@@ -1239,6 +1297,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Mistral => {
@@ -1249,7 +1308,9 @@ fn build_providers(
                 spec.api_key.clone(),
             ));
             let chat: Arc<dyn ChatProvider> = provider.clone();
-            let embed: Arc<dyn EmbeddingProvider> = provider;
+            let embed: Arc<dyn EmbeddingProvider> = provider.clone();
+            // Mistral OCR, served natively (ADR 027, D5).
+            let ocr: Arc<dyn OcrProvider> = provider;
             // Voxtral speech to text (ADR 026): Mistral's own variant of the
             // OpenAI transcription endpoint.
             let transcribe = openai_format_transcription(
@@ -1266,6 +1327,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe,
+                ocr: Some(ocr),
             })
         }
         ProviderKind::Anthropic => {
@@ -1285,6 +1347,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Ollama: native embeddings via `{root}/api/embed`, chat via its
@@ -1339,6 +1402,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Cohere => {
@@ -1361,6 +1425,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Jina => {
@@ -1379,6 +1444,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Tei => {
@@ -1398,6 +1464,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Voyage => {
@@ -1416,6 +1483,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Gemini Developer API: chat via `generateContent`, embeddings via
@@ -1442,6 +1510,7 @@ fn build_providers(
                 decisions: None,
                 image: Some(image),
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Azure => {
@@ -1464,6 +1533,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::VertexAi => {
@@ -1480,6 +1550,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Bedrock => {
@@ -1496,6 +1567,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
     }
@@ -1909,6 +1981,44 @@ mod tests {
         assert!(reg.embedding_route("chat-1").is_none());
         assert!(reg.knows_model("chat-1"));
         assert!(!reg.knows_model("does-not-exist"));
+    }
+
+    #[test]
+    fn mistral_serves_ocr_and_other_kinds_only_warn() {
+        // ADR 027: Mistral serves OCR natively; a kind without an OCR
+        // implementation keeps loading (a warning, not an error) and gets no
+        // OCR route.
+        let reg = Registry::build(
+            vec![
+                spec(
+                    ProviderKind::Mistral,
+                    "mistral",
+                    None,
+                    vec![ModelSpec {
+                        upstream_id: "mistral-ocr-latest".to_owned(),
+                        ..model("mistral/ocr", &[Capability::Ocr])
+                    }],
+                ),
+                spec(
+                    ProviderKind::Openai,
+                    "openai",
+                    None,
+                    vec![model("openai/ocr", &[Capability::Ocr])],
+                ),
+            ],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+
+        let route = reg.ocr_route("mistral/ocr").expect("ocr route");
+        assert_eq!(route.provider_name, "mistral");
+        assert_eq!(route.upstream_id, "mistral-ocr-latest");
+        assert_eq!(route.provider.ocr_provider_name(), "mistral");
+        assert!(!format!("{route:?}").contains("sk-test"));
+        assert!(reg.ocr_route("openai/ocr").is_none());
+        assert!(reg.knows_model("openai/ocr"));
+        assert!(reg.chat_route("mistral/ocr").is_none());
     }
 
     #[test]

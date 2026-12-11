@@ -65,7 +65,7 @@ pub use openai::OpenAiProvider;
 pub use pinecone::PineconeProvider;
 pub use quiver::QuiverProvider;
 pub use registry::{
-    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec,
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec, OcrRoute,
     ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute, TranscriptionRoute,
 };
 pub use tei::TeiProvider;
