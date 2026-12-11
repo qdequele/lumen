@@ -1,0 +1,97 @@
+# ADR 027 - OCR, a seventh capability
+
+- Status: accepted
+- Date: 2026-12-12
+
+## Context
+
+LUMEN serves chat, embeddings, rerank, decisions, image generation and speech
+to text. A model that takes a page (an image or a PDF) and returns its text
+has no route. Two engines of the Lab need one: Scrapix runs OCR on scanned
+PDF pages with a vision chat call and its own prompt, and Pipelines (glutony)
+has an `ocr` step with no built-in plugin. Both need one hosted, metered
+place to do it, under the team's own key, billed by the page.
+
+OCR models come in three families, and the gateway serves all of them:
+
+1. **A dedicated OCR endpoint.** Mistral OCR (`POST /v1/ocr`): a JSON body
+   naming one document (a PDF or an image, by URL or `data:` URI), answered
+   with Markdown per page, billed by the page.
+2. **OCR as a chat call.** The open OCR models (olmOCR, dots.ocr,
+   DeepSeek-OCR, PaddleOCR-VL, Nanonets-OCR, LightOnOCR, Chandra, Qwen-VL on
+   vLLM, Together, DeepInfra, Ollama) and the general vision models (GPT,
+   Claude, Gemini) take one page image and a prompt on the chat endpoint.
+   Each model expects its own prompt.
+3. **Cloud document services.** Azure Document Intelligence (submit, then
+   poll; text or Markdown), AWS Textract (`DetectDocumentText`: one image or
+   a one-page PDF, at most 10 MB, answered with text lines) and Google
+   Document AI (`processors.process`: up to 15 pages and 40 MB per
+   synchronous call, answered with the text and a text anchor per page).
+   Textract and Document AI return plain text, not Markdown.
+
+Only Mistral's shape is a vendor standard with SDK reach, as OpenAI's was for
+transcriptions (ADR 026) and Cohere's for rerank.
+
+## Decision
+
+| # | Decision |
+|---|---|
+| D1 | A seventh capability, **`ocr`** (`Capability::Ocr`). |
+| D2 | **`POST /v1/ocr`** is the public endpoint, in Mistral's format: a JSON body with `model`, `document`, and the optional `pages`, `include_image_base64`, `image_limit`, `image_min_size`. `document` is `{ "type": "document_url", "document_url": "..." }` (a PDF or another document) or `{ "type": "image_url", "image_url": "..." }` (`image_url` is a string or `{ "url": "..." }`). `pages` is a list of 0-based page indexes or Mistral's range string (`"0-5"`, `"0,2-4"`). The Mistral SDKs' `ocr.process` works unchanged. `{ "type": "file", "file_id": "..." }` is refused (`LM-1001`): the gateway has no Files API. |
+| D3 | **The gateway never fetches the document.** A `data:` URI is accepted for every model. A remote `http(s)` URL is forwarded to an upstream that fetches it itself (Mistral, Azure Document Intelligence, a chat provider that accepts remote image URLs) and refused before any upstream call otherwise (`LM-2004`). This is the rule of chat vision, unchanged. |
+| D4 | The response is Mistral's: `{ model, pages: [{ index, markdown, images, dimensions }], usage_info: { pages_processed, doc_size_bytes }, usage }`. `index` is 0-based. `usage` is the gateway's (ADR 003): `prompt_tokens`, `completion_tokens`, `total_tokens`, `pages`, and `estimated: true` when any count is the gateway's. A service that returns plain text (Textract, Document AI, Azure's read model) fills `markdown` with that text, lines in reading order separated by a newline: plain text is the Markdown the service can give, and callers index the text either way. `images` is empty and `dimensions` is `null` when the upstream gives neither. |
+| D5 | **Mistral is served natively** (kind `mistral`, `POST /v1/ocr` upstream) and faithfully in both directions, as same-family decision calls are (ADR 017, D9): every other request field (`table_format`, `extract_header`, `extract_footer`, `include_blocks`, `confidence_scores_granularity`, `bbox_annotation_format`, `document_annotation_format`, `document_annotation_prompt`, any field Mistral adds) is forwarded, and every page field and top-level field Mistral returns (`tables`, `hyperlinks`, `header`, `footer`, `blocks`, `confidence_scores`, `document_annotation`) reaches the client. Every other upstream drops those request fields. |
+| D6 | **A chat model serves OCR through its chat endpoint.** On every provider kind with a chat route other than `mistral`, a model whose capabilities include `ocr` is served by one adapter: the page image and a prompt go to the provider's chat call (temperature 0), and the reply is the page's `markdown` (one surrounding code fence is removed). The prompt is the model's **`ocr_prompt`** (operator-authored config, at most 32 KB, never client-supplied, never logged or echoed in errors), else a built-in default that asks for a faithful GitHub-Flavored Markdown transcription. A new OCR model is a config entry, not a release. Such a model takes **one image per request**: a `document_url` is refused (`LM-1001`, naming the model as image-only), because the gateway does not rasterize PDFs and one chat call over a whole PDF cannot answer page by page. Callers that hold a PDF send its pages as images, or name a model that takes PDFs. |
+| D7 | A page cut short is said so: when the chat reply stops at the token limit (`finish_reason: "length"`), the page carries **`truncated: true`** (a gateway field, absent otherwise). The adapter asks for the model's `max_output_tokens`, else 8192 tokens. |
+| D8 | Three new provider kinds, each serving `ocr` only. **`azure_document_intelligence`**: `base_url` is the resource endpoint, the key goes in `Ocp-Apim-Subscription-Key`, `api_version` defaults to `2024-11-30`, the model's `upstream_id` is the Azure model id (`prebuilt-read`, `prebuilt-layout`). The call is `:analyze` with `base64Source` or `urlSource`, `stringIndexType=unicodeCodePoint`, `pages` translated to Azure's 1-based ranges, and `outputContentFormat=markdown` when the model id is `prebuilt-layout`; the gateway then polls `Operation-Location`, honouring `Retry-After` (at least 1 s between polls), until the result, the attempt's deadline or the client's cancellation. The result's `content` is cut into pages with each page's `spans`. **`textract`**: AWS SigV4 (the Bedrock signer and credentials format), region from the provider, `DetectDocumentText` with the document bytes; LINE blocks of a page, in the order returned, are the page's text. It takes an image or a one-page PDF of at most 10 MB; a remote URL is refused (D3) and a longer PDF is Textract's own client error. **`document_ai`**: Google service-account OAuth (the Vertex AI flow), the model's `upstream_id` is the processor's resource name (`projects/.../locations/.../processors/...`), the host is `{location}-documentai.googleapis.com` unless `base_url` is set, the call is `:process` with `rawDocument` and, when `pages` is given, `processOptions.individualPageSelector` (1-based); each page's text is the slice of `document.text` its layout's text anchor names. |
+| D9 | Accounting follows ADR 003, with **pages** as a second dimension, as audio seconds are for speech to text. Pages are the upstream's count (`usage_info.pages_processed`), else the number of pages returned. Tokens are the upstream's when reported (the chat adapter), else estimated: the image estimate of ADR 003 per page as input and the returned text as output. |
+| D10 | A model may set **`cost_per_page`** (USD per page, added to the token cost), for vendors that bill by the page. Admission reserves, per expected page, the page cost, the image estimate and an output allowance of 2 000 tokens; it is settled to the real counts. Expected pages: 1 for an image, the length of `pages` when given, else one page per 100 KB of document, at least 1. |
+| D11 | One attempt is given at least **270 s** and is never retried on the same model, as for images and transcriptions: a long document takes minutes, and a timed-out call may still be running and billed upstream. Fallback targets still run. |
+| D12 | Virtual models, fallback chains, team and platform key pools, budgets and quotas apply as for every other capability. No request field is overridable, and `switch` conditions are limited to `group`, `metadata` and `input_tokens` (the page estimate in tokens). A fallback target that cannot take the request (a PDF to an image-only model, a remote URL to an upstream that takes none) is skipped before any upstream call; it is not an attempt and never a circuit failure. |
+| D13 | The document and its text are request content: never logged, never in `usage_log`. The request's `Debug` shows the document's kind, size and media type, never its bytes or its URL. The body is subject to `server.body_limit` (10 MiB by default, about 7.5 MB of document once base64 is counted); an operator serving large PDFs raises it. |
+| D14 | **No streaming, no batch, no multipart upload** in this version. |
+
+## Consequences
+
+- `GET /v1/models` can list `"capabilities": ["ocr"]`, and the `capability`
+  label and `usage_log.capability` gain that value.
+- `docs/openapi.yaml` gains a route and its schemas: a contract change the
+  Lab re-vendors after the release. The Lab's hosted catalog
+  (`HostedGatewayCatalog`) must learn `ocr` and `cost_per_page` before a
+  hosted OCR model can be declared.
+- Pages reach the response and the cost, not `usage_log` or Prometheus, like
+  audio seconds (ADR 026).
+- Output differs between families: Mistral and `prebuilt-layout` give
+  structured Markdown, the chat models give what their prompt asks for, and
+  Textract, Document AI and `prebuilt-read` give plain lines with no tables
+  or headings. A fallback chain across families changes the shape of the
+  text; `x-lumen-model-used` says which model answered.
+- The default `ocr_prompt` suits general vision models. A dedicated OCR model
+  served through chat (olmOCR, dots.ocr, DeepSeek-OCR) needs its own prompt
+  in `ocr_prompt`, from its model card.
+- The catalog generator (qdq-server) must list OCR models, or they are
+  declared by hand.
+- Follow-ups: a multipart upload for large documents, Textract's
+  `AnalyzeDocument` (tables and forms), asynchronous Textract and Document AI
+  batch (both need object storage), bounding boxes for the text services in
+  Mistral's `blocks` shape, a PDF content part for chat models that take one
+  (Claude, Gemini), and a way to serve a Mistral chat model as an OCR model.
+
+## Alternatives rejected
+
+- OCR only as a chat model, with no route: Mistral OCR and the three cloud
+  services have no chat form, and a chat call is billed in tokens, not pages.
+- An OpenAI-shaped endpoint: OpenAI has no OCR endpoint to copy.
+- A virtual-model `remap` from `ocr` to `chat`, as rerank maps to decisions
+  (ADR 014): the prompt is a property of the model, not of a route, so it
+  sits on the model (`ocr_prompt`) and every OCR model stays a foundation
+  model that virtual models compose as usual.
+- Prompts per model family compiled into the gateway: every new OCR model
+  would need a release.
+- Rasterizing PDFs in the gateway (PDFium): a large native dependency against
+  the single-binary and 15 MB idle goals. Scrapix already rasterizes.
+- Fetching remote documents in the gateway: the SSRF surface chat vision
+  already refuses.
+- Rebuilding Markdown (headings, tables) from the text services' geometry:
+  guesswork the caller did not ask for; the text is returned as the service
+  gives it.
