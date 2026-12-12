@@ -209,6 +209,7 @@ mod tests {
             capabilities: caps.to_vec(),
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }
     }
 

@@ -58,6 +58,7 @@ fn registry(kind: ProviderKind, upstream: &str) -> Arc<Registry> {
             capabilities: vec![Capability::Chat],
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }],
     }];
     Arc::new(

@@ -36,6 +36,7 @@ use crate::kind::ProviderKind;
 use crate::mistral::MistralProvider;
 use crate::mixedbread::MixedbreadProvider;
 use crate::nvidia::NvidiaProvider;
+use crate::ocr_chat::{ChatOcrConfig, ChatOcrProvider};
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
 use crate::pinecone::PineconeProvider;
@@ -59,6 +60,10 @@ pub struct ModelSpec {
     /// Operator-declared release date, surfaced on `GET /v1/models` so
     /// clients can sort by release. Metadata only: never used for routing.
     pub release_date: Option<ReleaseDate>,
+    /// A chat-backed OCR model's `ocr_prompt` and `ocr_max_tokens` (ADR
+    /// 027, D6 and D7); `None` for the defaults. Read only when the model
+    /// serves `ocr` on a kind without a native OCR route.
+    pub ocr_chat: Option<ChatOcrConfig>,
 }
 
 /// A provider instance to build. `api_key` is already resolved from the
@@ -315,6 +320,32 @@ pub struct OcrRoute {
     pub provider_name: String,
     /// The upstream model id to send (already alias-resolved).
     pub upstream_id: String,
+    /// For a model served through its kind's chat route (ADR 027, D6): its
+    /// prompt and token cap, so a team or platform key's [`ProviderSet`]
+    /// can serve it too ([`OcrRoute::provider_in`]). `None` for a native
+    /// OCR route.
+    pub chat_ocr: Option<Arc<ChatOcrConfig>>,
+}
+
+impl OcrRoute {
+    /// The OCR provider for this route out of a provider set built for
+    /// another key (BYOK, platform key pools): the set's native OCR
+    /// provider, or, for a chat-backed model, an adapter over the set's
+    /// chat provider with this model's prompt. `None` when the set cannot
+    /// serve it.
+    #[must_use]
+    pub fn provider_in(&self, set: &ProviderSet) -> Option<Arc<dyn OcrProvider>> {
+        match &self.chat_ocr {
+            None => set.ocr.clone(),
+            Some(config) => set.chat.clone().map(|chat| {
+                Arc::new(ChatOcrProvider::new(
+                    chat,
+                    self.provider_name.clone(),
+                    config.clone(),
+                )) as Arc<dyn OcrProvider>
+            }),
+        }
+    }
 }
 
 impl std::fmt::Debug for OcrRoute {
@@ -323,6 +354,7 @@ impl std::fmt::Debug for OcrRoute {
             .field("provider_name", &self.provider_name)
             .field("upstream_id", &self.upstream_id)
             .field("provider", &"<dyn OcrProvider>")
+            .field("chat_ocr", &self.chat_ocr)
             .finish()
     }
 }
@@ -822,6 +854,8 @@ fn build_inner(
             }
 
             if model.capabilities.contains(&Capability::Ocr) {
+                // A native OCR route (Mistral) wins; any other kind with a
+                // chat route serves OCR through it (ADR 027, D6).
                 if let Some(provider) = &built.ocr {
                     inner.ocr.insert(
                         model.id.clone(),
@@ -829,6 +863,22 @@ fn build_inner(
                             provider: provider.clone(),
                             provider_name: spec.name.clone(),
                             upstream_id: model.upstream_id.clone(),
+                            chat_ocr: None,
+                        },
+                    );
+                } else if let Some(chat) = &built.chat {
+                    let config = Arc::new(model.ocr_chat.clone().unwrap_or_default());
+                    inner.ocr.insert(
+                        model.id.clone(),
+                        OcrRoute {
+                            provider: Arc::new(ChatOcrProvider::new(
+                                chat.clone(),
+                                spec.name.clone(),
+                                config.clone(),
+                            )),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                            chat_ocr: Some(config),
                         },
                     );
                 } else {
@@ -1956,6 +2006,7 @@ mod tests {
             capabilities: caps.to_vec(),
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }
     }
 
@@ -1984,10 +2035,11 @@ mod tests {
     }
 
     #[test]
-    fn mistral_serves_ocr_and_other_kinds_only_warn() {
-        // ADR 027: Mistral serves OCR natively; a kind without an OCR
-        // implementation keeps loading (a warning, not an error) and gets no
-        // OCR route.
+    fn mistral_serves_ocr_natively_chat_kinds_through_chat_others_only_warn() {
+        // ADR 027: Mistral serves OCR natively (D5); a kind with a chat
+        // route serves it through chat (D6), with the model's settings; a
+        // kind with neither keeps loading (a warning, not an error) and gets
+        // no OCR route.
         let reg = Registry::build(
             vec![
                 spec(
@@ -2003,7 +2055,22 @@ mod tests {
                     ProviderKind::Openai,
                     "openai",
                     None,
-                    vec![model("openai/ocr", &[Capability::Ocr])],
+                    vec![
+                        ModelSpec {
+                            ocr_chat: Some(ChatOcrConfig {
+                                prompt: Some(lumen_core::OcrPrompt::new("SECRET-PROMPT")),
+                                max_tokens: 99,
+                            }),
+                            ..model("openai/ocr", &[Capability::Chat, Capability::Ocr])
+                        },
+                        model("openai/plain-ocr", &[Capability::Ocr]),
+                    ],
+                ),
+                spec(
+                    ProviderKind::Jina,
+                    "jina",
+                    None,
+                    vec![model("jina/ocr", &[Capability::Ocr])],
                 ),
             ],
             reqwest::Client::new(),
@@ -2015,10 +2082,58 @@ mod tests {
         assert_eq!(route.provider_name, "mistral");
         assert_eq!(route.upstream_id, "mistral-ocr-latest");
         assert_eq!(route.provider.ocr_provider_name(), "mistral");
+        assert!(route.chat_ocr.is_none(), "mistral stays native");
         assert!(!format!("{route:?}").contains("sk-test"));
-        assert!(reg.ocr_route("openai/ocr").is_none());
-        assert!(reg.knows_model("openai/ocr"));
         assert!(reg.chat_route("mistral/ocr").is_none());
+
+        let chat_backed = reg.ocr_route("openai/ocr").expect("chat-backed route");
+        assert_eq!(chat_backed.provider_name, "openai");
+        let config = chat_backed.chat_ocr.as_deref().expect("chat settings");
+        assert_eq!(config.max_tokens, 99);
+        assert_eq!(config.prompt_text(), "SECRET-PROMPT");
+        assert!(!format!("{chat_backed:?}").contains("SECRET"));
+        assert!(
+            reg.chat_route("openai/ocr").is_some(),
+            "both routes of a chat and ocr model"
+        );
+        let defaults = reg.ocr_route("openai/plain-ocr").expect("default settings");
+        assert_eq!(
+            defaults.chat_ocr.as_deref(),
+            Some(&ChatOcrConfig::default())
+        );
+
+        assert!(reg.ocr_route("jina/ocr").is_none());
+        assert!(reg.knows_model("jina/ocr"));
+    }
+
+    #[test]
+    fn a_team_key_set_serves_a_chat_backed_ocr_model_with_its_settings() {
+        let reg = Registry::build(
+            vec![spec(
+                ProviderKind::Openai,
+                "openai",
+                None,
+                vec![model("openai/ocr", &[Capability::Ocr])],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let route = reg.ocr_route("openai/ocr").expect("route");
+        let set = reg.rekeyed("openai", "sk-test-team-key").expect("rekeyed");
+        let provider = route.provider_in(&set).expect("served by the set");
+        assert_eq!(provider.ocr_provider_name(), "openai");
+        assert!(set.ocr.is_none(), "the set has no native OCR provider");
+        let empty = ProviderSet {
+            chat: None,
+            embed: None,
+            rerank: None,
+            decide: None,
+            image: None,
+            transcribe: None,
+            ocr: None,
+        };
+        assert!(route.provider_in(&empty).is_none());
     }
 
     #[test]
@@ -2375,6 +2490,7 @@ mod tests {
                     capabilities: vec![Capability::Embed],
                     modalities: vec!["text".to_owned()],
                     release_date: None,
+                    ocr_chat: None,
                 }],
             )],
             reqwest::Client::new(),

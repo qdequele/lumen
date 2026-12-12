@@ -2230,6 +2230,7 @@ impl Config {
                         capabilities: m.capabilities.clone(),
                         modalities: m.modalities.clone(),
                         release_date: m.release_date,
+                        ocr_chat: None,
                     })
                     .collect(),
             })

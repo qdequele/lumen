@@ -31,6 +31,7 @@ pub mod mistral;
 pub mod mixedbread;
 pub mod nvidia;
 pub mod ocr;
+pub mod ocr_chat;
 pub mod ollama;
 pub mod openai;
 pub mod pinecone;

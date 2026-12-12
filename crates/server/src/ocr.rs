@@ -174,7 +174,9 @@ async fn run(
                     i,
                     provider_name,
                     || call(Some(platform)),
-                    |set| call(set.ocr.clone()),
+                    // A chat-backed model's adapter is rebuilt over the
+                    // set's chat provider with the route's prompt (D6).
+                    |set| call(link.provider_in(&set)),
                 )
                 .await
             }

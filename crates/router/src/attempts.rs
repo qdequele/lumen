@@ -361,6 +361,7 @@ mod tests {
                         capabilities: caps.to_vec(),
                         modalities: vec!["text".into()],
                         release_date: None,
+                        ocr_chat: None,
                     })
                     .collect(),
                 decisions_path: None,
@@ -446,6 +447,7 @@ mod tests {
             capabilities: vec![Capability::Decisions],
             modalities: modalities.iter().map(|m| (*m).to_owned()).collect(),
             release_date: None,
+            ocr_chat: None,
         };
         let provider = |name: &str, kind: ProviderKind, models: Vec<ModelSpec>| ProviderSpec {
             name: name.into(),

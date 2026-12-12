@@ -784,6 +784,56 @@ impl OcrResponse {
     }
 }
 
+/// Longest [`OcrPrompt`], in bytes (ADR 027, D6): the cap of a virtual
+/// model's preset `system_prompt` (ADR 014).
+pub const MAX_OCR_PROMPT_BYTES: usize = 32 * 1024;
+
+/// A chat-backed OCR model's prompt (`ocr_prompt`, ADR 027 D6): operator
+/// configuration, never client-supplied. Like a virtual model's preset
+/// prompt (ADR 014) it is never logged and never echoed in an error: its
+/// `Debug` shows its length only. Serialized as the plain string (the admin
+/// config API returns it, behind the master key, as it returns presets).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OcrPrompt(String);
+
+impl OcrPrompt {
+    /// A prompt holding `text`.
+    #[must_use]
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// The prompt text.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Why this prompt is refused, if it is: blank, or longer than
+    /// [`MAX_OCR_PROMPT_BYTES`]. The reason never quotes the prompt.
+    #[must_use]
+    pub fn problem(&self) -> Option<String> {
+        if self.0.trim().is_empty() {
+            return Some("`ocr_prompt` must not be blank".to_owned());
+        }
+        if self.0.len() > MAX_OCR_PROMPT_BYTES {
+            return Some(format!(
+                "`ocr_prompt` is {} bytes; the limit is 32 KiB",
+                self.0.len()
+            ));
+        }
+        None
+    }
+}
+
+/// Never prints the text.
+impl fmt::Debug for OcrPrompt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OcrPrompt(<{} bytes>)", self.0.len())
+    }
+}
+
 /// What input an OCR target takes, declared by its provider so the gateway
 /// can refuse or skip a target before any upstream call (ADR 027, D3, D6,
 /// D12). Non-exhaustive: build it with [`OcrInputSupport::new`] or a
@@ -1153,6 +1203,28 @@ mod tests {
             extra: Map::new(),
         };
         assert_eq!(resp.pages_counted(), 2);
+    }
+
+    #[test]
+    fn an_ocr_prompt_is_checked_and_never_shown() {
+        let prompt = OcrPrompt::new("SECRET PROMPT");
+        assert_eq!(prompt.problem(), None);
+        assert!(!format!("{prompt:?}").contains("SECRET"));
+        assert_eq!(
+            serde_json::to_value(&prompt).unwrap(),
+            json!("SECRET PROMPT")
+        );
+        assert!(OcrPrompt::new(" \n ").problem().is_some());
+        let big = OcrPrompt::new("x".repeat(MAX_OCR_PROMPT_BYTES + 1));
+        let problem = big.problem().unwrap();
+        assert!(
+            problem.contains("32 KiB") && !problem.contains("xxx"),
+            "{problem}"
+        );
+        assert_eq!(
+            OcrPrompt::new("x".repeat(MAX_OCR_PROMPT_BYTES)).problem(),
+            None
+        );
     }
 
     #[test]

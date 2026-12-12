@@ -25,6 +25,7 @@ fn model(id: &str, upstream_id: &str, capability: Capability) -> ModelSpec {
         capabilities: vec![capability],
         modalities: vec!["audio".to_owned()],
         release_date: None,
+        ocr_chat: None,
     }
 }
 
