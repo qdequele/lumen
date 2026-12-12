@@ -51,9 +51,17 @@ models side by side.
 A model whose `capabilities` include `ocr` on any kind with a chat route
 other than `mistral` is served through that chat route: a new OCR model is a
 config entry, not a gateway release. Each request makes one chat call with a
-single user message holding the page image (the `data:` URI or URL as sent)
-then the model's prompt, at temperature 0, not streamed. The reply is the
-page's `markdown`, with one code fence around the whole reply removed.
+single user message holding the page image then the model's prompt, not
+streamed. The image is a remote URL as sent, or an inline image in canonical
+form, `data:image/<subtype>;base64,<payload>` (lowercase scheme and type, no
+other parameter, the payload untouched); the client's `detail` on an
+`image_url` object is passed on. The token cap goes as
+`max_completion_tokens` on the `openai` and `azure` kinds (current OpenAI
+models refuse `max_tokens`) and as `max_tokens` on every other kind. No
+temperature is sent unless the model sets `ocr_temperature`. The reply is the
+page's `markdown`, with one code fence around the whole reply removed
+(backticks or tildes, three or more, with an optional `markdown` or `md`
+info string).
 
 ```toml
 [[providers]]
@@ -66,8 +74,10 @@ id = "vllm-ocr/olmocr"
 upstream_id = "allenai/olmOCR-2-7B-1025"
 capabilities = ["ocr"]
 modalities = ["image"]
+# A placeholder: copy the prompt of the model card.
 ocr_prompt = "Attached is one page of a document. Return its text as Markdown, in reading order. Return nothing else."
 ocr_max_tokens = 8000
+ocr_temperature = 0.1           # the model card's value
 
 [[providers.models]]            # under the `openai` provider
 id = "openai/gpt-4.1-mini"
@@ -81,11 +91,13 @@ cost_per_1m_output = 1.60
 | Field | Default | Notes |
 |---|---|---|
 | `ocr_prompt` | a built-in prompt asking for a faithful GitHub-Flavored Markdown transcription, in reading order, with headings, lists and pipe tables, and nothing else | Not blank, at most 32 KiB. Operator config, never client-supplied: never logged and never echoed in an error (the admin config API returns it as stored, as it returns a virtual model's preset prompt). |
-| `ocr_max_tokens` | `8192` | At least 1. The output-token cap of one page. |
+| `ocr_max_tokens` | `8192` | From 1 to 65 536. The output-token cap of one page, sent as `max_completion_tokens` on `openai` and `azure`, `max_tokens` elsewhere. |
+| `ocr_temperature` | none: no temperature is sent | A finite number from 0.0 to 2.0. Set it when the model card asks for one (dedicated OCR models often want 0 or 0.1); leave it unset for current OpenAI models, which refuse one. |
 
-Both are refused at load on a model that does not serve `ocr`, and on the
+All three are refused at load on a model that does not serve `ocr`, on the
 kinds whose OCR is native and sends no prompt (`mistral` and the
-[document services](#document-services)).
+[document services](#document-services)), and on the kinds with no chat
+route (`jina`, `tei`, `voyage`, ...).
 
 The built-in prompt suits general vision models (GPT, Claude, Gemini, Qwen-VL).
 A dedicated OCR model (olmOCR, dots.ocr, DeepSeek-OCR, PaddleOCR-VL,
@@ -98,6 +110,11 @@ What a chat-backed model takes and answers:
   LM-1001` naming the model as image-only, before any upstream call: the
   gateway does not rasterize PDFs. Send each page as an `image_url` document,
   or use a model that takes PDFs (`mistral`).
+- **Real images only.** An inline document must be a base64 `data:` URI of
+  media type `image/...`: anything else (a PDF sent as an `image_url`, a
+  `text/plain` URI) is `400 LM-1001` naming its media type, never its data,
+  before any upstream call, so a chat model never answers from the prompt
+  alone.
 - **Remote URLs** go to the upstream when its chat API fetches them (OpenAI
   and the compatible kinds, Anthropic). `google`, `vertex_ai` and `bedrock`
   take inline images only: a remote URL is `400 LM-2004`, before any
@@ -109,7 +126,12 @@ What a chat-backed model takes and answers:
   Mistral-only fields are ignored. The answer has one page, index 0, with no
   `images` and `dimensions: null`; `usage_info.doc_size_bytes` is the inline
   image's size (`null` for a URL).
-- An empty reply is a page with empty `markdown`, not an error.
+- **`truncated: true`** replies that opened a code fence and were cut before
+  closing it lose the opening fence line.
+- A reply the upstream filtered or refused (`finish_reason`
+  `content_filter` or `refusal`, or no content and a `refusal`) is
+  `400 LM-2013`, as on chat, never an empty page. An empty reply that
+  stopped normally is a page with empty `markdown`, not an error.
 - **Usage** is the upstream's token counts, so it is not marked estimated
   when the upstream reports them. Cost is the token prices, plus
   `cost_per_page` when set.
@@ -142,8 +164,10 @@ status or error code, never its message.
 
 ### Azure Document Intelligence
 
-`kind = "azure_document_intelligence"`. `base_url` is the resource endpoint
-(required), the key goes in the `Ocp-Apim-Subscription-Key` header, and
+`kind = "azure_document_intelligence"`. `base_url` is the resource's own
+endpoint (required, not a proxy in front of it: the gateway follows the poll
+only on that origin, so a proxy that answers with another origin fails
+closed, `502`), the key goes in the `Ocp-Apim-Subscription-Key` header, and
 `api_version` defaults to `2024-11-30`. A model's `upstream_id` is the Azure
 model id: `prebuilt-read` (text) or `prebuilt-layout` (Markdown).
 
@@ -172,13 +196,17 @@ cost_per_page = 0.01
 The gateway submits the document (`:analyze`, the inline base64 as
 `base64Source` or the URL as `urlSource`, `pages` as Azure's 1-based ranges),
 then polls the operation Azure names, waiting its `Retry-After` (2 s without
-one, at least 1 s and at most 10 s) until the result. The poll has no
-deadline of its own: the attempt's timeout (at least 270 s) or the client's
-disconnection ends it. The key is sent to the operation's URL only when it
-is on the configured endpoint (same scheme, host and port). Each page's text
-is cut from the result's `content` by the page's spans. A `failed` analysis
+one, at least 1 s and at most 10 s) until the result. A poll that fails for
+a passing reason (429, 5xx, a transport error) is polled again after its own
+`Retry-After` (same bounds): the analysis goes on at Azure. Any other poll
+error ends the call. The poll has no deadline of its own: the attempt's
+timeout (at least 270 s) or the client's disconnection ends it. The key is
+sent to the operation's URL only when it is on the configured endpoint (same
+scheme, host and port); the gateway follows no redirect. Each page's text is
+cut from the result's `content` by the page's spans. A `failed` analysis
 whose error code names the content (`InvalidContent`, `UnsupportedContent`,
-...) is `400 LM-1001`; any other failure is a `502` naming the provider.
+...) is `400 LM-1001`; any other failure, and a `succeeded` status with no
+result, is a `502` naming the provider.
 
 ### AWS Textract
 
@@ -231,7 +259,10 @@ is the processor's resource name,
 followed by `/processorVersions/{version}`; any other shape fails at load.
 The call goes to `https://{location}-documentai.googleapis.com` (the
 location from the resource name) unless `base_url` sets another host. Use an
-OCR processor (Enterprise Document OCR) or a layout processor.
+OCR processor (Enterprise Document OCR): the gateway reads the document's
+`text` and each page's `layout`, which OCR processors answer. Other
+processors (the layout parser, form and custom extractors) answer in other
+fields and are not supported.
 
 ```toml
 [[providers]]
@@ -248,11 +279,12 @@ cost_per_page = 0.0015
 ```
 
 The document goes inline as `rawDocument.content` (the `data:` URI's
-base64, passed through) with its media type, and the gateway asks only for
+base64, passed through) with its media type, lowercased, and the gateway asks only for
 the text and each page's number, size and layout (`fieldMask`). `pages`
 becomes Document AI's 1-based `individualPageSelector`. A remote URL is
 `400 LM-2004` before any upstream call. Each page's `markdown` is its text,
-cut out of the document's text by the page layout's text segments, and
+cut out of the document's text by the page layout's text segments (by
+character position, in code points), and
 `dimensions` is the page's `width`, `height` and `unit` as Document AI
 reports them. A 400 `INVALID_ARGUMENT` (a format, size or page count it
 refuses) is `400 LM-1001` naming that status. Any other 400, such as
@@ -332,6 +364,10 @@ Every other page field Mistral returns (`tables`, `hyperlinks`, `header`,
 `footer`) and every other top-level field (`document_annotation`) is passed
 through.
 
+`model` is the upstream's own model name where it gives one (Mistral, and the
+chat call of a chat-backed model). The document services name none: their
+answer carries the gateway id of the model that served (`azure-di/read`).
+
 ## Tokens and cost
 
 `usage` follows [token accounting](operations/token-accounting.md), with the
@@ -350,7 +386,8 @@ Mistral reports pages, not tokens, so its usage is always estimated. Cost is
 `cost_per_page` for the pages. Set the one your vendor bills by.
 
 Before the call, budgets and the TPM quota reserve, per expected page, the
-page price, the image estimate and 2 000 output tokens. Expected pages are 1
+page price, the image estimate and 2 000 output tokens (a chat-backed
+model's `ocr_max_tokens` when it is larger). Expected pages are 1
 for an image, the number of `pages` when given, else one per 100 KB of an
 inline document (at least 1; a remote document counts 1). The real counts are
 settled after.
@@ -382,18 +419,28 @@ and billed, upstream. A virtual model's fallback targets still run.
 | A model that does not serve `ocr` | `400 LM-2002` |
 | A `document_url` (a PDF) to a chat-backed model, which takes images only | `400 LM-1001` naming the model, before any upstream call |
 | A remote URL to a model whose upstream cannot fetch one | `400 LM-2004`, before any upstream call |
-| The upstream refuses the document: HTTP 400, 413, 415 or 422 | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
+| Mistral or a document service refuses the document: HTTP 400, 413, 415 or 422 (Document AI: a 400 `INVALID_ARGUMENT` only) | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
+| An inline document that is not an image, to a chat-backed model | `400 LM-1001` naming its media type, before any upstream call |
+| A chat-backed model's upstream refuses the call (a 400, 413, 415 or 422) | As on chat: `502 LM-3003` naming the provider, or `LM-2012` / `LM-2013` |
+| A chat-backed model's reply was filtered or refused | `400 LM-2013` |
 | Other upstream failures (401, 403, 404, 429, 5xx, a timeout) | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
 
 The gateway does not check the document's base64, file type or page count,
-and forwards Mistral's fields unread, so a 400, 413, 415 or 422 from the
-upstream (Mistral, or the chat call of a chat-backed model, whose only input
-from the client is the image) is the request's fault, not the provider's: the answer is a client
-error, the same document is not sent to a fallback target, and the circuit
-breaker is not touched. The upstream's own message is not returned (it can
-quote the document); the gateway logs it for the operator at `warn`, cut
-before the first URL or `data:` URI, so a signed document URL never reaches
-the logs.
+and forwards Mistral's fields unread, so a 400, 413, 415 or 422 from Mistral
+or a document service is the request's fault, not the provider's: the answer
+is a client error, the same document is not sent to a fallback target, and
+the circuit breaker is not touched. The gateway logs that refusal at `warn`
+with the provider and the status, even when the body is not JSON. This does
+not cover a chat-backed model: the gateway writes its request (the prompt,
+the token cap), so an upstream 400 there may be the operator's configuration
+(a model that refuses `max_tokens`, for example) and keeps the class chat
+gives it.
+
+The upstream's own message is not returned (it can quote the document); the
+gateway logs it for the operator at `warn`, cut before the first `http://` or
+`https://` URL (wherever it starts) or `data:` URI (a `data:` at a word
+start followed by more than whitespace, so prose such as "Invalid data:" is
+kept), so a signed document URL never reaches the logs.
 
 A chat-backed model's context-length and content-policy refusals keep their
 own codes (`LM-2012`, `LM-2013`), as on chat.

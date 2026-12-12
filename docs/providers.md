@@ -737,8 +737,10 @@ Prices above are examples: check the vendor's pricing page before use.
 - **Auth**: `api_key_env` (e.g. `AZURE_DOCUMENT_INTELLIGENCE_KEY`), sent as
   the `Ocp-Apim-Subscription-Key` header. Team keys (BYOK) are not accepted:
   the key belongs to the operator's own Azure resource, like `azure`.
-- **base_url**: **required**, the resource endpoint
-  (`https://<resource>.cognitiveservices.azure.com`).
+- **base_url**: **required**, the resource's own endpoint
+  (`https://<resource>.cognitiveservices.azure.com`), not a proxy in front of
+  it: the poll is followed only on that origin, so a proxy answering with
+  another origin fails closed (`502`).
 - **api_version**: optional, default `2024-11-30`.
 - **upstream_id**: the Azure model id, `prebuilt-read` (plain text) or
   `prebuilt-layout` (Markdown, asked with `outputContentFormat=markdown`).
@@ -746,8 +748,9 @@ Prices above are examples: check the vendor's pricing page before use.
   (plus `pages` as 1-based ranges), body `{"base64Source": ...}` or
   `{"urlSource": ...}`; then `GET` on the `Operation-Location` Azure answers
   with, every `Retry-After` seconds (2 s without one, clamped to 1 to 10 s),
-  until `succeeded`. The key is sent there only when that URL has the
-  endpoint's scheme, host and port.
+  until `succeeded`; a poll that fails for a passing reason (429, 5xx, a
+  transport error) is polled again. The key is sent there only when that URL
+  has the endpoint's scheme, host and port.
 - **Usage**: pages (the pages returned); tokens estimated.
 - **Key check**: `GET {base_url}/documentintelligence/documentModels`.
 
@@ -814,11 +817,15 @@ cost_per_page = 0.0015
 - **upstream_id**: the processor's resource name,
   `projects/{project}/locations/{location}/processors/{processor}`, optionally
   followed by `/processorVersions/{version}`; another shape is a load error.
+  Use an OCR processor (Enterprise Document OCR): the gateway reads `text`
+  and `pages[].layout`, which other processors (the layout parser, form and
+  custom extractors) do not answer. Each page's text is cut out of `text` by
+  character position (code points).
 - **base_url**: optional host override; defaults to
   `https://{location}-documentai.googleapis.com`, the location taken from the
   `upstream_id`.
 - **Call**: `POST {host}/v1/{upstream_id}:process` with
-  `{"rawDocument": {"content": "<base64>", "mimeType": "<media type>"},
+  `{"rawDocument": {"content": "<base64>", "mimeType": "<media type, lowercased>"},
   "fieldMask": "text,pages.pageNumber,pages.dimension,pages.layout"}`, plus
   `processOptions.individualPageSelector.pages` (1-based) for `pages`.
 - **Errors**: a 400 `INVALID_ARGUMENT` is `400 LM-1001`; any other 400
@@ -852,7 +859,7 @@ the provider block you already have.
 | `kind` | Upstream call | Takes | Notes |
 |---|---|---|---|
 | `mistral` | `POST {base_url}/ocr` | PDFs and images, inline or by URL | Native: the request is forwarded as sent and every response field passed through. Reports pages, not tokens: price it with `cost_per_page`. |
-| `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image and the model's `ocr_prompt` in one user message, temperature 0, `ocr_max_tokens`. Billed by the tokens the upstream reports. |
+| `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image (an inline one in canonical `data:image/...` form) and the model's `ocr_prompt` in one user message, `ocr_max_tokens` (as `max_completion_tokens` on `openai` and `azure`, `max_tokens` elsewhere), `ocr_temperature` only when set. Billed by the tokens the upstream reports. |
 | `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
 | `azure_document_intelligence` | `POST {base_url}/documentintelligence/documentModels/{model}:analyze`, then polling | PDFs, Office files and images, inline or by URL | OCR only, see [azure_document_intelligence](#azure_document_intelligence). Reports pages: price it with `cost_per_page`. |
 | `document_ai` | `POST https://{location}-documentai.googleapis.com/v1/{processor}:process` | PDFs and images, inline only | OCR only, see [document_ai](#document_ai). Plain text per page. A remote URL is refused (`LM-2004`). |

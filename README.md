@@ -172,7 +172,7 @@ non-empty (an empty list is rejected with `LM-2010`).
 
 ## Providers × capabilities
 
-Thirty-one provider kinds: twenty **native** integrations plus eleven
+Thirty-two provider kinds: twenty-one **native** integrations plus eleven
 **OpenAI-compatible** hosts. The `kind` string is what you put in a
 `[[providers]]` block. **Self-hosted** kinds are keyless and require a
 `base_url`; hosted kinds read their API key from the env var named by

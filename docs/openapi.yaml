@@ -987,7 +987,13 @@ components:
         ocr_max_tokens:
           type: integer
           minimum: 1
-          description: "A chat-backed OCR model's output-token cap per page (default 8192). A page cut at it carries `truncated: true`."
+          maximum: 65536
+          description: "A chat-backed OCR model's output-token cap per page (default 8192), sent as `max_completion_tokens` on the `openai` and `azure` kinds and `max_tokens` elsewhere. A page cut at it carries `truncated: true`."
+        ocr_temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          description: "A chat-backed OCR model's sampling temperature, a finite number. Unset: no temperature is sent."
         release_date: { type: string, format: date }
         disabled:
           type: boolean

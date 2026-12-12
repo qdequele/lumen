@@ -18,21 +18,34 @@ All notable changes to LUMEN are documented here. The format is based on
   top-level field Mistral returns is passed through. The response's `usage`
   counts `pages` (Mistral's `pages_processed`) and tokens, estimated when the
   upstream reports none (765 per page in, the text out). Virtual models and
-  fallbacks apply; one attempt per target with at least 270 s. An upstream
+  fallbacks apply; one attempt per target with at least 270 s. For Mistral
+  and the document services (not chat-backed models, below), an upstream
   400, 413, 415 or 422 refuses the document: `400 LM-1001` naming the
-  provider and status, with no retry and no fallback; the upstream message
-  is logged cut before any URL or `data:` URI. See [OCR](docs/ocr.md).
+  provider and status, with no retry and no fallback, logged at `warn` with
+  the provider and status. Upstream messages are logged cut before any
+  `http(s)://` URL or `data:` URI. The document services name no model, so
+  their answer's `model` is the gateway id of the model that served. See
+  [OCR](docs/ocr.md).
 - **Chat-backed OCR** (ADR 027, D6, D7): on every kind with a chat route
   but `mistral`, a model with `capabilities` including `ocr` serves
   `POST /v1/ocr` through its chat call: the page image and the model's
-  prompt in one user message, temperature 0, the reply as the page's
-  Markdown (one surrounding code fence removed), billed by the upstream's
-  tokens. One image per request: a PDF is refused (`LM-1001`), and a remote
-  URL on `google`, `vertex_ai` and `bedrock` (`LM-2004`), before any upstream
-  call; such a fallback target is skipped. New per-model `ocr_prompt` (at
-  most 32 KiB, default a faithful Markdown transcription prompt; never
-  logged) and `ocr_max_tokens` (default 8192); a page cut at it carries
-  `truncated: true`. A model can list both `chat` and `ocr`. See
+  prompt in one user message, the reply as the page's Markdown (one
+  surrounding code fence of backticks or tildes removed), billed by the
+  upstream's tokens. One image per request: a PDF is refused (`LM-1001`),
+  and a remote URL on `google`, `vertex_ai` and `bedrock` (`LM-2004`),
+  before any upstream call; such a fallback target is skipped. An inline
+  image is sent as a canonical `data:image/<subtype>;base64,` URI, and an
+  inline document of any other media type is `LM-1001` naming it, before
+  any call. New per-model `ocr_prompt` (at most 32 KiB, default a faithful
+  Markdown transcription prompt; never logged), `ocr_max_tokens` (1 to
+  65536, default 8192; sent as `max_completion_tokens` on `openai` and
+  `azure`, `max_tokens` elsewhere) and `ocr_temperature` (0.0 to 2.0, sent
+  only when set); a page cut at the cap carries `truncated: true`. The three
+  fields are refused at load on a kind without a chat route or with native
+  OCR. An upstream 4xx keeps its chat class (`502 LM-3003`, `LM-2012`,
+  `LM-2013`), and a filtered or refused reply is `LM-2013`, never an empty
+  page. Admission reserves the model's `ocr_max_tokens` per page when it is
+  above 2000. A model can list both `chat` and `ocr`. See
   [OCR](docs/ocr.md#chat-backed-models).
 - **Azure AI Document Intelligence OCR** (ADR 027, D8): a new
   `azure_document_intelligence` kind serving `ocr` only. `base_url` is the
@@ -41,9 +54,11 @@ All notable changes to LUMEN are documented here. The format is based on
   kind too), and `upstream_id` is the Azure model (`prebuilt-read` for plain
   text, `prebuilt-layout` for Markdown). The gateway submits the document
   (inline base64 or a URL Azure fetches, `pages` as 1-based ranges) and
-  polls the operation, honouring `Retry-After` (1 to 10 s), until the result
-  or the client's disconnection; the key is sent only to the configured
-  endpoint's origin. A failed analysis naming the content is `400 LM-1001`.
+  polls the operation, honouring `Retry-After` (1 to 10 s) and polling again
+  through a 429, 5xx or transport error, until the result or the client's
+  disconnection; the key is sent only to the configured endpoint's origin,
+  so `base_url` must be the resource's own endpoint. A failed analysis
+  naming the content is `400 LM-1001`; a success with no result is a `502`.
   Not BYOK eligible. See [OCR](docs/ocr.md#document-services).
 - **AWS Textract OCR** (ADR 027, D8): a new `textract` kind serving `ocr`
   only, through `DetectDocumentText`: one image or a one-page PDF of at most
@@ -57,7 +72,9 @@ All notable changes to LUMEN are documented here. The format is based on
   serving `ocr` only, through a processor's `:process`: PDFs and images,
   inline only (a remote URL is `400 LM-2004` before any call), `pages` sent
   as Document AI's page selector, each page's text cut out of the document
-  text by its layout. Auth is the `vertex_ai` service account; a model's
+  text by its layout (by character position). Use an OCR processor: other
+  processors answer in fields the gateway does not read. Auth is the
+  `vertex_ai` service account; a model's
   `upstream_id` is the processor's resource name
   (`projects/.../locations/.../processors/...`, checked at load), and the
   regional host comes from its location unless `base_url` overrides it. A
