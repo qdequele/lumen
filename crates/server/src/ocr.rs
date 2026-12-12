@@ -113,7 +113,9 @@ async fn run(
     // the page price, the image token estimate and an output allowance (a
     // chat-backed primary's own token cap when it asks for more).
     let pricing = state.pricing();
-    let expected_pages = req.expected_pages();
+    // Capped at what the primary can process and bill in one call (a
+    // Textract target reads one page whatever `pages` asks for).
+    let expected_pages = first.route.provider.ocr_input().expected_pages(&req);
     let estimated_input = tokens::estimate_ocr_pages(expected_pages);
     let reserved_output = tokens::reserve_ocr_output_capped(
         expected_pages,

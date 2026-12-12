@@ -896,30 +896,62 @@ pub struct OcrInputSupport {
     /// Fetches a remote `http(s)` URL itself; `false` for targets that take
     /// inline (`data:`) input only.
     pub remote_urls: bool,
+    /// The most pages one call processes and bills, when the target has a
+    /// limit (Textract's `DetectDocumentText`: 1). Admission reserves no
+    /// more than this ([`expected_pages`](Self::expected_pages)).
+    pub max_pages: Option<u64>,
+    /// The inline image media types the target takes, when it takes only
+    /// some (lowercase; a chat-backed model on Bedrock Converse: PNG, JPEG,
+    /// GIF, WebP). `None`: any image.
+    pub image_types: Option<&'static [&'static str]>,
 }
 
 impl OcrInputSupport {
     /// Documents and images, inline or remote (Mistral, Azure Document
     /// Intelligence).
-    pub const ANY: Self = Self {
-        documents: true,
-        remote_urls: true,
-    };
+    pub const ANY: Self = Self::new(true, true);
 
     /// A target taking `documents` (or images only) and `remote_urls` (or
-    /// inline input only).
+    /// inline input only), any number of pages and any image type.
     #[must_use]
     pub const fn new(documents: bool, remote_urls: bool) -> Self {
         Self {
             documents,
             remote_urls,
+            max_pages: None,
+            image_types: None,
         }
     }
 
+    /// The same target, processing at most `max_pages` pages per call.
+    #[must_use]
+    pub const fn with_max_pages(mut self, max_pages: u64) -> Self {
+        self.max_pages = Some(max_pages);
+        self
+    }
+
+    /// The same target, taking only these inline image media types
+    /// (lowercase).
+    #[must_use]
+    pub const fn with_image_types(mut self, image_types: &'static [&'static str]) -> Self {
+        self.image_types = Some(image_types);
+        self
+    }
+
+    /// The pages admission reserves for `req` on this target (ADR 027,
+    /// D10): [`OcrRequest::expected_pages`], capped at
+    /// [`max_pages`](Self::max_pages), at least 1.
+    #[must_use]
+    pub fn expected_pages(&self, req: &OcrRequest) -> u64 {
+        let pages = req.expected_pages();
+        self.max_pages.map_or(pages, |max| pages.min(max)).max(1)
+    }
+
     /// Why this target cannot take `req`, if it cannot: `LM-1001` for a
-    /// document sent to an image-only target (naming `model`), `LM-2004` for
-    /// a remote URL sent to a target that cannot fetch one (naming
-    /// `provider`).
+    /// document sent to an image-only target or an inline image of a type it
+    /// does not take (naming `model`, and the type when it is a known one),
+    /// `LM-2004` for a remote URL sent to a target that cannot fetch one
+    /// (naming `provider`).
     #[must_use]
     pub fn refusal(&self, req: &OcrRequest, model: &str, provider: &str) -> Option<GatewayError> {
         if req.is_document() && !self.documents {
@@ -932,6 +964,17 @@ impl OcrInputSupport {
             return Some(GatewayError::ImageUrlNotSupported {
                 provider: provider.to_owned(),
             });
+        }
+        if let (true, Some(types), Some(inline)) = (req.is_image(), self.image_types, req.inline())
+        {
+            let media_type = inline.media_type.trim();
+            if !types.iter().any(|t| t.eq_ignore_ascii_case(media_type)) {
+                return Some(GatewayError::InvalidRequest(format!(
+                    "model '{model}' does not take {} images (it takes {})",
+                    shown_media_type(media_type),
+                    types.join(", ")
+                )));
+            }
         }
         None
     }
@@ -1207,6 +1250,48 @@ mod tests {
             shown.contains("image/png") && shown.contains("bytes"),
             "{shown}"
         );
+    }
+
+    #[test]
+    fn a_page_limit_caps_the_reservation() {
+        let pdf = req(json!({
+            "model": "m",
+            "document": { "document_url": PDF },
+            "pages": [0, 1, 2, 3, 4]
+        }));
+        assert_eq!(OcrInputSupport::ANY.expected_pages(&pdf), 5);
+        let one = OcrInputSupport::new(true, false).with_max_pages(1);
+        assert_eq!(one.expected_pages(&pdf), 1);
+        assert_eq!(one.expected_pages(&req(image())), 1);
+        assert_eq!(
+            OcrInputSupport::new(true, true)
+                .with_max_pages(0)
+                .expected_pages(&pdf),
+            1
+        );
+    }
+
+    #[test]
+    fn a_target_may_take_some_image_types_only() {
+        let converse = OcrInputSupport::new(false, false).with_image_types(&["image/png"]);
+        assert!(converse.refusal(&req(image()), "m", "p").is_none());
+        let tiff = req(json!({
+            "model": "m",
+            "document": { "type": "image_url", "image_url": "data:image/tiff;base64,SUkqAA==" }
+        }));
+        let err = converse.refusal(&tiff, "m", "p").expect("refused");
+        assert_eq!(err.code(), "LM-1001");
+        assert!(err.to_string().contains("image/tiff"), "{err}");
+        let odd = req(json!({
+            "model": "m",
+            "document": { "type": "image_url", "image_url": "data:image/x-private;base64,QQ==" }
+        }));
+        let err = converse.refusal(&odd, "m", "p").expect("refused");
+        assert!(!err.to_string().contains("x-private"), "{err}");
+        // A target with no list takes any image type.
+        assert!(OcrInputSupport::new(false, false)
+            .refusal(&tiff, "m", "p")
+            .is_none());
     }
 
     #[test]

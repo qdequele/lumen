@@ -225,6 +225,36 @@ async fn a_refused_document_is_a_client_fault_naming_the_status_not_the_message(
     }
 }
 
+/// A message the chat classifier reads as context length ("Input is too
+/// long") or content policy does not change D15: on a 400, 413, 415 or 422
+/// the document is refused (`LM-1001`), never `LM-2012` or `LM-2013`.
+#[tokio::test]
+async fn a_too_long_or_filtered_message_is_still_a_document_refusal() {
+    for (status, message) in [
+        (413, "Input is too long for requested model."),
+        (400, "Input is too long"),
+        (422, "Prompt violates our content policy"),
+    ] {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/ocr"))
+            .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+                "object": "error",
+                "message": message,
+                "type": "invalid_request_error"
+            })))
+            .mount(&mock)
+            .await;
+        let req = request(json!({ "model": "m", "document": { "document_url": PDF } }));
+        let err = provider(&mock)
+            .ocr(req, CancellationToken::new())
+            .await
+            .unwrap_err();
+        let client = lumen_core::GatewayError::from_provider("mistral", err);
+        assert_eq!(client.code(), "LM-1001", "{status} {message}");
+    }
+}
+
 #[tokio::test]
 async fn a_body_without_the_ocr_shape_is_a_translation_error() {
     let mock = MockServer::start().await;

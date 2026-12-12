@@ -45,9 +45,11 @@ use crate::mapping::{parse_retry_after, with_error_detail_cuts, DOCUMENT_URL_MAR
 /// 027, D15).
 pub const DOCUMENT_REFUSAL_STATUSES: [u16; 4] = [400, 413, 415, 422];
 
-/// D15: an upstream 400, 413, 415 or 422 (unclassified by its body) becomes
-/// a client fault naming the provider and the status; every other error is
-/// returned as is. Each refusal is logged at `warn` with the provider and
+/// D15: an upstream 400, 413, 415 or 422 becomes a client fault naming the
+/// provider and the status, whatever its body made of it: an unclassified
+/// error, and also a context-length or content-policy class the shared chat
+/// classifier read in the message ("Input is too long" on a 413 is the
+/// document's size, not a prompt's). Every other error is returned as is. Each refusal is logged at `warn` with the provider and
 /// the upstream status only, so the operator sees it even when the upstream
 /// body was not JSON (an HTML 413 page) and so logged nothing.
 #[must_use]
@@ -55,7 +57,11 @@ pub fn document_refusal(error: ProviderError) -> ProviderError {
     match error {
         ProviderError::Upstream {
             provider, status, ..
-        } if DOCUMENT_REFUSAL_STATUSES.contains(&status) => {
+        }
+        | ProviderError::ContextLengthExceeded { provider, status }
+        | ProviderError::ContentFiltered { provider, status }
+            if DOCUMENT_REFUSAL_STATUSES.contains(&status) =>
+        {
             tracing::warn!(
                 provider = %provider,
                 upstream_status = status,
@@ -354,18 +360,42 @@ mod tests {
                 provider: "p".to_owned(),
                 retry_after: None,
             },
-            ProviderError::ContextLengthExceeded {
-                provider: "p".to_owned(),
-                status: 400,
-            },
+            // A body class on a status that is not a document refusal.
             ProviderError::ContentFiltered {
                 provider: "p".to_owned(),
-                status: 400,
+                status: 403,
             },
             ProviderError::Cancelled,
         ] {
             let mapped = document_refusal(original.clone());
             assert_eq!(format!("{mapped:?}"), format!("{original:?}"));
+        }
+    }
+
+    /// A 413 "Input is too long" was read as a context-length error
+    /// (`LM-2012`) by the shared classifier; for native OCR every 400, 413,
+    /// 415 and 422 is the document's refusal (`LM-1001`, D15).
+    #[test]
+    fn a_body_class_on_a_refusal_status_is_still_a_document_refusal() {
+        for status in DOCUMENT_REFUSAL_STATUSES {
+            for original in [
+                ProviderError::ContextLengthExceeded {
+                    provider: "p".to_owned(),
+                    status,
+                },
+                ProviderError::ContentFiltered {
+                    provider: "p".to_owned(),
+                    status,
+                },
+            ] {
+                let mapped = document_refusal(original);
+                assert!(
+                    matches!(mapped, ProviderError::UnsupportedInput { .. }),
+                    "{status}: {mapped:?}"
+                );
+                let client = lumen_core::GatewayError::from_provider("p", mapped);
+                assert_eq!(client.code(), "LM-1001");
+            }
         }
     }
 

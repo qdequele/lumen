@@ -92,6 +92,15 @@ pub trait ChatProvider: Send + Sync {
         true
     }
 
+    /// The inline image media types this provider can send (lowercase), when
+    /// it takes only some (Bedrock Converse: PNG, JPEG, GIF, WebP). `None`
+    /// (the default): any image type. A chat-backed OCR model declares it in
+    /// its [`OcrInputSupport`], so a fallback that cannot take the image is
+    /// skipped and a primary refuses it with `LM-1001` (ADR 027, D12).
+    fn inline_image_types(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
     /// Whether this provider can resolve an Anthropic-native `file_id` image
     /// source (`ImageUrl::anthropic_file_id`). Only the Anthropic provider
     /// does; the gateway rejects a mismatch with `LM-2008` before any

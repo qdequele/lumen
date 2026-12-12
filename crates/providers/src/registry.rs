@@ -3118,7 +3118,7 @@ mod tests {
         assert_eq!(route.provider.ocr_provider_name(), "textract");
         assert_eq!(
             route.provider.ocr_input(),
-            lumen_core::OcrInputSupport::new(true, false)
+            lumen_core::OcrInputSupport::new(true, false).with_max_pages(1)
         );
 
         match build("analyze-document") {

@@ -20,7 +20,8 @@ All notable changes to LUMEN are documented here. The format is based on
   upstream reports none (765 per page in, the text out). Virtual models and
   fallbacks apply; one attempt per target with at least 270 s. For Mistral
   and the document services (not chat-backed models, below), an upstream
-  400, 413, 415 or 422 refuses the document: `400 LM-1001` naming the
+  400, 413, 415 or 422 refuses the document, whatever its message says (a
+  413 "Input is too long" is not `LM-2012`): `400 LM-1001` naming the
   provider and status, with no retry and no fallback, logged at `warn` with
   the provider and status. Upstream messages are logged cut before any
   `http(s)://` URL or `data:` URI; the document services' messages are not
@@ -37,13 +38,16 @@ All notable changes to LUMEN are documented here. The format is based on
   but `mistral`, a model with `capabilities` including `ocr` serves
   `POST /v1/ocr` through its chat call: the page image and the model's
   prompt in one user message, the reply as the page's Markdown (one
-  surrounding code fence of backticks or tildes removed), billed by the
+  surrounding code fence of backticks or tildes removed, an inner fence
+  that opens a block kept as content), billed by the
   upstream's tokens. One image per request: a PDF is refused (`LM-1001`),
   and a remote URL on `google`, `vertex_ai` and `bedrock` (`LM-2004`),
   before any upstream call; such a fallback target is skipped. An inline
-  image is sent as a canonical `data:image/<subtype>;base64,` URI, and an
-  inline document of any other media type is `LM-1001` naming it, before
-  any call. New per-model `ocr_prompt` (at most 32 KiB, default a faithful
+  image is sent as a canonical `data:image/<subtype>;base64,` URI (the
+  subtype an RFC 6838 name), and an inline document of any other media type
+  is `LM-1001` naming it, before any call. A chat provider declares the
+  image types it can send: on `bedrock` (PNG, JPEG, GIF, WebP) another type
+  is `LM-1001` before any call, and such a fallback target is skipped. New per-model `ocr_prompt` (at most 32 KiB, default a faithful
   Markdown transcription prompt; never logged), `ocr_max_tokens` (1 to
   65536, default 8192; sent as `max_completion_tokens` on `openai` and
   `azure`, `max_tokens` elsewhere) and `ocr_temperature` (0.0 to 2.0, sent
@@ -70,7 +74,8 @@ All notable changes to LUMEN are documented here. The format is based on
 - **AWS Textract OCR** (ADR 027, D8): a new `textract` kind serving `ocr`
   only, through `DetectDocumentText`: one image or a one-page PDF of at most
   10 MB, inline only (a remote URL is `400 LM-2004` before any call), plain
-  text lines per page. Signed with SigV4 and the Bedrock credentials and
+  text lines per page. Admission reserves one page, whatever `pages` asks
+  for. Signed with SigV4 and the Bedrock credentials and
   region rules; a model's `upstream_id` must be `detect-document-text`
   (another value fails at load). Errors are classified by AWS error class:
   the document classes are `400 LM-1001`, an auth or throttling 400 keeps

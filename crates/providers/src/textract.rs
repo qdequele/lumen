@@ -275,7 +275,9 @@ impl OcrProvider for TextractProvider {
     }
 
     fn ocr_input(&self) -> OcrInputSupport {
-        OcrInputSupport::new(true, false)
+        // `DetectDocumentText` reads one page: `pages` is not sent, and
+        // admission reserves one page whatever it asks for (D10).
+        OcrInputSupport::new(true, false).with_max_pages(1)
     }
 }
 

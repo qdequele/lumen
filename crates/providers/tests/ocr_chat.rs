@@ -11,10 +11,11 @@ use std::time::Duration;
 use lumen_core::{
     ChatProvider, OcrInputSupport, OcrPrompt, OcrProvider, OcrRequest, ProviderError,
 };
+use lumen_providers::bedrock::Credentials;
 use lumen_providers::ocr_chat::{
     ChatOcrConfig, ChatOcrProvider, TokenCapField, DEFAULT_OCR_MAX_TOKENS, DEFAULT_OCR_PROMPT,
 };
-use lumen_providers::{AnthropicProvider, GoogleProvider, OpenAiProvider};
+use lumen_providers::{AnthropicProvider, BedrockProvider, GoogleProvider, OpenAiProvider};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -403,6 +404,33 @@ async fn input_support_is_images_only_and_remote_urls_as_the_chat_provider_takes
             .code(),
         "LM-2004"
     );
+}
+
+/// A chat-backed model on Bedrock declares the image types Converse takes:
+/// a TIFF is refused before any call when it is the primary (`LM-1001`
+/// naming the type), and such a fallback target is skipped (D12).
+#[tokio::test]
+async fn a_bedrock_backed_model_declares_the_image_types_converse_takes() {
+    let bedrock: Arc<dyn ChatProvider> = Arc::new(BedrockProvider::new(
+        reqwest::Client::new(),
+        "bedrock",
+        "us-east-1",
+        Some("http://127.0.0.1:9".to_owned()),
+        Some(Credentials::new("AKIDEXAMPLE", "secret-example", None)),
+    ));
+    let ocr = ChatOcrProvider::new(bedrock, "bedrock", ChatOcrConfig::default());
+    let input = ocr.ocr_input();
+    assert!(!input.documents && !input.remote_urls);
+    assert!(input.image_types.is_some_and(|t| t.contains(&"image/png")));
+    assert!(ocr.check_ocr(&image(), "bedrock/claude").is_ok());
+    let tiff = request(&json!({
+        "type": "image_url",
+        "image_url": "data:image/tiff;base64,SUkqAAgAAAA="
+    }));
+    let err = ocr.check_ocr(&tiff, "bedrock/claude").unwrap_err();
+    assert_eq!(err.code(), "LM-1001");
+    assert!(err.to_string().contains("image/tiff"), "{err}");
+    assert!(!err.to_string().contains("SUkqAAgAAAA"), "{err}");
 }
 
 #[tokio::test]

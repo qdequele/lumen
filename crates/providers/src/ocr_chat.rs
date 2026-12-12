@@ -247,8 +247,12 @@ impl OcrProvider for ChatOcrProvider {
 
     fn ocr_input(&self) -> OcrInputSupport {
         // Images only (D6); remote image URLs when the chat provider takes
-        // them (D3).
-        OcrInputSupport::new(false, self.chat.accepts_remote_image_url())
+        // them (D3); the image types the chat provider can send (D12).
+        let input = OcrInputSupport::new(false, self.chat.accepts_remote_image_url());
+        match self.chat.inline_image_types() {
+            Some(types) => input.with_image_types(types),
+            None => input,
+        }
     }
 }
 
@@ -311,7 +315,7 @@ fn canonical_image_uri(url: &str, provider: &str) -> Result<String, ProviderErro
     }
     let subtype = media_type
         .split_once('/')
-        .filter(|(top, sub)| top.eq_ignore_ascii_case("image") && !sub.trim().is_empty())
+        .filter(|(top, sub)| top.eq_ignore_ascii_case("image") && is_restricted_name(sub))
         .map(|(_, sub)| sub);
     let Some(subtype) = subtype else {
         return Err(refuse(format!(
@@ -325,13 +329,29 @@ fn canonical_image_uri(url: &str, provider: &str) -> Result<String, ProviderErro
     if canonical {
         return Ok(url.to_owned());
     }
-    let subtype = subtype.trim().to_ascii_lowercase();
+    let subtype = subtype.to_ascii_lowercase();
     let mut out = String::with_capacity(payload.len() + subtype.len() + 20);
     out.push_str("data:image/");
     out.push_str(&subtype);
     out.push_str(";base64,");
     out.push_str(payload);
     Ok(out)
+}
+
+/// Whether `name` is an RFC 6838 restricted name (a media subtype): 1 to
+/// 127 characters, the first a letter or digit, the rest letters, digits
+/// or `! # $ & - ^ _ . +`. No space, slash, quote or parameter.
+fn is_restricted_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.len() <= 127
+        && bytes.iter().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#' | b'$' | b'&' | b'-' | b'^' | b'_' | b'.' | b'+'
+                )
+        })
 }
 
 /// The client's `detail` on an `image_url` object (`low`, `high`, `auto`),
@@ -459,11 +479,10 @@ fn strip_fence(reply: &str, truncated: bool) -> String {
         }
         // A fence of the same kind inside means the reply is not one fenced
         // block (or, cut short, that it closed and went on).
-        let fence_str: String = std::iter::repeat_n(fence, len).collect();
-        if lines
-            .iter()
-            .any(|line| line.trim_start().starts_with(&fence_str))
-        {
+        // Only a line that could close the block counts: a fence of the
+        // same character, at least as long, with nothing after it. An inner
+        // opening fence such as "```note" is content of the outer block.
+        if lines.iter().any(|line| is_closing_fence(line, fence, len)) {
             return None;
         }
         Some(lines.join("\n").trim().to_owned())
@@ -491,6 +510,61 @@ mod tests {
         assert_eq!(strip_fence("```a```", false), "```a```");
         assert_eq!(strip_fence("```\n```", false), "");
         assert_eq!(strip_fence("  plain  ", false), "plain");
+        // An inner line that opens a fence with an info string is content,
+        // not a closing fence: the outer fence is still removed.
+        assert_eq!(
+            strip_fence(
+                "```markdown
+```note
+b
+```",
+                false
+            ),
+            "```note
+b"
+        );
+        assert_eq!(
+            strip_fence(
+                "```md
+a
+```note
+",
+                true
+            ),
+            "a
+```note"
+        );
+        // An inner closing fence still means more than one block.
+        assert_eq!(
+            strip_fence(
+                "```md
+a
+```
+b
+```",
+                false
+            ),
+            "```md
+a
+```
+b
+```"
+        );
+        assert_eq!(
+            strip_fence(
+                "~~~
+a
+~~~~
+b
+~~~",
+                false
+            ),
+            "~~~
+a
+~~~~
+b
+~~~"
+        );
     }
 
     fn reply(choices: &serde_json::Value) -> ChatResponse {
@@ -565,6 +639,12 @@ mod tests {
             "data:text/plain;base64,QUJD",
             "data:image/;base64,QUJD",
             "data:image;base64,QUJD",
+            // Not an RFC 6838 restricted name.
+            "data:image/a b;base64,QUJD",
+            "data:image/ png;base64,QUJD",
+            "data:image/-png;base64,QUJD",
+            "data:image/png\";base64,QUJD",
+            "data:image/svg/xml;base64,QUJD",
         ] {
             let err = canonical_image_uri(bad, "p").unwrap_err();
             assert!(
@@ -573,6 +653,16 @@ mod tests {
             );
             assert!(!err.to_string().contains("QUJD"), "{err}");
         }
+        assert_eq!(
+            ok("data:image/svg+xml;base64,QUJD"),
+            "data:image/svg+xml;base64,QUJD"
+        );
+        assert_eq!(
+            ok("data:image/vnd.ms-photo;base64,QUJD"),
+            "data:image/vnd.ms-photo;base64,QUJD"
+        );
+        let long = format!("data:image/{};base64,QUJD", "a".repeat(128));
+        assert!(canonical_image_uri(&long, "p").is_err());
         let odd = canonical_image_uri("data:<script>;base64,QUJD", "p").unwrap_err();
         assert!(odd.to_string().contains("unknown"), "{odd}");
     }

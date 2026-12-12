@@ -963,7 +963,21 @@ impl ChatProvider for BedrockProvider {
     fn accepts_remote_image_url(&self) -> bool {
         false
     }
+
+    /// The image formats [`converse_image_block`] sends.
+    fn inline_image_types(&self) -> Option<&'static [&'static str]> {
+        Some(CONVERSE_IMAGE_TYPES)
+    }
 }
+
+/// The inline image media types Converse takes ([`converse_image_block`]).
+const CONVERSE_IMAGE_TYPES: &[&str] = &[
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+];
 
 #[cfg(test)]
 mod tests {

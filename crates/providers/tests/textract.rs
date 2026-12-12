@@ -394,7 +394,11 @@ async fn cancellation_aborts_the_call() {
 async fn textract_takes_documents_inline_only() {
     let mock = MockServer::start().await;
     let p = provider(&mock, false);
-    assert_eq!(p.ocr_input(), OcrInputSupport::new(true, false));
+    // One page per call: admission reserves one page whatever `pages` asks.
+    assert_eq!(
+        p.ocr_input(),
+        OcrInputSupport::new(true, false).with_max_pages(1)
+    );
     assert_eq!(p.ocr_provider_name(), "textract");
     let remote = OcrRequest::from_json(json!({
         "model": "m",

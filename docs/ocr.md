@@ -79,7 +79,12 @@ ocr_prompt = "Attached is one page of a document. Return its text as Markdown, i
 ocr_max_tokens = 8000
 ocr_temperature = 0.1           # the model card's value
 
-[[providers.models]]            # under the `openai` provider
+[[providers]]
+name = "openai"
+kind = "openai"
+api_key_env = "OPENAI_API_KEY"
+
+[[providers.models]]
 id = "openai/gpt-4.1-mini"
 upstream_id = "gpt-4.1-mini"
 capabilities = ["chat", "ocr"]  # one model, both routes
@@ -118,7 +123,10 @@ What a chat-backed model takes and answers:
 - **Remote URLs** go to the upstream when its chat API fetches them (OpenAI
   and the compatible kinds, Anthropic). `google`, `vertex_ai` and `bedrock`
   take inline images only: a remote URL is `400 LM-2004`, before any
-  upstream call.
+  upstream call. `bedrock` (Converse) takes PNG, JPEG, GIF and WebP only:
+  another image type (a TIFF, for example) is `400 LM-1001` naming it,
+  before any upstream call, and a `bedrock` fallback target is skipped for
+  it.
 - **`truncated: true`** on the page when the reply stopped at
   `ocr_max_tokens` (`finish_reason: "length"`). The field is absent
   otherwise.
@@ -394,8 +402,10 @@ Before the call, budgets and the TPM quota reserve, per expected page, the
 page price, the image estimate and 2 000 output tokens (a chat-backed
 model's `ocr_max_tokens` when it is larger). Expected pages are 1
 for an image, the number of `pages` when given, else one per 100 KB of an
-inline document (at least 1; a remote document counts 1). The real counts are
-settled after.
+inline document (at least 1; a remote document counts 1), capped at what
+the primary target processes in one call: a `textract` model reads one page
+whatever `pages` asks for, so it reserves one. The real counts are settled
+after.
 
 ## Virtual models
 
@@ -424,7 +434,8 @@ and billed, upstream. A virtual model's fallback targets still run.
 | A model that does not serve `ocr` | `400 LM-2002` |
 | A `document_url` (a PDF) to a chat-backed model, which takes images only | `400 LM-1001` naming the model, before any upstream call |
 | A remote URL to a model whose upstream cannot fetch one | `400 LM-2004`, before any upstream call |
-| Mistral or a document service refuses the document: HTTP 400, 413, 415 or 422 (Document AI: a 400 `INVALID_ARGUMENT` only) | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
+| Mistral or a document service refuses the document: HTTP 400, 413, 415 or 422 (Document AI: a 400 `INVALID_ARGUMENT` only), whatever its message says (an "Input is too long" 413 is the document's size, not `LM-2012`) | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
+| An inline image type the chat-backed model's provider cannot send (`bedrock`: other than PNG, JPEG, GIF, WebP) | `400 LM-1001` naming the type when it is a known one, before any upstream call; such a fallback target is skipped |
 | An inline document that is not an image, to a chat-backed model | `400 LM-1001` naming its media type, before any upstream call |
 | A chat-backed model's upstream refuses the call (a 400, 413, 415 or 422) | As on chat: `502 LM-3003` naming the provider, or `LM-2012` / `LM-2013` |
 | A chat-backed model's reply was filtered or refused | `400 LM-2013` |

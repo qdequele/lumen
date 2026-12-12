@@ -307,6 +307,55 @@ async fn a_budget_too_small_for_the_expected_pages_is_refused_before_any_upstrea
     assert_eq!(calls(&a).await, 1);
 }
 
+/// A target that reads one page per call (Textract) reserves one page,
+/// whatever `pages` asks for: three requested pages at $1 a page fit a
+/// $1.50 budget, since only one can be processed and billed.
+#[tokio::test]
+async fn a_one_page_target_reserves_one_page_whatever_pages_asks() {
+    // Only this test of the binary reads AWS credentials.
+    std::env::set_var("AWS_ACCESS_KEY_ID", "AKIDRESILIENCETEST");
+    std::env::remove_var("AWS_SESSION_TOKEN");
+    std::env::set_var("AWS_REGION", "eu-west-3");
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "DocumentMetadata": { "Pages": 1 },
+            "Blocks": [{ "BlockType": "LINE", "Page": 1, "Text": "one" }]
+        })))
+        .mount(&upstream)
+        .await;
+    let config = format!(
+        r#"
+        [[providers]]
+        name = "aws"
+        kind = "textract"
+        base_url = "{}"
+        [[providers.models]]
+        id = "aws/textract"
+        upstream_id = "detect-document-text"
+        capabilities = ["ocr"]
+        cost_per_page = 1.0
+        "#,
+        upstream.uri()
+    );
+    let gw = boot(&config, Some(1.5)).await;
+    let resp = gw
+        .post(&json!({
+            "model": "aws/textract",
+            "document": { "type": "document_url", "document_url": PDF_DATA_URI },
+            "pages": [0, 1, 2]
+        }))
+        .await;
+    assert_eq!(
+        resp.status(),
+        200,
+        "{}",
+        resp.text().await.unwrap_or_default()
+    );
+    assert_eq!(calls(&upstream).await, 1);
+}
+
 #[tokio::test]
 async fn a_failed_call_releases_its_reservation() {
     let (a, b) = (MockServer::start().await, MockServer::start().await);
