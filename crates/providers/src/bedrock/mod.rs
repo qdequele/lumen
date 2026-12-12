@@ -15,7 +15,8 @@
 //! * inference params (`maxTokens`, `temperature`, `topP`, `stopSequences`)
 //!   live under `inferenceConfig`;
 //! * tool traffic maps to `toolUse` / `toolResult` content blocks;
-//! * auth is AWS SigV4 request signing (see [`sigv4`]), not a bearer token;
+//! * auth is AWS SigV4 request signing (see [`crate::aws::sigv4`]), not a
+//!   bearer token;
 //! * streaming is AWS event-stream binary framing (see [`eventstream`]),
 //!   translated frame by frame in [`stream`] (bounded state).
 //!
@@ -38,7 +39,6 @@
 
 mod embed;
 mod eventstream;
-mod sigv4;
 mod stream;
 
 use std::fmt;
@@ -55,102 +55,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use self::sigv4::{sign_request, sign_request_with_method, uri_encode_segment, SigningParams};
 use self::stream::{translate_eventstream, BedrockStreamTranslator};
+use crate::aws::sigv4::{sign_request, sign_request_with_method, uri_encode_segment};
+pub use crate::aws::Credentials;
+use crate::aws::{region_after_label, region_from_env, CredentialSource};
 use crate::chat::{items_to_chunks, items_to_sse_bytes};
 use crate::http::{map_transport, with_cancel};
 use crate::key_check::{self, KeyCheck, Verdict};
 use crate::mapping::{classify_error, parse_retry_after};
 
-/// Where a provider's signing credentials come from. Kept private: the public
-/// constructors ([`BedrockProvider::new`] and
-/// [`BedrockProvider::new_with_env_credentials`]) select the variant.
-enum CredentialSource {
-    /// Fixed credentials captured at construction (tests, embedders). Never
-    /// refreshed.
-    Static(Credentials),
-    /// Re-read the standard AWS environment variables on every signing call,
-    /// with an optional secret-access-key override from `api_key_env`.
-    Env { secret_override: Option<String> },
-    /// No credentials were provided; every request fails with a clear error.
-    Missing,
-}
-
-// Manual Debug: `Env.secret_override` is a secret and must never leak through
-// a stray `{:?}` (CLAUDE.md rule 5). `Static` defers to `Credentials`' own
-// redacting Debug.
-impl fmt::Debug for CredentialSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CredentialSource::Static(creds) => f.debug_tuple("Static").field(creds).finish(),
-            CredentialSource::Env { secret_override } => f
-                .debug_struct("Env")
-                .field(
-                    "secret_override",
-                    &secret_override.as_ref().map(|_| "<redacted>"),
-                )
-                .finish(),
-            CredentialSource::Missing => write!(f, "Missing"),
-        }
-    }
-}
-
-/// Resolved AWS credentials. The secret access key and session token are
-/// secrets: this type's `Debug` reveals only the (public) access key id, so a
-/// stray `{:?}` can never leak signing material (CLAUDE.md rule 5).
-#[derive(Clone)]
-pub struct Credentials {
-    /// AWS access key id (public half).
-    pub access_key_id: String,
-    /// AWS secret access key (secret).
-    secret_access_key: String,
-    /// Optional STS session token (secret), for temporary credentials.
-    session_token: Option<String>,
-}
-
-impl Credentials {
-    /// Construct credentials from their parts.
-    #[must_use]
-    pub fn new(
-        access_key_id: impl Into<String>,
-        secret_access_key: impl Into<String>,
-        session_token: Option<String>,
-    ) -> Self {
-        Self {
-            access_key_id: access_key_id.into(),
-            secret_access_key: secret_access_key.into(),
-            session_token,
-        }
-    }
-
-    /// Resolve credentials from the standard AWS environment variables
-    /// (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, and the optional
-    /// `AWS_SESSION_TOKEN`), overriding the secret with `api_key_override` when
-    /// the operator configured one via `api_key_env`. Returns `None` when the
-    /// access key id or secret is absent (the provider then fails cleanly at
-    /// request time rather than sending an unsigned request).
-    #[must_use]
-    pub fn from_env(api_key_override: Option<String>) -> Option<Self> {
-        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID").ok()?;
-        let secret_access_key =
-            api_key_override.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())?;
-        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
-        Some(Self::new(access_key_id, secret_access_key, session_token))
-    }
-}
-
-impl fmt::Debug for Credentials {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Credentials")
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &"<redacted>")
-            .field(
-                "session_token",
-                &self.session_token.as_ref().map(|_| "<redacted>"),
-            )
-            .finish()
-    }
-}
+/// The signing service of the Bedrock runtime (the endpoint is
+/// `bedrock-runtime.{region}.amazonaws.com` but the signing service is
+/// `bedrock`).
+const SERVICE: &str = "bedrock";
 
 /// Derive the AWS region from a configured `base_url` host. Handles the
 /// standard runtime endpoint (`bedrock-runtime.{region}.amazonaws.com`) and
@@ -161,33 +78,7 @@ impl fmt::Debug for Credentials {
 /// environment instead - see [`resolve_region`].
 #[must_use]
 pub fn region_from_base_url(base_url: Option<&str>) -> Option<String> {
-    let url = base_url?;
-    let host = url
-        .split_once("://")
-        .map_or(url, |(_, rest)| rest)
-        .split('/')
-        .next()?;
-    let labels: Vec<&str> = host.split('.').collect();
-    let runtime_index = labels.iter().position(|l| *l == "bedrock-runtime")?;
-    let candidate = labels.get(runtime_index + 1)?;
-    if looks_like_region(candidate) {
-        Some((*candidate).to_owned())
-    } else {
-        None
-    }
-}
-
-/// Whether a host label plausibly names an AWS region (`us-east-1`,
-/// `ap-southeast-2`, `us-gov-west-1`, ...): lowercase alphanumerics and
-/// hyphens, at least one hyphen, starting with a letter and ending with a
-/// digit. Deliberately shape-based, not a hard-coded region list.
-fn looks_like_region(label: &str) -> bool {
-    label.contains('-')
-        && label.starts_with(|c: char| c.is_ascii_lowercase())
-        && label.ends_with(|c: char| c.is_ascii_digit())
-        && label
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    region_after_label(base_url, &["bedrock-runtime"])
 }
 
 /// Resolve the signing region: from the `base_url` host if it carries one
@@ -198,13 +89,7 @@ fn looks_like_region(label: &str) -> bool {
 /// region's endpoint).
 #[must_use]
 pub fn resolve_region(base_url: Option<&str>) -> Option<String> {
-    region_from_base_url(base_url)
-        .or_else(|| std::env::var("AWS_REGION").ok().filter(|r| !r.is_empty()))
-        .or_else(|| {
-            std::env::var("AWS_DEFAULT_REGION")
-                .ok()
-                .filter(|r| !r.is_empty())
-        })
+    region_from_base_url(base_url).or_else(region_from_env)
 }
 
 /// OpenAI chat fields the Converse API has no equivalent for (issues #72,
@@ -316,31 +201,7 @@ impl BedrockProvider {
     /// re-reads the environment on every call (three cheap lookups) so updated
     /// values are picked up per request.
     fn request_credentials(&self) -> Result<Credentials, ProviderError> {
-        let missing = || {
-            // No request was sent, so this is not an unparseable upstream
-            // response (LM-3002): it is an upstream auth failure attributed to
-            // this provider, like Vertex without a service account (a 502
-            // naming the provider, never a misleading gateway 401). No secret
-            // leaks: the log only reports that config is incomplete.
-            tracing::warn!(
-                provider = %self.provider_name,
-                "bedrock provider has no AWS credentials configured \
-                 (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)"
-            );
-            ProviderError::Upstream {
-                provider: self.provider_name.clone(),
-                status: 401,
-                retryable: false,
-                retry_after: None,
-            }
-        };
-        match &self.credentials {
-            CredentialSource::Static(creds) => Ok(creds.clone()),
-            CredentialSource::Env { secret_override } => {
-                Credentials::from_env(secret_override.clone()).ok_or_else(missing)
-            }
-            CredentialSource::Missing => Err(missing()),
-        }
+        self.credentials.resolve(&self.provider_name)
     }
 
     /// The bare `Host` header value (endpoint with the scheme stripped).
@@ -371,12 +232,7 @@ impl BedrockProvider {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let signed = sign_request(
-            &SigningParams {
-                access_key_id: &creds.access_key_id,
-                secret_access_key: &creds.secret_access_key,
-                session_token: creds.session_token.as_deref(),
-                region: &self.region,
-            },
+            &creds.signing_params(SERVICE, &self.region),
             self.host(),
             path,
             &body_bytes,
@@ -413,12 +269,7 @@ impl BedrockProvider {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let signed = sign_request_with_method(
-            &SigningParams {
-                access_key_id: &creds.access_key_id,
-                secret_access_key: &creds.secret_access_key,
-                session_token: creds.session_token.as_deref(),
-                region: &self.region,
-            },
+            &creds.signing_params(SERVICE, &self.region),
             "GET",
             &host,
             path,
@@ -1029,6 +880,7 @@ impl ChatProvider for BedrockProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aws::looks_like_region;
     use lumen_core::{ContentPart, MessageContent};
 
     fn msg(role: &str, content: &str) -> ChatMessage {

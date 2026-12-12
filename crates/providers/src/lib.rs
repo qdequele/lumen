@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
+pub mod aws;
 pub mod azure;
 pub mod batch;
 pub mod bedrock;

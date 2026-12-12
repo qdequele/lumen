@@ -1,10 +1,12 @@
-//! AWS Signature Version 4 request signing for Bedrock.
+//! AWS Signature Version 4 request signing (Bedrock, Textract).
 //!
 //! A small, self-contained SigV4 implementation over `hmac` + `sha2` (both
 //! pure-Rust, rustls-compatible, no OpenSSL) rather than pulling in the AWS SDK
-//! runtime. Bedrock's Converse endpoints are a single `POST` with an empty
-//! query string, so only the request-signing subset is needed; hand-rolling it
-//! keeps the dependency and RAM footprint aligned with LUMEN's pillars.
+//! runtime. The signed calls are single requests with an empty query string,
+//! so only the request-signing subset is needed; hand-rolling it keeps the
+//! dependency and RAM footprint aligned with LUMEN's pillars. The service name
+//! is the caller's (`bedrock`, `textract`), as are the content type and any
+//! extra header to sign (Textract's `x-amz-target`).
 //!
 //! Reference: <https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv4-create-signed-request.html>
 //!
@@ -29,15 +31,10 @@ type HmacSha256 = Hmac<Sha256>;
 /// string-to-sign.
 const ALGORITHM: &str = "AWS4-HMAC-SHA256";
 
-/// The Bedrock runtime signs under the `bedrock` service name (the endpoint is
-/// `bedrock-runtime.{region}.amazonaws.com` but the signing service is
-/// `bedrock`).
-pub(super) const SERVICE: &str = "bedrock";
-
 /// Resolved AWS credentials used to sign a request. `secret_access_key` and
 /// `session_token` are secrets: this type has no `Debug` that reveals them (see
 /// [`super::Credentials`], which owns the redaction) and is only borrowed here.
-pub(super) struct SigningParams<'a> {
+pub(crate) struct SigningParams<'a> {
     /// AWS access key id (public half; safe to place in the `Credential=` scope).
     pub access_key_id: &'a str,
     /// AWS secret access key (secret; used only as HMAC key material).
@@ -46,12 +43,35 @@ pub(super) struct SigningParams<'a> {
     pub session_token: Option<&'a str>,
     /// AWS region (e.g. `us-east-1`); part of the credential scope.
     pub region: &'a str,
+    /// The signing service name (`bedrock`, `textract`); part of the
+    /// credential scope.
+    pub service: &'a str,
+}
+
+/// What is signed besides the credentials: the request line, the content
+/// type, any extra header (lowercase name, sent by the caller with the same
+/// value), the body and the instant.
+pub(crate) struct RequestParts<'a> {
+    /// HTTP method (`POST`, `GET`).
+    pub method: &'a str,
+    /// The bare `Host` header value (no scheme).
+    pub host: &'a str,
+    /// The path exactly as sent, each segment percent-encoded ONCE.
+    pub wire_path: &'a str,
+    /// The `Content-Type` header value.
+    pub content_type: &'a str,
+    /// Further headers to sign, lowercase names (`x-amz-target`).
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    /// The exact request body.
+    pub body: &'a [u8],
+    /// The request instant as Unix seconds.
+    pub timestamp: u64,
 }
 
 /// The subset of headers produced by signing, ready to attach to the request.
 /// Every value is derived, non-secret material EXCEPT `x-amz-security-token`
 /// (the session token), which the caller must not log.
-pub(super) struct SignedHeaders {
+pub(crate) struct SignedHeaders {
     /// `Authorization` header value.
     pub authorization: String,
     /// `x-amz-date` header value (`YYYYMMDDTHHMMSSZ`).
@@ -62,7 +82,7 @@ pub(super) struct SignedHeaders {
     pub security_token: Option<String>,
 }
 
-/// Sign a Bedrock `POST` request.
+/// Sign a JSON `POST` request (Bedrock).
 ///
 /// * `host` is the bare `Host` header value (no scheme), e.g.
 ///   `bedrock-runtime.us-east-1.amazonaws.com`.
@@ -76,7 +96,7 @@ pub(super) struct SignedHeaders {
 ///
 /// The query string is always empty (Bedrock Converse takes none) and the
 /// content type is always `application/json`.
-pub(super) fn sign_request(
+pub(crate) fn sign_request(
     params: &SigningParams<'_>,
     host: &str,
     wire_path: &str,
@@ -88,7 +108,7 @@ pub(super) fn sign_request(
 
 /// [`sign_request`] for an arbitrary HTTP `method` (the key check signs a
 /// body-less control-plane `GET`). Same headers, same empty query string.
-pub(super) fn sign_request_with_method(
+pub(crate) fn sign_request_with_method(
     params: &SigningParams<'_>,
     method: &str,
     host: &str,
@@ -96,36 +116,58 @@ pub(super) fn sign_request_with_method(
     body: &[u8],
     timestamp: u64,
 ) -> SignedHeaders {
-    let (amz_date, date_stamp) = format_amz_time(timestamp);
-    let content_sha256 = hex::encode(Sha256::digest(body));
+    sign(
+        params,
+        &RequestParts {
+            method,
+            host,
+            wire_path,
+            content_type: "application/json",
+            extra_headers: &[],
+            body,
+            timestamp,
+        },
+    )
+}
+
+/// Sign any request with an empty query string: `content-type`, `host`,
+/// `x-amz-content-sha256`, `x-amz-date`, the session token when present and
+/// every extra header are signed.
+pub(crate) fn sign(params: &SigningParams<'_>, parts: &RequestParts<'_>) -> SignedHeaders {
+    let (amz_date, date_stamp) = format_amz_time(parts.timestamp);
+    let content_sha256 = hex::encode(Sha256::digest(parts.body));
 
     // Canonical headers, sorted by lowercase name. `content-type`, `host`,
     // `x-amz-content-sha256` and `x-amz-date` are always signed; the session
     // token is signed too when present so it cannot be stripped in flight.
     let mut headers: Vec<(&str, String)> = vec![
-        ("content-type", "application/json".to_owned()),
-        ("host", host.to_owned()),
+        ("content-type", parts.content_type.to_owned()),
+        ("host", parts.host.to_owned()),
         ("x-amz-content-sha256", content_sha256.clone()),
         ("x-amz-date", amz_date.clone()),
     ];
     if let Some(token) = params.session_token {
         headers.push(("x-amz-security-token", token.to_owned()));
     }
+    for (name, value) in parts.extra_headers {
+        headers.push((name, (*value).to_owned()));
+    }
     headers.sort_by(|a, b| a.0.cmp(b.0));
 
     // The canonical request signs the DOUBLE-encoded path (non-S3 SigV4 rule);
     // the wire URL keeps the single-encoded form.
-    let canonical_path = canonical_uri(wire_path);
+    let canonical_path = canonical_uri(parts.wire_path);
     let (canonical, signed_headers) =
-        canonical_request(method, &canonical_path, "", &headers, &content_sha256);
+        canonical_request(parts.method, &canonical_path, "", &headers, &content_sha256);
 
-    let scope = format!("{date_stamp}/{}/{SERVICE}/aws4_request", params.region);
+    let service = params.service;
+    let scope = format!("{date_stamp}/{}/{service}/aws4_request", params.region);
     let sts = string_to_sign(&amz_date, &scope, &canonical);
     let signature = compute_signature(
         params.secret_access_key,
         &date_stamp,
         params.region,
-        SERVICE,
+        service,
         &sts,
     );
 
@@ -206,7 +248,7 @@ fn canonical_uri(wire_path: &str) -> String {
 /// caller to build the wire path (the model id contains `:` in versioned ids
 /// like `...-v2:0`), and once more by [`canonical_uri`] for the canonical
 /// request.
-pub(super) fn uri_encode_segment(segment: &str) -> String {
+pub(crate) fn uri_encode_segment(segment: &str) -> String {
     let mut out = String::with_capacity(segment.len());
     for &byte in segment.as_bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
@@ -229,9 +271,8 @@ fn upper_hex_nibble(n: u8) -> char {
 }
 
 /// Derive the SigV4 signing key: nested HMACs over date, region, service and
-/// the terminating `aws4_request` literal. `service` is a parameter (not the
-/// [`SERVICE`] constant) so the derivation can be checked against AWS's
-/// published `iam` worked example in the tests.
+/// the terminating `aws4_request` literal. Checked against AWS's published
+/// `iam` worked example in the tests.
 fn derive_signing_key(
     secret_access_key: &str,
     date_stamp: &str,
@@ -423,6 +464,7 @@ mod tests {
             secret_access_key: TEST_SECRET,
             session_token: None,
             region: "us-east-1",
+            service: "bedrock",
         };
         let signed = sign_request(
             &params,
@@ -449,6 +491,7 @@ mod tests {
             secret_access_key: TEST_SECRET,
             session_token: None,
             region: "us-east-1",
+            service: "bedrock",
         };
         let signed = sign_request(
             &params,
@@ -484,6 +527,7 @@ mod tests {
             secret_access_key: "secret",
             session_token: Some("FwoGZXIvYXdz//////TOKEN"),
             region: "eu-west-1",
+            service: "bedrock",
         };
         let signed = sign_request(
             &params,
@@ -508,6 +552,7 @@ mod tests {
             secret_access_key: TEST_SECRET,
             session_token: Some("SECRET-SESSION-TOKEN"),
             region: "us-east-1",
+            service: "bedrock",
         };
         let signed = sign_request(
             &params,
@@ -521,5 +566,38 @@ mod tests {
         // The session token IS the security-token header value by definition,
         // but must not leak into the Authorization line beyond its header name.
         assert!(!signed.authorization.contains("SECRET-SESSION-TOKEN"));
+    }
+
+    /// The service name is the caller's, and an extra header (Textract's
+    /// `x-amz-target`) and the content type are part of the signature.
+    #[test]
+    fn service_content_type_and_extra_headers_are_signed() {
+        let params = SigningParams {
+            access_key_id: "AKIDEXAMPLE",
+            secret_access_key: TEST_SECRET,
+            session_token: None,
+            region: "eu-west-3",
+            service: "textract",
+        };
+        let detect = [("x-amz-target", "Textract.DetectDocumentText")];
+        let analyze = [("x-amz-target", "Textract.AnalyzeDocument")];
+        let parts = |extra_headers| RequestParts {
+            method: "POST",
+            host: "textract.eu-west-3.amazonaws.com",
+            wire_path: "/",
+            content_type: "application/x-amz-json-1.1",
+            extra_headers,
+            body: b"{}",
+            timestamp: 1_440_938_160,
+        };
+        let signed = sign(&params, &parts(&detect));
+        assert!(signed.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/eu-west-3/textract/aws4_request"
+        ));
+        assert!(signed.authorization.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target"
+        ));
+        let other = sign(&params, &parts(&analyze));
+        assert_ne!(signed.authorization, other.authorization);
     }
 }
