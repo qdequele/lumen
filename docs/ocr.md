@@ -14,6 +14,7 @@ chat, embeddings, rerank, decisions, image generation and speech to text
 | every other kind with chat (`openai`, `vllm`, `anthropic`, `ollama`, ...) | olmOCR, dots.ocr, DeepSeek-OCR, Qwen-VL, GPT, Claude | one image, inline or remote | tokens | per token |
 | `google`, `vertex_ai`, `bedrock` | Gemini, Claude on Bedrock | one image, inline only | tokens | per token |
 | `azure_document_intelligence` | `prebuilt-read`, `prebuilt-layout` | PDFs and images, inline or remote | pages | per page |
+| `textract` | `detect-document-text` | one image or a one-page PDF, inline only | pages | per page |
 
 `mistral` is served natively: the request reaches Mistral as the client sent
 it (the model replaced by its upstream id), and every field Mistral returns
@@ -131,6 +132,7 @@ not tokens: price them with `cost_per_page`; the tokens are estimated.
 | `kind` | Takes | Returns | Limits per call |
 |---|---|---|---|
 | `azure_document_intelligence` | PDFs, Office files and images, inline or by URL (Azure fetches it) | `prebuilt-read`: plain text lines. `prebuilt-layout`: Markdown (headings, tables) | 500 MB and 2 000 pages on the paid tier (4 MB and 2 pages on the free tier) |
+| `textract` | One image (PNG, JPEG, TIFF) or a one-page PDF, inline only | Plain text lines | 10 MB, one page |
 
 A document the service refuses (its type, its size, its page count, a URL
 it cannot read) is `400 LM-1001` naming the provider and the service's
@@ -175,6 +177,47 @@ is on the configured endpoint (same scheme, host and port). Each page's text
 is cut from the result's `content` by the page's spans. A `failed` analysis
 whose error code names the content (`InvalidContent`, `UnsupportedContent`,
 ...) is `400 LM-1001`; any other failure is a `502` naming the provider.
+
+### AWS Textract
+
+`kind = "textract"`. Signed with AWS SigV4 exactly like `bedrock`: the
+credentials come from `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and the
+optional `AWS_SESSION_TOKEN` (re-read on every request; `api_key_env`, when
+set, overrides the secret), and the region from a
+`https://textract.<region>.amazonaws.com` `base_url`, else `AWS_REGION` or
+`AWS_DEFAULT_REGION` (a provider with no region fails at load). A model's
+`upstream_id` must be `detect-document-text`, Textract's
+`DetectDocumentText`, the only operation served: any other value fails at
+load.
+
+```toml
+[[providers]]
+name = "aws"
+kind = "textract"
+base_url = "https://textract.eu-west-3.amazonaws.com"
+
+[[providers.models]]
+id = "aws/textract"
+upstream_id = "detect-document-text"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
+The document goes inline as `Document.Bytes` (the `data:` URI's base64,
+passed through). A remote URL is `400 LM-2004` before any upstream call, and
+`pages` is ignored. The gateway does not check the size or the page count:
+Textract refuses a PDF of more than one page or a file over 10 MB, which is
+`400 LM-1001` naming its error class (`UnsupportedDocumentException`,
+`BadDocumentException`, `DocumentTooLargeException`,
+`InvalidParameterException`). Textract answers most errors with HTTP 400, so
+the gateway reads the class: rejected credentials (`AccessDeniedException`,
+`UnrecognizedClientException`, `InvalidSignatureException`,
+`ExpiredTokenException`) are a `502` naming the provider, throttling
+(`ThrottlingException`, `ProvisionedThroughputExceededException`,
+`LimitExceededException`) a rate limit, never a client fault. A page's text
+is its `LINE` blocks in the order returned, one per line; an image with no
+text is one page with empty `markdown`.
 
 ## Request
 

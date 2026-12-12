@@ -116,13 +116,15 @@ pub(crate) struct Answer {
     pub body: Bytes,
 }
 
-/// An error answer: status, `Retry-After` and the bounded error body (see
-/// [`crate::http::error_body_prefix`]).
+/// An error answer: status, `Retry-After`, headers and the bounded error
+/// body (see [`crate::http::error_body_prefix`]).
 pub(crate) struct Refusal {
     /// The HTTP status.
     pub status: u16,
     /// The `Retry-After` delta, if any.
     pub retry_after: Option<Duration>,
+    /// The response headers (AWS names the error class in one).
+    pub headers: reqwest::header::HeaderMap,
     /// At most 16 KiB of the error body.
     pub body: Vec<u8>,
 }
@@ -153,6 +155,7 @@ pub(crate) async fn exchange(
     Ok(Err(Refusal {
         status: status.as_u16(),
         retry_after,
+        headers,
         body,
     }))
 }

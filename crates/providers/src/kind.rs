@@ -42,6 +42,9 @@ pub enum ProviderKind {
     /// `base_url` (the resource endpoint) required, `Ocp-Apim-Subscription-Key`
     /// auth (ADR 027).
     AzureDocumentIntelligence,
+    /// AWS Textract OCR (`DetectDocumentText`); SigV4 with the Bedrock
+    /// credentials format, per-region endpoint (ADR 027).
+    Textract,
     /// AWS Bedrock via the Converse API (SigV4 auth, per-region endpoint).
     Bedrock,
     /// TypeSafe typed decisions (Jev) via `/v1/systemone`; bearer
@@ -89,6 +92,7 @@ impl ProviderKind {
             ProviderKind::Quiver => "quiver",
             ProviderKind::Elevenlabs => "elevenlabs",
             ProviderKind::AzureDocumentIntelligence => "azure_document_intelligence",
+            ProviderKind::Textract => "textract",
             ProviderKind::Bedrock => "bedrock",
             ProviderKind::Typesafe => "typesafe",
             ProviderKind::Groq => "groq",
@@ -108,7 +112,7 @@ impl ProviderKind {
     /// Whether a team may bring its own key for this kind (BYOK): kinds that
     /// take a plain API key on the vendor's own URL (Google is the Gemini
     /// API and its `x-goog-api-key`). Cloud-credential kinds (Azure, Azure
-    /// Document Intelligence, Bedrock, Vertex), whose key is tied to the
+    /// Document Intelligence, Bedrock, Textract, Vertex), whose key is tied to the
     /// operator's own resource or account, self-hosted and keyless kinds are
     /// not.
     #[must_use]
@@ -142,7 +146,9 @@ impl ProviderKind {
     pub const fn serves_ocr_natively(self) -> bool {
         matches!(
             self,
-            ProviderKind::Mistral | ProviderKind::AzureDocumentIntelligence
+            ProviderKind::Mistral
+                | ProviderKind::AzureDocumentIntelligence
+                | ProviderKind::Textract
         )
     }
 
@@ -237,10 +243,11 @@ impl ProviderKind {
     ///
     /// Local, self-hosted providers (Ollama, TEI, vLLM) are keyless. NVIDIA NIM
     /// is treated as keyless-optional: self-hosted NIMs run without a key, while
-    /// the hosted API still works when one is supplied. Bedrock is also keyless
-    /// in the LUMEN `api_key` sense: it authenticates with AWS SigV4 credentials
-    /// drawn from the standard AWS environment variables, not a bearer key (an
-    /// optional `api_key_env` may still override the secret).
+    /// the hosted API still works when one is supplied. Bedrock and Textract
+    /// are also keyless in the LUMEN `api_key` sense: they authenticate with
+    /// AWS SigV4 credentials drawn from the standard AWS environment
+    /// variables, not a bearer key (an optional `api_key_env` may still
+    /// override the secret).
     #[must_use]
     pub const fn requires_api_key(self) -> bool {
         !matches!(
@@ -250,6 +257,7 @@ impl ProviderKind {
                 | ProviderKind::Vllm
                 | ProviderKind::Nvidia
                 | ProviderKind::Bedrock
+                | ProviderKind::Textract
         )
     }
 }
@@ -285,6 +293,7 @@ mod tests {
         for kind in [
             ProviderKind::Azure,
             ProviderKind::AzureDocumentIntelligence,
+            ProviderKind::Textract,
             ProviderKind::Bedrock,
             ProviderKind::VertexAi,
             ProviderKind::Ollama,
@@ -356,6 +365,17 @@ mod tests {
         assert!(kind.requires_api_key());
         let parsed: ProviderKind =
             serde_json::from_value(serde_json::json!("azure_document_intelligence")).unwrap();
+        assert_eq!(parsed, kind);
+    }
+
+    #[test]
+    fn textract_signs_with_aws_credentials_not_an_api_key() {
+        let kind = ProviderKind::Textract;
+        assert_eq!(kind.as_str(), "textract");
+        assert!(!kind.requires_api_key());
+        assert!(kind.serves_ocr_natively());
+        assert!(!kind.takes_api_version());
+        let parsed: ProviderKind = serde_json::from_value(serde_json::json!("textract")).unwrap();
         assert_eq!(parsed, kind);
     }
 }

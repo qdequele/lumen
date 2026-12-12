@@ -45,7 +45,15 @@ All notable changes to LUMEN are documented here. The format is based on
   or the client's disconnection; the key is sent only to the configured
   endpoint's origin. A failed analysis naming the content is `400 LM-1001`.
   Not BYOK eligible. See [OCR](docs/ocr.md#document-services).
-- `cost_per_page` on a model: USD per OCR'd page, added to the token cost
+- **AWS Textract OCR** (ADR 027, D8): a new `textract` kind serving `ocr`
+  only, through `DetectDocumentText`: one image or a one-page PDF of at most
+  10 MB, inline only (a remote URL is `400 LM-2004` before any call), plain
+  text lines per page. Signed with SigV4 and the Bedrock credentials and
+  region rules; a model's `upstream_id` must be `detect-document-text`
+  (another value fails at load). Errors are classified by AWS error class:
+  the document classes are `400 LM-1001`, an auth or throttling 400 keeps
+  its class. Not BYOK eligible. See [OCR](docs/ocr.md#aws-textract).
+, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.
 

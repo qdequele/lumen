@@ -43,6 +43,7 @@ use crate::openai::OpenAiProvider;
 use crate::pinecone::PineconeProvider;
 use crate::quiver::QuiverProvider;
 use crate::tei::TeiProvider;
+use crate::textract::{self, TextractProvider};
 use crate::together::TogetherRerankProvider;
 use crate::transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 use crate::voyage::VoyageProvider;
@@ -144,12 +145,32 @@ pub enum RegistryError {
     /// with a guessed default region would only fail later with an opaque
     /// upstream 403, so this is surfaced at build time instead.
     #[error(
-        "provider '{name}' (kind 'bedrock') needs an AWS region: set base_url to a \
-         bedrock-runtime.<region> endpoint, or export AWS_REGION / AWS_DEFAULT_REGION"
+        "provider '{name}' (kind '{kind}') needs an AWS region: set base_url to a \
+         regional endpoint of the service (bedrock-runtime.<region>, \
+         textract.<region>), or export AWS_REGION / AWS_DEFAULT_REGION"
     )]
     MissingRegion {
         /// The offending provider's name.
         name: String,
+        /// Its kind (`bedrock`, `textract`).
+        kind: &'static str,
+    },
+
+    /// A model that its kind can never serve, as declared (a `textract`
+    /// model whose `upstream_id` is not an operation it serves, a
+    /// `document_ai` model whose `upstream_id` is not a processor name).
+    /// Every request could only fail, so the build fails instead, like
+    /// [`RegistryError::NoUpstreamEmbeddings`].
+    #[error("model '{model}' on provider '{name}' (kind '{kind}'): {reason}")]
+    UnusableModel {
+        /// The offending provider's name.
+        name: String,
+        /// Its kind.
+        kind: &'static str,
+        /// The model.
+        model: String,
+        /// What is wrong, secret-free.
+        reason: String,
     },
 
     /// Two providers declared the same model id. The registry is the last line
@@ -855,8 +876,17 @@ fn build_inner(
             }
 
             if model.capabilities.contains(&Capability::Ocr) {
-                // A native OCR route (Mistral) wins; any other kind with a
-                // chat route serves OCR through it (ADR 027, D6).
+                if let Some(reason) = ocr_model_problem(spec.kind, &model.upstream_id) {
+                    return Err(RegistryError::UnusableModel {
+                        name: spec.name.clone(),
+                        kind: spec.kind.as_str(),
+                        model: model.id.clone(),
+                        reason,
+                    });
+                }
+                // A native OCR route (Mistral, the document services) wins;
+                // any other kind with a chat route serves OCR through it
+                // (ADR 027, D6).
                 if let Some(provider) = &built.ocr {
                     inner.ocr.insert(
                         model.id.clone(),
@@ -961,8 +991,8 @@ fn warn_unsupported(spec: &ProviderSpec, model_id: &str, capability: &str) {
 }
 
 /// Build the key checker for one spec and register it under the provider's
-/// name: Vertex AI and Bedrock sign with their provider's own machinery,
-/// every other kind is one plain request.
+/// name: Vertex AI, Bedrock and Textract sign with their provider's own
+/// machinery, every other kind is one plain request.
 fn insert_prober(
     inner: &mut Inner,
     spec: &ProviderSpec,
@@ -971,6 +1001,7 @@ fn insert_prober(
     let prober = match spec.kind {
         ProviderKind::VertexAi => KeyProber::Vertex(vertex_from_spec(spec, client)?),
         ProviderKind::Bedrock => KeyProber::Bedrock(bedrock_from_spec(spec, client)?),
+        ProviderKind::Textract => KeyProber::Textract(textract_from_spec(spec, client)?),
         kind => KeyProber::Http(HttpProber {
             client: client.clone(),
             kind,
@@ -1025,6 +1056,7 @@ fn bedrock_from_spec(
     let region = bedrock::resolve_region(spec.base_url.as_deref()).ok_or_else(|| {
         RegistryError::MissingRegion {
             name: spec.name.clone(),
+            kind: spec.kind.as_str(),
         }
     })?;
     Ok(BedrockProvider::new_with_env_credentials(
@@ -1035,6 +1067,37 @@ fn bedrock_from_spec(
         spec.api_key.clone(),
     )
     .with_strict(spec.strict))
+}
+
+/// Textract signs like Bedrock (see [`bedrock_from_spec`]): the region from
+/// a `textract.<region>` endpoint host or the AWS environment, a missing one
+/// a build error; credentials re-read from the environment per request.
+fn textract_from_spec(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+) -> Result<TextractProvider, RegistryError> {
+    let region = textract::resolve_region(spec.base_url.as_deref()).ok_or_else(|| {
+        RegistryError::MissingRegion {
+            name: spec.name.clone(),
+            kind: spec.kind.as_str(),
+        }
+    })?;
+    Ok(TextractProvider::new_with_env_credentials(
+        client.clone(),
+        spec.name.clone(),
+        region,
+        spec.base_url.clone(),
+        spec.api_key.clone(),
+    ))
+}
+
+/// Why `kind` can never serve an OCR model with this `upstream_id`, if it
+/// cannot (ADR 027, D8).
+fn ocr_model_problem(kind: ProviderKind, upstream_id: &str) -> Option<String> {
+    match kind {
+        ProviderKind::Textract => textract::model_problem(upstream_id),
+        _ => None,
+    }
 }
 
 /// Build the capability-provider instances for one spec.
@@ -1289,6 +1352,19 @@ fn build_providers(
                 spec.api_version.clone(),
                 spec.api_key.clone(),
             ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
+            })
+        }
+        // AWS Textract: OCR only (ADR 027, D8), signed like Bedrock.
+        ProviderKind::Textract => {
+            let ocr: Arc<dyn OcrProvider> = Arc::new(textract_from_spec(spec, client)?);
             Ok(BuiltProviders {
                 chat: None,
                 embed: None,
@@ -2890,6 +2966,48 @@ mod tests {
             Duration::from_secs(300),
         );
         assert!(matches!(missing, Err(RegistryError::MissingBaseUrl { .. })));
+    }
+
+    #[test]
+    fn textract_serves_detect_document_text_only() {
+        let build = |upstream_id: &str| {
+            Registry::build(
+                vec![spec(
+                    ProviderKind::Textract,
+                    "textract",
+                    Some("https://textract.eu-west-3.amazonaws.com"),
+                    vec![ModelSpec {
+                        upstream_id: upstream_id.to_owned(),
+                        ..model("aws/textract", &[Capability::Ocr])
+                    }],
+                )],
+                reqwest::Client::new(),
+                Duration::from_secs(300),
+            )
+        };
+        let reg = build("detect-document-text").expect("builds");
+        let route = reg.ocr_route("aws/textract").expect("ocr route");
+        assert!(route.chat_ocr.is_none());
+        assert_eq!(route.provider.ocr_provider_name(), "textract");
+        assert_eq!(
+            route.provider.ocr_input(),
+            lumen_core::OcrInputSupport::new(true, false)
+        );
+
+        match build("analyze-document") {
+            Err(RegistryError::UnusableModel {
+                name,
+                kind,
+                model,
+                reason,
+            }) => {
+                assert_eq!((name.as_str(), kind), ("textract", "textract"));
+                assert_eq!(model, "aws/textract");
+                assert!(reason.contains("detect-document-text"), "{reason}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("an unusable model must fail the build"),
+        }
     }
 
     #[test]

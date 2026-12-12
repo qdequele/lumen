@@ -42,6 +42,7 @@ pub mod registry;
 pub mod rerank;
 pub mod sse;
 pub mod tei;
+pub mod textract;
 pub mod together;
 pub mod transcription;
 pub mod voyage;
@@ -74,6 +75,7 @@ pub use registry::{
     ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute, TranscriptionRoute,
 };
 pub use tei::TeiProvider;
+pub use textract::TextractProvider;
 pub use together::TogetherRerankProvider;
 pub use transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 pub use voyage::VoyageProvider;

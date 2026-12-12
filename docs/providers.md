@@ -766,6 +766,43 @@ modalities = ["image"]
 cost_per_page = 0.0015
 ```
 
+## textract
+
+- **kind**: `textract` · **capabilities**: ocr only (AWS Textract
+  `DetectDocumentText`). See [OCR](ocr.md#aws-textract).
+- **Auth**: AWS SigV4 for the service `textract`, with the same credentials
+  as `bedrock`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and the optional
+  `AWS_SESSION_TOKEN`, re-read per request; `api_key_env`, when set,
+  overrides the secret. Team keys (BYOK) are not accepted.
+- **base_url**: optional; defaults to `https://textract.{region}.amazonaws.com`.
+  The region comes from a `textract.<region>` (or `textract-fips.<region>`)
+  host, else `AWS_REGION` / `AWS_DEFAULT_REGION`; none is a load error.
+- **upstream_id**: `detect-document-text`, the only value accepted (any other
+  is a load error).
+- **Call**: `POST /` with `Content-Type: application/x-amz-json-1.1`,
+  `X-Amz-Target: Textract.DetectDocumentText` and
+  `{"Document": {"Bytes": "<base64>"}}`.
+- **Errors**: by the body's `__type` (or `x-amzn-ErrorType`): the document
+  classes are `400 LM-1001`, the credential classes keep their auth class
+  and the throttling classes are rate limits, even on Textract's HTTP 400.
+- **Usage**: `DocumentMetadata.Pages`; tokens estimated.
+- **Key check**: none (Textract has no free endpoint): reports whether
+  credentials are configured.
+
+```toml
+[[providers]]
+name = "aws"
+kind = "textract"
+base_url = "https://textract.eu-west-3.amazonaws.com"
+
+[[providers.models]]
+id = "aws/textract"
+upstream_id = "detect-document-text"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
 ## OCR by provider kind
 
 `POST /v1/ocr` ([OCR](ocr.md), [ADR 027](adr/027-ocr-capability.md)) is
@@ -778,6 +815,7 @@ the provider block you already have.
 | `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image and the model's `ocr_prompt` in one user message, temperature 0, `ocr_max_tokens`. Billed by the tokens the upstream reports. |
 | `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
 | `azure_document_intelligence` | `POST {base_url}/documentintelligence/documentModels/{model}:analyze`, then polling | PDFs, Office files and images, inline or by URL | OCR only, see [azure_document_intelligence](#azure_document_intelligence). Reports pages: price it with `cost_per_page`. |
+| `textract` | `POST https://textract.{region}.amazonaws.com/` (`Textract.DetectDocumentText`) | One image or a one-page PDF, inline only | OCR only, see [textract](#textract). Plain text lines. A remote URL is refused (`LM-2004`). |
 
 Chat-backed OCR takes one page image per request: a `document_url` (a PDF)
 is refused with `LM-1001` naming the model as image-only. See
