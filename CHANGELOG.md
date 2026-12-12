@@ -53,7 +53,17 @@ All notable changes to LUMEN are documented here. The format is based on
   (another value fails at load). Errors are classified by AWS error class:
   the document classes are `400 LM-1001`, an auth or throttling 400 keeps
   its class. Not BYOK eligible. See [OCR](docs/ocr.md#aws-textract).
-, added to the token cost
+- **Google Document AI OCR** (ADR 027, D8): a new `document_ai` kind
+  serving `ocr` only, through a processor's `:process`: PDFs and images,
+  inline only (a remote URL is `400 LM-2004` before any call), `pages` sent
+  as Document AI's page selector, each page's text cut out of the document
+  text by its layout. Auth is the `vertex_ai` service account; a model's
+  `upstream_id` is the processor's resource name
+  (`projects/.../locations/.../processors/...`, checked at load), and the
+  regional host comes from its location unless `base_url` overrides it. A
+  400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` is `400 LM-1001`. Not BYOK
+  eligible. See [OCR](docs/ocr.md#google-document-ai).
+- `cost_per_page` on a model: USD per OCR'd page, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.
 

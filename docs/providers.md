@@ -803,6 +803,44 @@ modalities = ["image"]
 cost_per_page = 0.0015
 ```
 
+## document_ai
+
+- **kind**: `document_ai` · **capabilities**: ocr only (Google Document AI,
+  a processor's `:process`). See [OCR](ocr.md#google-document-ai).
+- **Auth**: as `vertex_ai`: `api_key_env` names an env var holding the **full
+  service-account key JSON**, exchanged for a cached OAuth2 token (scope
+  `cloud-platform`) sent as a `Bearer` header. The private key and the token
+  never appear in logs, errors or `Debug`. Team keys (BYOK) are not accepted.
+- **upstream_id**: the processor's resource name,
+  `projects/{project}/locations/{location}/processors/{processor}`, optionally
+  followed by `/processorVersions/{version}`; another shape is a load error.
+- **base_url**: optional host override; defaults to
+  `https://{location}-documentai.googleapis.com`, the location taken from the
+  `upstream_id`.
+- **Call**: `POST {host}/v1/{upstream_id}:process` with
+  `{"rawDocument": {"content": "<base64>", "mimeType": "<media type>"},
+  "fieldMask": "text,pages.pageNumber,pages.dimension,pages.layout"}`, plus
+  `processOptions.individualPageSelector.pages` (1-based) for `pages`.
+- **Errors**: a 400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` is
+  `400 LM-1001`; 401/403 are auth, 429 a rate limit, 5xx upstream errors.
+- **Usage**: the pages returned; tokens estimated.
+- **Key check**: mints a fresh OAuth token (nothing processed, nothing
+  billed); processor IAM permissions are not verified.
+
+```toml
+[[providers]]
+name = "docai"
+kind = "document_ai"
+api_key_env = "GCP_DOCUMENT_AI_CREDENTIALS"
+
+[[providers.models]]
+id = "docai/ocr"
+upstream_id = "projects/my-project/locations/eu/processors/0123456789abcdef"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
 ## OCR by provider kind
 
 `POST /v1/ocr` ([OCR](ocr.md), [ADR 027](adr/027-ocr-capability.md)) is
@@ -815,6 +853,7 @@ the provider block you already have.
 | `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image and the model's `ocr_prompt` in one user message, temperature 0, `ocr_max_tokens`. Billed by the tokens the upstream reports. |
 | `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
 | `azure_document_intelligence` | `POST {base_url}/documentintelligence/documentModels/{model}:analyze`, then polling | PDFs, Office files and images, inline or by URL | OCR only, see [azure_document_intelligence](#azure_document_intelligence). Reports pages: price it with `cost_per_page`. |
+| `document_ai` | `POST https://{location}-documentai.googleapis.com/v1/{processor}:process` | PDFs and images, inline only | OCR only, see [document_ai](#document_ai). Plain text per page. A remote URL is refused (`LM-2004`). |
 | `textract` | `POST https://textract.{region}.amazonaws.com/` (`Textract.DetectDocumentText`) | One image or a one-page PDF, inline only | OCR only, see [textract](#textract). Plain text lines. A remote URL is refused (`LM-2004`). |
 
 Chat-backed OCR takes one page image per request: a `document_url` (a PDF)

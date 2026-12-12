@@ -27,6 +27,7 @@ use crate::cloudflare::CloudflareRerankProvider;
 use crate::cohere::CohereProvider;
 use crate::decisions::family::FamilyDecisionProvider;
 use crate::decisions::openai::OpenAiDecisionProvider;
+use crate::document_ai::{self, DocumentAiProvider};
 use crate::elevenlabs::ElevenLabsProvider;
 use crate::google::vertex::VertexProvider;
 use crate::google::GoogleProvider;
@@ -991,8 +992,8 @@ fn warn_unsupported(spec: &ProviderSpec, model_id: &str, capability: &str) {
 }
 
 /// Build the key checker for one spec and register it under the provider's
-/// name: Vertex AI, Bedrock and Textract sign with their provider's own
-/// machinery, every other kind is one plain request.
+/// name: Vertex AI, Document AI, Bedrock and Textract sign with their
+/// provider's own machinery, every other kind is one plain request.
 fn insert_prober(
     inner: &mut Inner,
     spec: &ProviderSpec,
@@ -1002,6 +1003,7 @@ fn insert_prober(
         ProviderKind::VertexAi => KeyProber::Vertex(vertex_from_spec(spec, client)?),
         ProviderKind::Bedrock => KeyProber::Bedrock(bedrock_from_spec(spec, client)?),
         ProviderKind::Textract => KeyProber::Textract(textract_from_spec(spec, client)?),
+        ProviderKind::DocumentAi => KeyProber::DocumentAi(document_ai_from_spec(spec, client)?),
         kind => KeyProber::Http(HttpProber {
             client: client.clone(),
             kind,
@@ -1091,11 +1093,31 @@ fn textract_from_spec(
     ))
 }
 
+/// Document AI takes the `vertex_ai` service account in `api_key` (inline
+/// JSON; garbage is a build error, an absent one fails per request) and an
+/// optional host override in `base_url`.
+fn document_ai_from_spec(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+) -> Result<DocumentAiProvider, RegistryError> {
+    DocumentAiProvider::new(
+        client.clone(),
+        spec.name.clone(),
+        spec.api_key.as_deref(),
+        spec.base_url.clone(),
+    )
+    .map_err(|e| RegistryError::ProviderConfig {
+        name: spec.name.clone(),
+        message: e.to_string(),
+    })
+}
+
 /// Why `kind` can never serve an OCR model with this `upstream_id`, if it
 /// cannot (ADR 027, D8).
 fn ocr_model_problem(kind: ProviderKind, upstream_id: &str) -> Option<String> {
     match kind {
         ProviderKind::Textract => textract::model_problem(upstream_id),
+        ProviderKind::DocumentAi => document_ai::model_problem(upstream_id),
         _ => None,
     }
 }
@@ -1352,6 +1374,19 @@ fn build_providers(
                 spec.api_version.clone(),
                 spec.api_key.clone(),
             ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
+            })
+        }
+        // Google Document AI: OCR only (ADR 027, D8), Vertex's auth.
+        ProviderKind::DocumentAi => {
+            let ocr: Arc<dyn OcrProvider> = Arc::new(document_ai_from_spec(spec, client)?);
             Ok(BuiltProviders {
                 chat: None,
                 embed: None,
@@ -2966,6 +3001,59 @@ mod tests {
             Duration::from_secs(300),
         );
         assert!(matches!(missing, Err(RegistryError::MissingBaseUrl { .. })));
+    }
+
+    #[test]
+    fn document_ai_serves_ocr_for_a_processor_name_only() {
+        let build = |upstream_id: &str| {
+            let mut spec = spec(
+                ProviderKind::DocumentAi,
+                "docai",
+                None,
+                vec![ModelSpec {
+                    upstream_id: upstream_id.to_owned(),
+                    ..model("google/docai", &[Capability::Ocr])
+                }],
+            );
+            // No credentials: the provider builds and fails per request.
+            spec.api_key = None;
+            Registry::build(vec![spec], reqwest::Client::new(), Duration::from_secs(300))
+        };
+        let reg = build("projects/p/locations/eu/processors/x").expect("builds");
+        let route = reg.ocr_route("google/docai").expect("ocr route");
+        assert!(route.chat_ocr.is_none());
+        assert_eq!(route.provider.ocr_provider_name(), "docai");
+        assert_eq!(
+            route.provider.ocr_input(),
+            lumen_core::OcrInputSupport::new(true, false)
+        );
+        match build("ocr-processor") {
+            Err(RegistryError::UnusableModel { kind, reason, .. }) => {
+                assert_eq!(kind, "document_ai");
+                assert!(reason.contains("projects/"), "{reason}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("an unusable model must fail the build"),
+        }
+        // Garbage credentials are a build error that never echoes them.
+        let mut garbage = spec(
+            ProviderKind::DocumentAi,
+            "docai",
+            None,
+            vec![model("google/docai", &[Capability::Ocr])],
+        );
+        garbage.models[0].upstream_id = "projects/p/locations/eu/processors/x".to_owned();
+        match Registry::build(
+            vec![garbage],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        ) {
+            Err(err @ RegistryError::ProviderConfig { .. }) => {
+                assert!(!err.to_string().contains("sk-test-xxx"), "{err}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("unparseable credentials must fail the build"),
+        }
     }
 
     #[test]

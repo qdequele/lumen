@@ -15,6 +15,7 @@ chat, embeddings, rerank, decisions, image generation and speech to text
 | `google`, `vertex_ai`, `bedrock` | Gemini, Claude on Bedrock | one image, inline only | tokens | per token |
 | `azure_document_intelligence` | `prebuilt-read`, `prebuilt-layout` | PDFs and images, inline or remote | pages | per page |
 | `textract` | `detect-document-text` | one image or a one-page PDF, inline only | pages | per page |
+| `document_ai` | a processor's resource name | PDFs and images, inline only | pages | per page |
 
 `mistral` is served natively: the request reaches Mistral as the client sent
 it (the model replaced by its upstream id), and every field Mistral returns
@@ -133,6 +134,7 @@ not tokens: price them with `cost_per_page`; the tokens are estimated.
 |---|---|---|---|
 | `azure_document_intelligence` | PDFs, Office files and images, inline or by URL (Azure fetches it) | `prebuilt-read`: plain text lines. `prebuilt-layout`: Markdown (headings, tables) | 500 MB and 2 000 pages on the paid tier (4 MB and 2 pages on the free tier) |
 | `textract` | One image (PNG, JPEG, TIFF) or a one-page PDF, inline only | Plain text lines | 10 MB, one page |
+| `document_ai` | PDFs and images (PNG, JPEG, TIFF, GIF, BMP, WebP), inline only | Plain text, per page | 40 MB and 15 pages per call (30 with imageless mode, which the gateway does not set) |
 
 A document the service refuses (its type, its size, its page count, a URL
 it cannot read) is `400 LM-1001` naming the provider and the service's
@@ -218,6 +220,45 @@ the gateway reads the class: rejected credentials (`AccessDeniedException`,
 `LimitExceededException`) a rate limit, never a client fault. A page's text
 is its `LINE` blocks in the order returned, one per line; an image with no
 text is one page with empty `markdown`.
+
+### Google Document AI
+
+`kind = "document_ai"`. Authenticates exactly like `vertex_ai`: the env var
+named by `api_key_env` holds the full service-account key JSON, exchanged
+for a cached OAuth token (scope `cloud-platform`). A model's `upstream_id`
+is the processor's resource name,
+`projects/{project}/locations/{location}/processors/{processor}`, optionally
+followed by `/processorVersions/{version}`; any other shape fails at load.
+The call goes to `https://{location}-documentai.googleapis.com` (the
+location from the resource name) unless `base_url` sets another host. Use an
+OCR processor (Enterprise Document OCR) or a layout processor.
+
+```toml
+[[providers]]
+name = "docai"
+kind = "document_ai"
+api_key_env = "GCP_DOCUMENT_AI_CREDENTIALS"
+
+[[providers.models]]
+id = "docai/ocr"
+upstream_id = "projects/my-project/locations/eu/processors/0123456789abcdef"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
+The document goes inline as `rawDocument.content` (the `data:` URI's
+base64, passed through) with its media type, and the gateway asks only for
+the text and each page's number, size and layout (`fieldMask`). `pages`
+becomes Document AI's 1-based `individualPageSelector`. A remote URL is
+`400 LM-2004` before any upstream call. Each page's `markdown` is its text,
+cut out of the document's text by the page layout's text segments, and
+`dimensions` is the page's `width`, `height` and `unit` as Document AI
+reports them. A 400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` (a format,
+size or page count it refuses) is `400 LM-1001` naming that status; a
+rejected service account is a `502` naming the provider, never a client
+fault. Document AI takes at most 15 pages and 40 MB per call: select
+`pages` for a longer PDF.
 
 ## Request
 

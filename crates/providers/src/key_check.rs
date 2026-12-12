@@ -22,6 +22,7 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::bedrock::BedrockProvider;
+use crate::document_ai::DocumentAiProvider;
 use crate::google::vertex::VertexProvider;
 use crate::kind::ProviderKind;
 use crate::textract::TextractProvider;
@@ -272,6 +273,8 @@ pub(crate) enum KeyProber {
     Bedrock(BedrockProvider),
     /// Textract: whether credentials are configured (no free endpoint).
     Textract(TextractProvider),
+    /// Document AI: a fresh OAuth token minted for the service account.
+    DocumentAi(DocumentAiProvider),
 }
 
 impl KeyProber {
@@ -282,6 +285,7 @@ impl KeyProber {
             Self::Vertex(provider) => provider.check_key(cancel).await,
             Self::Bedrock(provider) => provider.check_key(cancel).await,
             Self::Textract(provider) => provider.check_key(),
+            Self::DocumentAi(provider) => provider.check_key(cancel).await,
         }
     }
 }
@@ -293,6 +297,7 @@ impl fmt::Debug for KeyProber {
             Self::Vertex(provider) => provider.fmt(f),
             Self::Bedrock(provider) => provider.fmt(f),
             Self::Textract(provider) => provider.fmt(f),
+            Self::DocumentAi(provider) => provider.fmt(f),
         }
     }
 }
@@ -518,8 +523,8 @@ impl HttpProber {
             )),
             // No documented endpoint that is both free and authenticated (or,
             // for NVIDIA's hosted catalog, one that actually checks the key).
-            // Vertex, Bedrock and Textract never reach here: they have their
-            // own probers.
+            // Vertex, Document AI, Bedrock and Textract never reach here:
+            // they have their own probers.
             ProviderKind::Jina
             | ProviderKind::Voyage
             | ProviderKind::Mixedbread
@@ -530,7 +535,8 @@ impl HttpProber {
             | ProviderKind::Ollama
             | ProviderKind::VertexAi
             | ProviderKind::Bedrock
-            | ProviderKind::Textract => None,
+            | ProviderKind::Textract
+            | ProviderKind::DocumentAi => None,
         }
     }
 }

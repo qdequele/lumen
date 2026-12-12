@@ -45,6 +45,9 @@ pub enum ProviderKind {
     /// AWS Textract OCR (`DetectDocumentText`); SigV4 with the Bedrock
     /// credentials format, per-region endpoint (ADR 027).
     Textract,
+    /// Google Document AI OCR (a processor's `:process`); the `vertex_ai`
+    /// service-account auth (ADR 027).
+    DocumentAi,
     /// AWS Bedrock via the Converse API (SigV4 auth, per-region endpoint).
     Bedrock,
     /// TypeSafe typed decisions (Jev) via `/v1/systemone`; bearer
@@ -93,6 +96,7 @@ impl ProviderKind {
             ProviderKind::Elevenlabs => "elevenlabs",
             ProviderKind::AzureDocumentIntelligence => "azure_document_intelligence",
             ProviderKind::Textract => "textract",
+            ProviderKind::DocumentAi => "document_ai",
             ProviderKind::Bedrock => "bedrock",
             ProviderKind::Typesafe => "typesafe",
             ProviderKind::Groq => "groq",
@@ -112,7 +116,7 @@ impl ProviderKind {
     /// Whether a team may bring its own key for this kind (BYOK): kinds that
     /// take a plain API key on the vendor's own URL (Google is the Gemini
     /// API and its `x-goog-api-key`). Cloud-credential kinds (Azure, Azure
-    /// Document Intelligence, Bedrock, Textract, Vertex), whose key is tied to the
+    /// Document Intelligence, Bedrock, Textract, Vertex, Document AI), whose key is tied to the
     /// operator's own resource or account, self-hosted and keyless kinds are
     /// not.
     #[must_use]
@@ -149,6 +153,7 @@ impl ProviderKind {
             ProviderKind::Mistral
                 | ProviderKind::AzureDocumentIntelligence
                 | ProviderKind::Textract
+                | ProviderKind::DocumentAi
         )
     }
 
@@ -294,6 +299,7 @@ mod tests {
             ProviderKind::Azure,
             ProviderKind::AzureDocumentIntelligence,
             ProviderKind::Textract,
+            ProviderKind::DocumentAi,
             ProviderKind::Bedrock,
             ProviderKind::VertexAi,
             ProviderKind::Ollama,
@@ -365,6 +371,17 @@ mod tests {
         assert!(kind.requires_api_key());
         let parsed: ProviderKind =
             serde_json::from_value(serde_json::json!("azure_document_intelligence")).unwrap();
+        assert_eq!(parsed, kind);
+    }
+
+    #[test]
+    fn document_ai_serves_ocr_with_a_service_account() {
+        let kind = ProviderKind::DocumentAi;
+        assert_eq!(kind.as_str(), "document_ai");
+        assert!(kind.serves_ocr_natively());
+        assert!(!kind.takes_api_version());
+        let parsed: ProviderKind =
+            serde_json::from_value(serde_json::json!("document_ai")).unwrap();
         assert_eq!(parsed, kind);
     }
 
