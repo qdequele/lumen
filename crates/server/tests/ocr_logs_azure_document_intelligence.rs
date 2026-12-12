@@ -1,6 +1,7 @@
 //! Log hygiene of the `azure_document_intelligence` kind (ADR 027, D13): an
-//! upstream error quoting the document's URL, or a failed analysis quoting
-//! the page text, leaves neither it nor the key in the logs. One test per
+//! upstream error quoting the document's URL or a run of its base64, or a
+//! failed analysis quoting the page text, leaves neither it nor the key in
+//! the logs. One test per
 //! binary: see `common::logs`.
 
 mod common;
@@ -21,6 +22,8 @@ const ANALYZE: &str = "/documentintelligence/documentModels/prebuilt-read:analyz
 const RESULT: &str = "/documentintelligence/documentModels/prebuilt-read/analyzeResults/op-1";
 const SIGNED_URL: &str = "https://docs.example.com/private/scan.pdf?sig=SIGNED-URL-SECRET-a1";
 const PAGE_TEXT: &str = "SENTINEL-PAGE-TEXT 77";
+/// "John Doe" in base64: too short for `redact_secrets` to take for a token.
+const SHORT_BASE64: &str = "Sm9obiBEb2U=";
 
 async fn spawn(upstream: &str) -> String {
     let text = format!(
@@ -106,10 +109,41 @@ async fn azure_errors_never_log_the_document_its_text_or_the_key() {
     let answer = post(&spawn(&upstream.uri()).await, &body).await;
     assert!(!answer.contains("SENTINEL"), "{answer}");
 
+    // A 400 quoting a short run of the inline document's base64 (no `data:`
+    // prefix, too short to look like a token): never logged either.
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path(ANALYZE))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "code": "InvalidContent",
+                "message": format!("Bad base64 near '{SHORT_BASE64}'")
+            }
+        })))
+        .mount(&upstream)
+        .await;
+    let inline = json!({
+        "model": MODEL,
+        "document": {
+            "type": "document_url",
+            "document_url": format!("data:application/pdf;base64,{SHORT_BASE64}")
+        }
+    });
+    let answer = post(&spawn(&upstream.uri()).await, &inline).await;
+    assert!(!answer.contains(SHORT_BASE64), "{answer}");
+
     let logs = common::logs::text(&buffer);
+    // The operator still learns which provider failed, with what status and
+    // vendor code; the vendor's message, which can quote the document, is
+    // not logged at all.
+    assert!(logs.contains("InvalidContent"), "code not logged:\n{logs}");
     assert!(
-        logs.contains("Could not download"),
-        "the upstream message is still logged:\n{logs}"
+        !logs.contains("Could not download"),
+        "the upstream message is logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains(SHORT_BASE64),
+        "document base64 logged:\n{logs}"
     );
     assert!(!logs.contains("SIGNED-URL-SECRET"), "URL logged:\n{logs}");
     assert!(!logs.contains("docs.example.com"), "host logged:\n{logs}");

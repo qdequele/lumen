@@ -46,9 +46,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::azure::percent_encode;
 use crate::http::with_cancel;
-use crate::mapping::{classify_error, parse_retry_after};
+use crate::mapping::parse_retry_after;
 use crate::ocr::{
-    cut_text, document_code_refusal, exchange, ocr_upstream_call, safe_code, shape_error, Answer,
+    classify_payload_error, cut_text, document_code_refusal, exchange, ocr_upstream_call,
+    safe_code, shape_error, Answer,
 };
 
 /// The Document Intelligence REST API version used when the provider sets
@@ -241,7 +242,7 @@ impl AzureDocumentIntelligenceProvider {
     async fn send(&self, builder: reqwest::RequestBuilder) -> Result<Answer, ProviderError> {
         exchange(builder, &self.provider_name)
             .await?
-            .map_err(|r| classify_error(&self.provider_name, r.status, r.retry_after, &r.body))
+            .map_err(|r| classify_payload_error(&self.provider_name, &r))
     }
 
     /// A `failed` analysis: the document refusal when a code of the error

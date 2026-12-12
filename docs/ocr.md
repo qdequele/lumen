@@ -446,7 +446,12 @@ The upstream's own message is not returned (it can quote the document); the
 gateway logs it for the operator at `warn`, cut before the first `http://` or
 `https://` URL (wherever it starts) or `data:` URI (a `data:` at a word
 start followed by more than whitespace, so prose such as "Invalid data:" is
-kept), so a signed document URL never reaches the logs.
+kept), so a signed document URL never reaches the logs. The document
+services (Azure Document Intelligence, Textract, Document AI) receive the
+document as bare base64 or bytes, which no cut can find in a quote, so their
+message is not logged at all: the log line names the provider, the status
+and the vendor's error code only (`InvalidContent`, `INVALID_ARGUMENT`,
+`InvalidParameterException`).
 
 A chat-backed model's context-length and content-policy refusals keep their
 own codes (`LM-2012`, `LM-2013`), as on chat.

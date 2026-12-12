@@ -118,11 +118,48 @@ pub struct InlineDocument<'a> {
     pub base64: &'a str,
 }
 
-/// Never prints the payload.
+/// Media types a `Debug` names; any other is shown as `unknown`, since the
+/// media type of a `data:` URI is client-controlled and unchecked text.
+const KNOWN_MEDIA_TYPES: &[&str] = &[
+    "application/pdf",
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/gif",
+    "image/webp",
+    "image/tiff",
+    "image/bmp",
+    "image/heic",
+    "image/heif",
+    "image/avif",
+    "image/svg+xml",
+    "text/plain",
+    "text/html",
+    "application/msword",
+    "application/vnd.ms-excel",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/epub+zip",
+];
+
+/// A media type fit for a `Debug`: the known type it names (matched without
+/// regard to case), else `unknown`. Never the client's own text.
+#[must_use]
+pub fn shown_media_type(media_type: &str) -> &'static str {
+    KNOWN_MEDIA_TYPES
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(media_type.trim()))
+        .copied()
+        .unwrap_or("unknown")
+}
+
+/// Never prints the payload, nor a media type it does not know.
 impl fmt::Debug for InlineDocument<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InlineDocument")
-            .field("media_type", &self.media_type)
+            .field("media_type", &shown_media_type(self.media_type))
             .field("bytes", &format_args!("<{} bytes>", self.decoded_len()))
             .finish()
     }
@@ -312,8 +349,8 @@ impl OcrDocument {
     }
 }
 
-/// Never prints the URL or the bytes: kind, inline or remote, media type and
-/// decoded size only (ADR 027, D13).
+/// Never prints the URL or the bytes: kind, inline or remote, media type (a
+/// known one, else `unknown`) and decoded size only (ADR 027, D13).
 impl fmt::Debug for OcrDocument {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut s = f.debug_struct("OcrDocument");
@@ -323,7 +360,7 @@ impl fmt::Debug for OcrDocument {
                 match source.inline() {
                     Some(inline) => s
                         .field("source", &"data")
-                        .field("media_type", &inline.media_type)
+                        .field("media_type", &shown_media_type(inline.media_type))
                         .field("bytes", &format_args!("<{} bytes>", inline.decoded_len())),
                     None => s.field("source", &"remote"),
                 };
@@ -702,7 +739,9 @@ impl fmt::Debug for OcrPage {
 }
 
 /// The upstream's own accounting of the document (Mistral's `usage_info`).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// `Debug` shows the two counts only: an extra field is the upstream's own
+/// text and is passed through to the client, never printed.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct OcrUsageInfo {
     /// Pages the upstream processed.
     #[serde(default)]
@@ -713,6 +752,15 @@ pub struct OcrUsageInfo {
     /// Any other field the upstream reported.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+impl fmt::Debug for OcrUsageInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OcrUsageInfo")
+            .field("pages_processed", &self.pages_processed)
+            .field("doc_size_bytes", &self.doc_size_bytes)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The gateway's usage for an OCR call (ADR 003, ADR 027 D4 and D9).
@@ -1158,6 +1206,42 @@ mod tests {
         assert!(
             shown.contains("image/png") && shown.contains("bytes"),
             "{shown}"
+        );
+    }
+
+    #[test]
+    fn debug_names_known_media_types_only() {
+        let shown = |url: &str| {
+            let r = req(json!({ "model": "m", "document": { "document_url": url } }));
+            format!("{r:?} {:?}", r.inline().unwrap())
+        };
+        let private = shown("data:private note;base64,QQ==");
+        assert!(!private.contains("private note"), "{private}");
+        assert!(private.contains("unknown"), "{private}");
+        let odd = shown("data:application/x-secret-project-name;base64,QQ==");
+        assert!(!odd.contains("secret-project"), "{odd}");
+        let pdf = shown("data:Application/PDF;base64,QQ==");
+        assert!(pdf.contains("application/pdf"), "{pdf}");
+        assert_eq!(shown_media_type("image/PNG"), "image/png");
+        assert_eq!(shown_media_type("image/a b"), "unknown");
+    }
+
+    #[test]
+    fn usage_info_debug_shows_the_counts_only() {
+        let info: OcrUsageInfo = serde_json::from_value(json!({
+            "pages_processed": 2,
+            "doc_size_bytes": 10,
+            "note": "SECRET UPSTREAM NOTE"
+        }))
+        .unwrap();
+        let shown = format!("{info:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(!shown.contains("note"), "{shown}");
+        assert!(shown.contains("pages_processed: 2"), "{shown}");
+        // The response keeps the extra field.
+        assert_eq!(
+            serde_json::to_value(&info).unwrap()["note"],
+            "SECRET UPSTREAM NOTE"
         );
     }
 

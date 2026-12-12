@@ -39,9 +39,10 @@ use crate::aws::sigv4::{sign, RequestParts};
 use crate::aws::{region_after_label, region_from_env, CredentialSource, Credentials};
 use crate::http::with_cancel;
 use crate::key_check::KeyCheck;
-use crate::mapping::classify_error;
+
 use crate::ocr::{
-    document_code_refusal, exchange, ocr_upstream_call, safe_code, shape_error, Refusal,
+    classify_payload_error, document_code_refusal, exchange, ocr_upstream_call, safe_code,
+    shape_error, Refusal,
 };
 
 /// The one `upstream_id` a `textract` model may have: the
@@ -348,7 +349,7 @@ fn error_class(refusal: &Refusal) -> Option<String> {
 fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
     // Logs the upstream message, cut at URLs (an OCR call), as for every
     // provider; the class decides the outcome.
-    let by_status = classify_error(provider, refusal.status, refusal.retry_after, &refusal.body);
+    let by_status = classify_payload_error(provider, refusal);
     let Some(class) = error_class(refusal) else {
         return by_status;
     };

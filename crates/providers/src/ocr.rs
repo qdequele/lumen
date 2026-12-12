@@ -13,7 +13,11 @@
 //!   classifies (context length, content policy, a rejected key);
 //! - the upstream message logged for the operator is cut at the first URL
 //!   or `data:` URI ([`crate::mapping::DOCUMENT_URL_MARKERS`]), since it can
-//!   quote the document's (signed) URL or its bytes.
+//!   quote the document's (signed) URL or its bytes. The cloud document
+//!   services receive the document as a bare payload (base64 with no
+//!   `data:` prefix), which no marker finds in a quote: their error message
+//!   is not logged at all ([`classify_payload_error`]), only the provider,
+//!   the status and the vendor's error code.
 //!
 //! A native OCR provider (Mistral, the document services) wraps its whole
 //! upstream call in [`ocr_upstream_call`], which applies both, whatever
@@ -131,6 +135,37 @@ pub fn document_code_refusal(provider: &str, code: &str) -> ProviderError {
              size and pages"
         ),
     }
+}
+
+/// Classify an error answer of an upstream that receives the document as a
+/// bare payload (the cloud document services: base64 with no `data:`
+/// prefix, or raw bytes), by [`crate::mapping::classify_error_unlogged`].
+/// Its message is never logged, whatever its wording: a quoted run of the
+/// document's base64 carries no marker to cut at, and a short one passes
+/// [`crate::mapping::redact_secrets`]. The log line names the provider, the
+/// status and the vendor's error code (made safe by [`safe_code`]) only.
+pub(crate) fn classify_payload_error(provider: &str, refusal: &Refusal) -> ProviderError {
+    let code = serde_json::from_slice::<serde_json::Value>(&refusal.body)
+        .ok()
+        .and_then(|v| {
+            ["/error/code", "/error/status", "/__type", "/code"]
+                .iter()
+                .find_map(|ptr| v.pointer(ptr).and_then(serde_json::Value::as_str))
+                // AWS writes `namespace#Class`: keep the class.
+                .map(|code| safe_code(code.rsplit('#').next().unwrap_or(code)).to_owned())
+        });
+    tracing::warn!(
+        provider,
+        status = refusal.status,
+        upstream_error_code = code.as_deref().unwrap_or("none"),
+        "upstream returned an error (its message is not logged: it can quote the document)"
+    );
+    crate::mapping::classify_error_unlogged(
+        provider,
+        refusal.status,
+        refusal.retry_after,
+        &refusal.body,
+    )
 }
 
 /// A success answer: headers and the whole body.

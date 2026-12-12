@@ -23,7 +23,11 @@ All notable changes to LUMEN are documented here. The format is based on
   400, 413, 415 or 422 refuses the document: `400 LM-1001` naming the
   provider and status, with no retry and no fallback, logged at `warn` with
   the provider and status. Upstream messages are logged cut before any
-  `http(s)://` URL or `data:` URI. The document services name no model, so
+  `http(s)://` URL or `data:` URI; the document services' messages are not
+  logged at all (they can quote the document's bare base64), only the
+  provider, status and vendor error code. Debug output of an OCR request
+  names its media type only when it is a known one (`unknown` otherwise)
+  and never prints the upstream's extra usage fields. The document services name no model, so
   their answer's `model` is the gateway id of the model that served. An
   upstream success that carries no result (no `pages` from Mistral, nothing
   from a document service, no choice from a chat model) is a `502`, never an

@@ -38,9 +38,10 @@ use tokio_util::sync::CancellationToken;
 use crate::google::vertex::auth::{ServiceAccountKey, TokenSource};
 use crate::http::with_cancel;
 use crate::key_check::KeyCheck;
-use crate::mapping::classify_error;
+
 use crate::ocr::{
-    cut_text, document_code_refusal, exchange, ocr_upstream_call, shape_error, Refusal,
+    classify_payload_error, cut_text, document_code_refusal, exchange, ocr_upstream_call,
+    shape_error, Refusal,
 };
 
 /// What Document AI returns: the text, and per page its number, size and
@@ -411,7 +412,7 @@ fn proto_index(value: Option<&Value>) -> Result<u64, ProviderError> {
 /// refusal. Everything else by status.
 fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
     // Logs the upstream message, cut at URLs, as for every provider.
-    let by_status = classify_error(provider, refusal.status, refusal.retry_after, &refusal.body);
+    let by_status = classify_payload_error(provider, refusal);
     if refusal.status != 400 {
         return by_status;
     }

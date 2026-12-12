@@ -494,6 +494,20 @@ pub fn classify_error_cut(
             "upstream returned an error"
         );
     }
+    classify_error_unlogged(provider, status, retry_after, body)
+}
+
+/// [`classify_error`]'s classification, logging nothing: for a caller that
+/// must not log the upstream's message at all (an upstream that receives
+/// the document as a bare payload, whose error can quote it in a form no
+/// cut marker recognises) and logs what it can itself.
+#[must_use]
+pub fn classify_error_unlogged(
+    provider: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &[u8],
+) -> ProviderError {
     if needs_error_body(status) && !body.is_empty() {
         let text = String::from_utf8_lossy(body).to_ascii_lowercase();
         let matches = |codes: &[&str], phrases: &[&str]| {

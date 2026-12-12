@@ -228,7 +228,11 @@ async fn a_document_without_pages_is_one_page_of_its_text() {
 /// a page.
 #[tokio::test]
 async fn a_success_with_no_document_is_a_shape_error() {
-    for body in [json!({}), json!({ "document": {} }), json!({ "document": null })] {
+    for body in [
+        json!({}),
+        json!({ "document": {} }),
+        json!({ "document": null }),
+    ] {
         let mock = MockServer::start().await;
         mount_token(&mock).await;
         mount_process(&mock, ResponseTemplate::new(200).set_body_json(&body)).await;
@@ -236,7 +240,10 @@ async fn a_success_with_no_document_is_a_shape_error() {
             .ocr(pdf_request(None), CancellationToken::new())
             .await
             .expect_err("no document");
-        assert!(matches!(err, ProviderError::Translation(_)), "{body}: {err:?}");
+        assert!(
+            matches!(err, ProviderError::Translation(_)),
+            "{body}: {err:?}"
+        );
     }
     let mock = MockServer::start().await;
     mount_token(&mock).await;

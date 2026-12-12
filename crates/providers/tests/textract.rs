@@ -192,7 +192,10 @@ async fn a_success_with_no_result_is_a_shape_error() {
             .ocr(image_request(), CancellationToken::new())
             .await
             .expect_err("no result");
-        assert!(matches!(err, ProviderError::Translation(_)), "{body}: {err:?}");
+        assert!(
+            matches!(err, ProviderError::Translation(_)),
+            "{body}: {err:?}"
+        );
     }
 }
 

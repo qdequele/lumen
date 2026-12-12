@@ -103,9 +103,15 @@ async fn document_ai_errors_never_log_the_document_its_text_or_the_credentials()
     }
 
     let logs = common::logs::text(&buffer);
+    // The provider, status and vendor code are logged; the vendor's
+    // message, which can quote the document, is not.
     assert!(
-        logs.contains("Unreadable page"),
-        "the upstream message is still logged:\n{logs}"
+        logs.contains("INVALID_ARGUMENT"),
+        "code not logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("Unreadable page"),
+        "the upstream message is logged:\n{logs}"
     );
     assert!(!logs.contains("SIGNED-URL-SECRET"), "URL logged:\n{logs}");
     assert!(
