@@ -975,6 +975,19 @@ components:
         cost_per_image: { type: number, minimum: 0, description: "USD per generated image, for image models billed per image. Added to the token cost." }
         cost_per_minute: { type: number, minimum: 0, description: "USD per minute of audio, for speech-to-text models billed by duration. Added to the token cost." }
         cost_per_page: { type: number, minimum: 0, description: "USD per OCR'd page, for OCR models billed by page. Added to the token cost." }
+        ocr_prompt:
+          type: string
+          maxLength: 32768
+          description: >-
+            A chat-backed OCR model's prompt (an `ocr` model on a kind with a chat
+            route other than `mistral`), sent with each page image. Not blank, at
+            most 32 KiB (counted in bytes). Unset: a built-in faithful Markdown
+            transcription prompt. Operator config: never logged, never echoed in an
+            error; returned here as stored.
+        ocr_max_tokens:
+          type: integer
+          minimum: 1
+          description: "A chat-backed OCR model's output-token cap per page (default 8192). A page cut at it carries `truncated: true`."
         release_date: { type: string, format: date }
         disabled:
           type: boolean

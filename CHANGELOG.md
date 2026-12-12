@@ -22,6 +22,18 @@ All notable changes to LUMEN are documented here. The format is based on
   400, 413, 415 or 422 refuses the document: `400 LM-1001` naming the
   provider and status, with no retry and no fallback; the upstream message
   is logged cut before any URL or `data:` URI. See [OCR](docs/ocr.md).
+- **Chat-backed OCR** (ADR 027, D6, D7): on every kind with a chat route
+  but `mistral`, a model with `capabilities` including `ocr` serves
+  `POST /v1/ocr` through its chat call: the page image and the model's
+  prompt in one user message, temperature 0, the reply as the page's
+  Markdown (one surrounding code fence removed), billed by the upstream's
+  tokens. One image per request: a PDF is refused (`LM-1001`), and a remote
+  URL on `google`, `vertex_ai` and `bedrock` (`LM-2004`), before any upstream
+  call; such a fallback target is skipped. New per-model `ocr_prompt` (at
+  most 32 KiB, default a faithful Markdown transcription prompt; never
+  logged) and `ocr_max_tokens` (default 8192); a page cut at it carries
+  `truncated: true`. A model can list both `chat` and `ocr`. See
+  [OCR](docs/ocr.md#chat-backed-models).
 - `cost_per_page` on a model: USD per OCR'd page, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.

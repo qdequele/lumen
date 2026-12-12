@@ -736,12 +736,18 @@ Prices above are examples: check the vendor's pricing page before use.
 served by the kinds below. Declare the model with `capabilities = ["ocr"]` in
 the provider block you already have.
 
-| `kind` | Upstream call | Notes |
-|---|---|---|
-| `mistral` | `POST {base_url}/ocr` | Native: the request is forwarded as sent and every response field passed through. Takes PDFs and images, inline or by URL. Reports pages, not tokens: price it with `cost_per_page`. |
+| `kind` | Upstream call | Takes | Notes |
+|---|---|---|---|
+| `mistral` | `POST {base_url}/ocr` | PDFs and images, inline or by URL | Native: the request is forwarded as sent and every response field passed through. Reports pages, not tokens: price it with `cost_per_page`. |
+| `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image and the model's `ocr_prompt` in one user message, temperature 0, `ocr_max_tokens`. Billed by the tokens the upstream reports. |
+| `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
 
-A model that declares `ocr` on a kind with no implementation logs a warning
-at load and answers `400 LM-2002`.
+Chat-backed OCR takes one page image per request: a `document_url` (a PDF)
+is refused with `LM-1001` naming the model as image-only. See
+[OCR](ocr.md#chat-backed-models). A model that declares `ocr` on a kind with
+neither (`tei`, `jina`, `voyage`, `mixedbread`, `pinecone`, `nvidia`,
+`quiver`, `elevenlabs`, `typesafe`) logs a
+warning at load and answers `400 LM-2002`.
 
 ```toml
 [[providers.models]]            # under the `mistral` provider
@@ -750,6 +756,12 @@ upstream_id = "mistral-ocr-latest"
 capabilities = ["ocr"]
 modalities = ["image"]
 cost_per_page = 0.001
+
+[[providers.models]]            # under an `openai` provider
+id = "openai/gpt-4.1-mini"
+upstream_id = "gpt-4.1-mini"
+capabilities = ["chat", "ocr"]  # chat and OCR from one model
+modalities = ["text", "image"]
 ```
 
 ## pinecone

@@ -11,11 +11,16 @@ chat, embeddings, rerank, decisions, image generation and speech to text
 | `kind` | Models (examples) | Takes | Usage reported | Billed |
 |---|---|---|---|---|
 | `mistral` | `mistral-ocr-latest` | PDFs and images, inline or remote | pages | per page |
+| every other kind with chat (`openai`, `vllm`, `anthropic`, `ollama`, ...) | olmOCR, dots.ocr, DeepSeek-OCR, Qwen-VL, GPT, Claude | one image, inline or remote | tokens | per token |
+| `google`, `vertex_ai`, `bedrock` | Gemini, Claude on Bedrock | one image, inline only | tokens | per token |
 
 `mistral` is served natively: the request reaches Mistral as the client sent
 it (the model replaced by its upstream id), and every field Mistral returns
 reaches the client, so its newer options (`table_format`, `extract_header`,
-`document_annotation_format`, ...) work without a gateway release.
+`document_annotation_format`, ...) work without a gateway release. Every
+other kind with a chat route serves OCR through it: see
+[Chat-backed models](#chat-backed-models). The full list is in
+[Providers](providers.md#ocr-by-provider-kind).
 
 ## Configure a model
 
@@ -36,6 +41,78 @@ cost_per_page = 0.001
 The model then appears in `GET /v1/models` with `"capabilities": ["ocr"]`. A
 `mistral` provider block can hold chat, embedding, speech-to-text and OCR
 models side by side.
+
+## Chat-backed models
+
+A model whose `capabilities` include `ocr` on any kind with a chat route
+other than `mistral` is served through that chat route: a new OCR model is a
+config entry, not a gateway release. Each request makes one chat call with a
+single user message holding the page image (the `data:` URI or URL as sent)
+then the model's prompt, at temperature 0, not streamed. The reply is the
+page's `markdown`, with one code fence around the whole reply removed.
+
+```toml
+[[providers]]
+name = "vllm-ocr"
+kind = "vllm"
+base_url = "http://localhost:8000/v1"
+
+[[providers.models]]
+id = "vllm-ocr/olmocr"
+upstream_id = "allenai/olmOCR-2-7B-1025"
+capabilities = ["ocr"]
+modalities = ["image"]
+ocr_prompt = "Attached is one page of a document. Return its text as Markdown, in reading order. Return nothing else."
+ocr_max_tokens = 8000
+
+[[providers.models]]            # under the `openai` provider
+id = "openai/gpt-4.1-mini"
+upstream_id = "gpt-4.1-mini"
+capabilities = ["chat", "ocr"]  # one model, both routes
+modalities = ["text", "image"]
+cost_per_1m_input = 0.40
+cost_per_1m_output = 1.60
+```
+
+| Field | Default | Notes |
+|---|---|---|
+| `ocr_prompt` | a built-in prompt asking for a faithful GitHub-Flavored Markdown transcription, in reading order, with headings, lists and pipe tables, and nothing else | Not blank, at most 32 KiB. Operator config, never client-supplied: never logged and never echoed in an error (the admin config API returns it as stored, as it returns a virtual model's preset prompt). |
+| `ocr_max_tokens` | `8192` | At least 1. The output-token cap of one page. |
+
+Both are refused at load on a model that does not serve `ocr`, and on the
+`mistral` kind, whose OCR is native and sends no prompt.
+
+The built-in prompt suits general vision models (GPT, Claude, Gemini, Qwen-VL).
+A dedicated OCR model (olmOCR, dots.ocr, DeepSeek-OCR, PaddleOCR-VL,
+Nanonets-OCR, Chandra) is trained on its own prompt: copy it from the model
+card into `ocr_prompt`.
+
+What a chat-backed model takes and answers:
+
+- **One image per request.** A `document_url` (a PDF) is refused with `400
+  LM-1001` naming the model as image-only, before any upstream call: the
+  gateway does not rasterize PDFs. Send each page as an `image_url` document,
+  or use a model that takes PDFs (`mistral`).
+- **Remote URLs** go to the upstream when its chat API fetches them (OpenAI
+  and the compatible kinds, Anthropic). `google`, `vertex_ai` and `bedrock`
+  take inline images only: a remote URL is `400 LM-2004`, before any
+  upstream call.
+- **`truncated: true`** on the page when the reply stopped at
+  `ocr_max_tokens` (`finish_reason: "length"`). The field is absent
+  otherwise.
+- `pages`, `include_image_base64`, `image_limit`, `image_min_size` and the
+  Mistral-only fields are ignored. The answer has one page, index 0, with no
+  `images` and `dimensions: null`; `usage_info.doc_size_bytes` is the inline
+  image's size (`null` for a URL).
+- An empty reply is a page with empty `markdown`, not an error.
+- **Usage** is the upstream's token counts, so it is not marked estimated
+  when the upstream reports them. Cost is the token prices, plus
+  `cost_per_page` when set.
+
+As a fallback target, a chat-backed model that cannot take the request (a
+PDF, or a remote URL for an inline-only kind) is skipped before any upstream
+call, so a chain from `mistral/ocr` to a chat model serves images from either
+and PDFs from Mistral only.
 
 ## Request
 
@@ -156,18 +233,23 @@ and billed, upstream. A virtual model's fallback targets still run.
 | A body over `server.body_limit` | `413 LM-1002` |
 | Unknown model | `404 LM-2001` |
 | A model that does not serve `ocr` | `400 LM-2002` |
+| A `document_url` (a PDF) to a chat-backed model, which takes images only | `400 LM-1001` naming the model, before any upstream call |
 | A remote URL to a model whose upstream cannot fetch one | `400 LM-2004`, before any upstream call |
 | The upstream refuses the document: HTTP 400, 413, 415 or 422 | `400 LM-1001` naming the provider and the upstream status, not retried and no fallback |
 | Other upstream failures (401, 403, 404, 429, 5xx, a timeout) | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
 
 The gateway does not check the document's base64, file type or page count,
 and forwards Mistral's fields unread, so a 400, 413, 415 or 422 from the
-upstream is the request's fault, not the provider's: the answer is a client
+upstream (Mistral, or the chat call of a chat-backed model, whose only input
+from the client is the image) is the request's fault, not the provider's: the answer is a client
 error, the same document is not sent to a fallback target, and the circuit
 breaker is not touched. The upstream's own message is not returned (it can
 quote the document); the gateway logs it for the operator at `warn`, cut
 before the first URL or `data:` URI, so a signed document URL never reaches
 the logs.
 
-The document, its URL and the returned text are never logged and never
-written to `usage_log`.
+A chat-backed model's context-length and content-policy refusals keep their
+own codes (`LM-2012`, `LM-2013`), as on chat.
+
+The document, its URL, the returned text and a model's `ocr_prompt` are
+never logged and never written to `usage_log`.

@@ -368,6 +368,13 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 optional prices (USD), the source of cost counting and hard
 #                 budgets (cost_per_minute: per minute of audio, speech to text;
 #                 cost_per_page: per OCR'd page)
+#   ocr_prompt / ocr_max_tokens
+#                 an "ocr" model on a kind served through its chat route
+#                 (every kind with chat but mistral): the prompt sent with
+#                 each page image (not blank, at most 32 KiB; default: a
+#                 faithful Markdown transcription) and the output-token cap
+#                 per page (at least 1, default 8192). Refused on a model
+#                 without "ocr" and on the mistral kind (native OCR).
 #   cost_per_1m_cached_input / cost_per_1m_cache_write
 #                 optional prices (USD) for the part of a chat call's input
 #                 that the provider read from, or wrote to, its prompt cache.
@@ -712,6 +719,33 @@ capabilities = ["rerank"]
 # capabilities = ["ocr"]
 # modalities = ["image"]
 # cost_per_page = 0.001
+#
+# Every other kind with chat serves an "ocr" model through its chat route:
+# one page image per request (a PDF is refused: send its pages as images),
+# sent with the model's `ocr_prompt` at temperature 0, billed by the tokens
+# the upstream reports. A dedicated OCR model needs the prompt of its model
+# card; a general vision model can keep the built-in one.
+#
+# [[providers]]                   # olmOCR served by vLLM
+# name = "vllm-ocr"
+# kind = "vllm"
+# base_url = "http://localhost:8000/v1"
+#
+# [[providers.models]]
+# id = "vllm-ocr/olmocr"
+# upstream_id = "allenai/olmOCR-2-7B-1025"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# ocr_prompt = "Attached is one page of a document. Return its text as Markdown, in reading order, with tables as HTML. Return nothing else."
+# ocr_max_tokens = 8000
+#
+# [[providers.models]]            # under the `openai` provider
+# id = "openai/gpt-4.1-mini-ocr"
+# upstream_id = "gpt-4.1-mini"
+# capabilities = ["chat", "ocr"]
+# modalities = ["text", "image"]
+# cost_per_1m_input = 0.40
+# cost_per_1m_output = 1.60
 
 # Pinecone: hosted reranking. Auth is the `Api-Key` header (not a bearer token).
 # Pinecone reports real usage (rerank_units), carried through as search_units.
