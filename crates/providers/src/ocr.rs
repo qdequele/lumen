@@ -16,12 +16,23 @@
 //!   quote the document's (signed) URL or its bytes.
 //!
 //! A provider wraps its whole upstream call in [`ocr_upstream_call`], which
-//! applies both, whatever transport or chat provider it goes through.
+//! applies both, whatever transport or chat provider it goes through. A
+//! vendor that names a refused document by its own error code rather than
+//! by the status alone (Textract, Document AI, a failed Azure analysis) maps
+//! it with [`document_code_refusal`], the same client fault naming the code.
+//!
+//! The cloud document services (Azure Document Intelligence, Textract,
+//! Document AI) also share [`exchange`] (one request, the answer's status,
+//! headers and body, the error body bounded) and [`cut_text`] (pages cut out
+//! of one text by code point offsets, in one pass).
 
+use bytes::Bytes;
 use lumen_core::ProviderError;
 use std::future::Future;
+use std::time::Duration;
 
-use crate::mapping::{with_error_detail_cuts, DOCUMENT_URL_MARKERS};
+use crate::http::{error_body_prefix, map_transport};
+use crate::mapping::{parse_retry_after, with_error_detail_cuts, DOCUMENT_URL_MARKERS};
 
 /// Upstream statuses that, on an OCR call, refuse the document itself (ADR
 /// 027, D15).
@@ -59,6 +70,160 @@ where
     with_error_detail_cuts(DOCUMENT_URL_MARKERS, fut)
         .await
         .map_err(document_refusal)
+}
+
+/// Longest vendor error code named in a client error or a log line.
+const MAX_CODE_CHARS: usize = 64;
+
+/// A vendor error code fit to name in an error or a log: an identifier
+/// (letters, digits, `_`, `.`, `-`) of at most [`MAX_CODE_CHARS`]
+/// characters, else `unknown`. Never a message, which can quote the
+/// document.
+#[must_use]
+pub fn safe_code(code: &str) -> &str {
+    let ok = !code.is_empty()
+        && code.len() <= MAX_CODE_CHARS
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    if ok {
+        code
+    } else {
+        "unknown"
+    }
+}
+
+/// D15 for a vendor that names the refusal by its own error code: the same
+/// client fault as [`document_refusal`] (400 `LM-1001`), naming the provider
+/// and the code (made safe by [`safe_code`]), never the upstream's message.
+#[must_use]
+pub fn document_code_refusal(provider: &str, code: &str) -> ProviderError {
+    ProviderError::UnsupportedInput {
+        provider: provider.to_owned(),
+        reason: format!(
+            "the document it was sent (upstream error {}): check the document's format, \
+             size and pages",
+            safe_code(code)
+        ),
+    }
+}
+
+/// A success answer: headers and the whole body.
+pub(crate) struct Answer {
+    /// The response headers.
+    pub headers: reqwest::header::HeaderMap,
+    /// The body.
+    pub body: Bytes,
+}
+
+/// An error answer: status, `Retry-After` and the bounded error body (see
+/// [`crate::http::error_body_prefix`]).
+pub(crate) struct Refusal {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `Retry-After` delta, if any.
+    pub retry_after: Option<Duration>,
+    /// At most 16 KiB of the error body.
+    pub body: Vec<u8>,
+}
+
+/// Send one request and read its answer: the whole body on a 2xx, the
+/// bounded error body otherwise. Transport failures map as everywhere else
+/// (never with the URL). Cancellation is the caller's (the whole call runs
+/// inside [`crate::http::with_cancel`]).
+pub(crate) async fn exchange(
+    builder: reqwest::RequestBuilder,
+    provider: &str,
+) -> Result<Result<Answer, Refusal>, ProviderError> {
+    let response = builder
+        .send()
+        .await
+        .map_err(|e| map_transport(provider, &e))?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    if status.is_success() {
+        let body = response
+            .bytes()
+            .await
+            .map_err(|e| map_transport(provider, &e))?;
+        return Ok(Ok(Answer { headers, body }));
+    }
+    let retry_after = parse_retry_after(&headers);
+    let body = error_body_prefix(response).await;
+    Ok(Err(Refusal {
+        status: status.as_u16(),
+        retry_after,
+        body,
+    }))
+}
+
+/// A response body that does not have the expected shape: a translation
+/// error naming the vendor and the error position, never the content (it is
+/// the document's text).
+pub(crate) fn shape_error(what: &str, e: &serde_json::Error) -> ProviderError {
+    ProviderError::Translation(format!(
+        "{what} response does not have the expected shape ({:?} error at line {} column {})",
+        e.classify(),
+        e.line(),
+        e.column()
+    ))
+}
+
+/// Cut `text` into one string per page, each the concatenation of its
+/// `[start, end)` ranges given in Unicode code points (a page with no range
+/// is empty). Offsets past the end are clamped to it and an inverted range
+/// is empty, so a vendor's bad offset never panics. The code point to byte
+/// conversion is ONE pass over `text` for every page together, after
+/// sorting the distinct boundaries (no rescan per page or per range).
+#[must_use]
+pub fn cut_text(text: &str, pages: &[Vec<(u64, u64)>]) -> Vec<String> {
+    let mut bounds: Vec<u64> = pages
+        .iter()
+        .flatten()
+        .flat_map(|&(start, end)| [start, end])
+        .collect();
+    bounds.sort_unstable();
+    bounds.dedup();
+    // Byte offset of each boundary, in `bounds` order.
+    let mut bytes = Vec::with_capacity(bounds.len());
+    let mut starts = text
+        .char_indices()
+        .map(|(at, _)| at)
+        .chain(std::iter::once(text.len()));
+    let mut point: u64 = 0;
+    let mut current = starts.next();
+    for &bound in &bounds {
+        while point < bound {
+            match current {
+                Some(_) => {
+                    current = starts.next();
+                    point += 1;
+                }
+                None => break,
+            }
+        }
+        bytes.push(current.unwrap_or(text.len()));
+    }
+    let byte_of = |point: u64| {
+        bounds
+            .binary_search(&point)
+            .ok()
+            .and_then(|i| bytes.get(i).copied())
+            .unwrap_or(text.len())
+    };
+    pages
+        .iter()
+        .map(|ranges| {
+            let mut out = String::new();
+            for &(start, end) in ranges {
+                let (from, to) = (byte_of(start), byte_of(end));
+                if from < to {
+                    out.push_str(text.get(from..to).unwrap_or_default());
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -117,5 +282,41 @@ mod tests {
             let mapped = document_refusal(original.clone());
             assert_eq!(format!("{mapped:?}"), format!("{original:?}"));
         }
+    }
+
+    #[test]
+    fn a_vendor_code_names_the_refusal_and_only_a_safe_one() {
+        let mapped = document_code_refusal("p", "UnsupportedDocumentException");
+        assert!(mapped.to_string().contains("UnsupportedDocumentException"));
+        let client = lumen_core::GatewayError::from_provider("p", mapped);
+        assert_eq!(client.code(), "LM-1001");
+        let quoted = document_code_refusal("p", "secret page text: hello");
+        assert!(!quoted.to_string().contains("secret"), "{quoted}");
+        assert_eq!(safe_code(&"A".repeat(65)), "unknown");
+    }
+
+    #[test]
+    fn pages_are_cut_by_code_points_not_bytes() {
+        // Accents, an emoji (two UTF-16 units, four bytes) and CJK.
+        let text = "Caf\u{e9} \u{1F600}\n\u{65e5}\u{672c}\u{8a9e}|fin";
+        let pages = cut_text(
+            text,
+            &[vec![(0, 6)], vec![(7, 10)], vec![(11, 14), (6, 7)], vec![]],
+        );
+        assert_eq!(pages[0], "Caf\u{e9} \u{1F600}");
+        assert_eq!(pages[1], "\u{65e5}\u{672c}\u{8a9e}");
+        assert_eq!(pages[2], "fin\n");
+        assert_eq!(pages[3], "");
+    }
+
+    #[test]
+    fn out_of_range_and_inverted_ranges_are_clamped_never_panic() {
+        let text = "\u{e9}t\u{e9}";
+        let pages = cut_text(text, &[vec![(1, 99)], vec![(50, 60)], vec![(2, 1)]]);
+        assert_eq!(
+            pages,
+            vec!["t\u{e9}".to_owned(), String::new(), String::new()]
+        );
+        assert_eq!(cut_text("", &[vec![(0, 3)]]), vec![String::new()]);
     }
 }

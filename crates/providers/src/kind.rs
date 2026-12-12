@@ -38,6 +38,10 @@ pub enum ProviderKind {
     /// ElevenLabs speech to text (Scribe models, `/v1/speech-to-text`);
     /// `xi-api-key` auth (ADR 026).
     Elevenlabs,
+    /// Azure AI Document Intelligence OCR (`:analyze`, then polling);
+    /// `base_url` (the resource endpoint) required, `Ocp-Apim-Subscription-Key`
+    /// auth (ADR 027).
+    AzureDocumentIntelligence,
     /// AWS Bedrock via the Converse API (SigV4 auth, per-region endpoint).
     Bedrock,
     /// TypeSafe typed decisions (Jev) via `/v1/systemone`; bearer
@@ -84,6 +88,7 @@ impl ProviderKind {
             ProviderKind::Nvidia => "nvidia",
             ProviderKind::Quiver => "quiver",
             ProviderKind::Elevenlabs => "elevenlabs",
+            ProviderKind::AzureDocumentIntelligence => "azure_document_intelligence",
             ProviderKind::Bedrock => "bedrock",
             ProviderKind::Typesafe => "typesafe",
             ProviderKind::Groq => "groq",
@@ -102,8 +107,10 @@ impl ProviderKind {
 
     /// Whether a team may bring its own key for this kind (BYOK): kinds that
     /// take a plain API key on the vendor's own URL (Google is the Gemini
-    /// API and its `x-goog-api-key`). Cloud-credential kinds (Azure, Bedrock,
-    /// Vertex), self-hosted and keyless kinds are not.
+    /// API and its `x-goog-api-key`). Cloud-credential kinds (Azure, Azure
+    /// Document Intelligence, Bedrock, Vertex), whose key is tied to the
+    /// operator's own resource or account, self-hosted and keyless kinds are
+    /// not.
     #[must_use]
     pub const fn byok_eligible(self) -> bool {
         matches!(
@@ -125,6 +132,27 @@ impl ProviderKind {
                 | ProviderKind::Google
                 | ProviderKind::Quiver
                 | ProviderKind::Elevenlabs
+        )
+    }
+
+    /// Whether this kind has a native OCR route (ADR 027): Mistral and the
+    /// document services. Its OCR models send no prompt, unlike a chat-backed
+    /// OCR model (`ocr_prompt`, `ocr_max_tokens`).
+    #[must_use]
+    pub const fn serves_ocr_natively(self) -> bool {
+        matches!(
+            self,
+            ProviderKind::Mistral | ProviderKind::AzureDocumentIntelligence
+        )
+    }
+
+    /// Whether this kind honours the provider's `api_version` (the Azure
+    /// kinds); every other kind would ignore it.
+    #[must_use]
+    pub const fn takes_api_version(self) -> bool {
+        matches!(
+            self,
+            ProviderKind::Azure | ProviderKind::AzureDocumentIntelligence
         )
     }
 
@@ -256,6 +284,7 @@ mod tests {
         }
         for kind in [
             ProviderKind::Azure,
+            ProviderKind::AzureDocumentIntelligence,
             ProviderKind::Bedrock,
             ProviderKind::VertexAi,
             ProviderKind::Ollama,
@@ -316,5 +345,17 @@ mod tests {
         assert_eq!(ProviderKind::Azure.default_base_url(), None);
         assert!(ProviderKind::Azure.requires_api_key());
         assert_eq!(ProviderKind::Azure.as_str(), "azure");
+    }
+
+    #[test]
+    fn azure_document_intelligence_is_a_keyed_kind_with_its_own_endpoint() {
+        let kind = ProviderKind::AzureDocumentIntelligence;
+        assert_eq!(kind.as_str(), "azure_document_intelligence");
+        assert!(!kind.is_openai_compatible());
+        assert_eq!(kind.default_base_url(), None);
+        assert!(kind.requires_api_key());
+        let parsed: ProviderKind =
+            serde_json::from_value(serde_json::json!("azure_document_intelligence")).unwrap();
+        assert_eq!(parsed, kind);
     }
 }

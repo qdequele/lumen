@@ -13,6 +13,7 @@
 pub mod anthropic;
 pub mod aws;
 pub mod azure;
+pub mod azure_document_intelligence;
 pub mod batch;
 pub mod bedrock;
 pub mod chat;
@@ -47,6 +48,7 @@ pub mod voyage;
 
 pub use anthropic::AnthropicProvider;
 pub use azure::AzureProvider;
+pub use azure_document_intelligence::AzureDocumentIntelligenceProvider;
 pub use batch::embed_batched;
 pub use bedrock::BedrockProvider;
 pub use cloudflare::CloudflareRerankProvider;

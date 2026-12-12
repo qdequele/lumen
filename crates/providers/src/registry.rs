@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::AnthropicProvider;
 use crate::azure::AzureProvider;
+use crate::azure_document_intelligence::AzureDocumentIntelligenceProvider;
 use crate::bedrock::{self, BedrockProvider};
 use crate::cloudflare::CloudflareRerankProvider;
 use crate::cohere::CohereProvider;
@@ -1051,14 +1052,16 @@ fn build_providers(
         })
     };
 
-    // `api_version` is an Azure-only knob. The server config rejects it on
-    // other kinds at boot; this warning covers callers that build specs
-    // directly (mirrors `warn_unsupported` for capabilities).
-    if spec.api_version.is_some() && spec.kind != ProviderKind::Azure {
+    // `api_version` is an Azure-only knob (`azure` and
+    // `azure_document_intelligence`). The server config rejects it on other
+    // kinds at boot; this warning covers callers that build specs directly
+    // (mirrors `warn_unsupported` for capabilities).
+    if spec.api_version.is_some() && !spec.kind.takes_api_version() {
         tracing::warn!(
             provider = %spec.name,
             kind = %spec.kind.as_str(),
-            "api_version is only honored by kind 'azure'; ignoring it"
+            "api_version is only honored by kinds 'azure' and \
+             'azure_document_intelligence'; ignoring it"
         );
     }
 
@@ -1273,6 +1276,27 @@ fn build_providers(
                 image: None,
                 transcribe: Some(transcribe),
                 ocr: None,
+            })
+        }
+        // Azure AI Document Intelligence: OCR only (ADR 027, D8). The
+        // resource endpoint is operator-specific, so `base_url` is required.
+        ProviderKind::AzureDocumentIntelligence => {
+            let base_url = require_base_url()?;
+            let ocr: Arc<dyn OcrProvider> = Arc::new(AzureDocumentIntelligenceProvider::new(
+                client.clone(),
+                spec.name.clone(),
+                &base_url,
+                spec.api_version.clone(),
+                spec.api_key.clone(),
+            ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
             })
         }
         ProviderKind::Mixedbread => {
@@ -2826,6 +2850,46 @@ mod tests {
             assert!(reg.embedding_route("rr").is_none(), "{kind:?} no embed");
             assert!(reg.chat_route("rr").is_none(), "{kind:?} no chat");
         }
+    }
+
+    #[test]
+    fn azure_document_intelligence_serves_ocr_only_and_needs_its_endpoint() {
+        let reg = Registry::build(
+            vec![spec(
+                ProviderKind::AzureDocumentIntelligence,
+                "adi",
+                Some("https://res.cognitiveservices.azure.com"),
+                vec![
+                    ModelSpec {
+                        upstream_id: "prebuilt-read".to_owned(),
+                        ..model("adi/read", &[Capability::Ocr])
+                    },
+                    model("adi/chat", &[Capability::Chat, Capability::Ocr]),
+                ],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .expect("builds");
+        let route = reg.ocr_route("adi/read").expect("ocr route");
+        assert_eq!(route.upstream_id, "prebuilt-read");
+        assert!(route.chat_ocr.is_none(), "native, never chat-backed");
+        assert_eq!(route.provider.ocr_provider_name(), "adi");
+        // Another capability only warns, as on every kind without it.
+        assert!(reg.chat_route("adi/chat").is_none());
+        assert!(reg.ocr_route("adi/chat").is_some());
+
+        let missing = Registry::build(
+            vec![spec(
+                ProviderKind::AzureDocumentIntelligence,
+                "adi",
+                None,
+                vec![model("adi/read", &[Capability::Ocr])],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        );
+        assert!(matches!(missing, Err(RegistryError::MissingBaseUrl { .. })));
     }
 
     #[test]

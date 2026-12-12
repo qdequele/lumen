@@ -280,6 +280,29 @@ async fn azure_probes_models_with_api_key_header_and_api_version() {
 }
 
 #[tokio::test]
+async fn azure_document_intelligence_probes_its_model_list_with_its_key_header() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/documentintelligence/documentModels"))
+        .and(query_param("api-version", "2024-11-30"))
+        .and(header("Ocp-Apim-Subscription-Key", KEY))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut spec = spec(
+        ProviderKind::AzureDocumentIntelligence,
+        Some(format!("{}/", mock.uri())),
+        Some(KEY),
+    );
+    spec.models[0].capabilities = vec![Capability::Ocr];
+    let outcome = check(spec).await;
+    assert_eq!(outcome.key_valid, Some(false));
+    assert_no_secret(&outcome);
+}
+
+#[tokio::test]
 async fn pinecone_probes_list_indexes_with_api_key_header() {
     let mock = MockServer::start().await;
     Mock::given(method("GET"))

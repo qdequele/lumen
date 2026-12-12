@@ -489,6 +489,21 @@ impl HttpProber {
                     Auth::Header("api-key", &[]),
                 ))
             }
+            // Listing the resource's models is free and authenticated.
+            ProviderKind::AzureDocumentIntelligence => {
+                let version = self
+                    .api_version
+                    .as_deref()
+                    .unwrap_or(crate::azure_document_intelligence::DEFAULT_API_VERSION);
+                Some(get(
+                    format!(
+                        "{}/documentintelligence/documentModels?api-version={}",
+                        base(""),
+                        crate::azure::percent_encode(version)
+                    ),
+                    Auth::Header(crate::azure_document_intelligence::API_KEY_HEADER, &[]),
+                ))
+            }
             ProviderKind::Pinecone => Some(get(
                 format!("{}/indexes", base(crate::pinecone::DEFAULT_BASE_URL)),
                 Auth::Header(

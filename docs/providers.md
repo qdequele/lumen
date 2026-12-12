@@ -730,6 +730,42 @@ cost_per_minute = 0.000667
 
 Prices above are examples: check the vendor's pricing page before use.
 
+## azure_document_intelligence
+
+- **kind**: `azure_document_intelligence` · **capabilities**: ocr only
+  (Azure AI Document Intelligence). See [OCR](ocr.md#document-services).
+- **Auth**: `api_key_env` (e.g. `AZURE_DOCUMENT_INTELLIGENCE_KEY`), sent as
+  the `Ocp-Apim-Subscription-Key` header. Team keys (BYOK) are not accepted:
+  the key belongs to the operator's own Azure resource, like `azure`.
+- **base_url**: **required**, the resource endpoint
+  (`https://<resource>.cognitiveservices.azure.com`).
+- **api_version**: optional, default `2024-11-30`.
+- **upstream_id**: the Azure model id, `prebuilt-read` (plain text) or
+  `prebuilt-layout` (Markdown, asked with `outputContentFormat=markdown`).
+- **Call**: `POST {base_url}/documentintelligence/documentModels/{model}:analyze?api-version=...&stringIndexType=unicodeCodePoint`
+  (plus `pages` as 1-based ranges), body `{"base64Source": ...}` or
+  `{"urlSource": ...}`; then `GET` on the `Operation-Location` Azure answers
+  with, every `Retry-After` seconds (2 s without one, clamped to 1 to 10 s),
+  until `succeeded`. The key is sent there only when that URL has the
+  endpoint's scheme, host and port.
+- **Usage**: pages (the pages returned); tokens estimated.
+- **Key check**: `GET {base_url}/documentintelligence/documentModels`.
+
+```toml
+[[providers]]
+name = "azure-di"
+kind = "azure_document_intelligence"
+base_url = "https://myres.cognitiveservices.azure.com"
+api_key_env = "AZURE_DOCUMENT_INTELLIGENCE_KEY"
+
+[[providers.models]]
+id = "azure-di/read"
+upstream_id = "prebuilt-read"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
 ## OCR by provider kind
 
 `POST /v1/ocr` ([OCR](ocr.md), [ADR 027](adr/027-ocr-capability.md)) is
@@ -741,6 +777,7 @@ the provider block you already have.
 | `mistral` | `POST {base_url}/ocr` | PDFs and images, inline or by URL | Native: the request is forwarded as sent and every response field passed through. Reports pages, not tokens: price it with `cost_per_page`. |
 | `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image and the model's `ocr_prompt` in one user message, temperature 0, `ocr_max_tokens`. Billed by the tokens the upstream reports. |
 | `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
+| `azure_document_intelligence` | `POST {base_url}/documentintelligence/documentModels/{model}:analyze`, then polling | PDFs, Office files and images, inline or by URL | OCR only, see [azure_document_intelligence](#azure_document_intelligence). Reports pages: price it with `cost_per_page`. |
 
 Chat-backed OCR takes one page image per request: a `document_url` (a PDF)
 is refused with `LM-1001` naming the model as image-only. See
@@ -1096,8 +1133,9 @@ capabilities = ["decisions"]
   string, which wins over LUMEN's pinned built-in default (see the `azure`
   module doc comment for the exact value). Any query parameters on `base_url`
   other than `api-version` are ignored when building request URLs.
-  `api_version` is azure-only: setting it on any other kind is rejected at
-  boot.
+  `api_version` is for the Azure kinds only (`azure`,
+  `azure_document_intelligence`): setting it on any other kind is rejected
+  at boot.
 - **Deployment routing**: Azure routes by URL path
   (`/openai/deployments/{deployment}/...`), not by the `model` field in the
   body. Set each model's `upstream_id` to the **Azure deployment name** - the

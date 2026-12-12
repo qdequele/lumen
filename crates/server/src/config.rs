@@ -991,9 +991,10 @@ impl From<LogFormatConfig> for LogFormat {
 }
 
 /// `ocr_prompt` and `ocr_max_tokens` (ADR 027, D6, D7): only on a model
-/// serving `ocr` on a kind served through its chat route (not `mistral`,
-/// whose OCR is native), the prompt not blank and at most 32 KiB, the cap
-/// at least 1. No message quotes the prompt.
+/// serving `ocr` on a kind served through its chat route (not a kind whose
+/// OCR is native: `mistral` and the document services), the prompt not
+/// blank and at most 32 KiB, the cap at least 1. No message quotes the
+/// prompt.
 fn validate_ocr_fields(
     provider: &ProviderConfig,
     model: &ModelConfig,
@@ -1010,11 +1011,12 @@ fn validate_ocr_fields(
             model.id
         )));
     }
-    if provider.kind == ProviderKind::Mistral {
+    if provider.kind.serves_ocr_natively() {
         return Err(err(format!(
-            "model '{}': {field} is for a chat-backed OCR model; kind 'mistral' serves OCR \
+            "model '{}': {field} is for a chat-backed OCR model; kind '{}' serves OCR \
              natively and sends no prompt",
-            model.id
+            model.id,
+            provider.kind.as_str()
         )));
     }
     if let Some(problem) = model.ocr_prompt.as_ref().and_then(OcrPrompt::problem) {
@@ -1033,7 +1035,7 @@ fn validate_ocr_fields(
 /// `api_version` must be non-blank, carry no leading/trailing whitespace
 /// (a padded value would be percent-encoded verbatim into the request URL
 /// and fail upstream with an Azure 4xx only at request time), and only
-/// appear on the `azure` kind (issue #65) - every other kind would silently
+/// appear on the Azure kinds (issue #65) - every other kind would silently
 /// ignore it, so a boot-time error beats a misconfigured provider
 /// discovered at request time.
 fn validate_provider_knobs(
@@ -1067,10 +1069,10 @@ fn validate_provider_knobs(
                 provider.name
             )));
         }
-        if provider.kind != ProviderKind::Azure {
+        if !provider.kind.takes_api_version() {
             return Err(err(format!(
-                "provider '{}': api_version is only supported by kind 'azure' \
-                 (kind '{}' would ignore it)",
+                "provider '{}': api_version is only supported by kinds 'azure' and \
+                 'azure_document_intelligence' (kind '{}' would ignore it)",
                 provider.name,
                 provider.kind.as_str()
             )));
@@ -3941,6 +3943,37 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("api_version"), "{msg}");
         assert!(msg.contains("azure"), "{msg}");
+    }
+
+    #[test]
+    fn azure_document_intelligence_takes_api_version_and_refuses_an_ocr_prompt() {
+        let toml = r#"
+            [[providers]]
+            name = "adi"
+            kind = "azure_document_intelligence"
+            base_url = "https://res.cognitiveservices.azure.com"
+            api_version = "2024-11-30"
+            [[providers.models]]
+            id = "adi/read"
+            upstream_id = "prebuilt-read"
+            capabilities = ["ocr"]
+            cost_per_page = 0.0015
+        "#;
+        let cfg = load_str(toml).expect("loads");
+        let specs = cfg.provider_specs();
+        assert_eq!(
+            specs[0].kind,
+            lumen_providers::ProviderKind::AzureDocumentIntelligence
+        );
+        assert_eq!(specs[0].api_version.as_deref(), Some("2024-11-30"));
+
+        let with_prompt = toml.replace(
+            "cost_per_page = 0.0015",
+            "cost_per_page = 0.0015\n            ocr_prompt = \"read it\"",
+        );
+        let msg = load_str(&with_prompt).unwrap_err().to_string();
+        assert!(msg.contains("azure_document_intelligence"), "{msg}");
+        assert!(msg.contains("natively"), "{msg}");
     }
 
     #[test]

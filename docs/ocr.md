@@ -13,14 +13,16 @@ chat, embeddings, rerank, decisions, image generation and speech to text
 | `mistral` | `mistral-ocr-latest` | PDFs and images, inline or remote | pages | per page |
 | every other kind with chat (`openai`, `vllm`, `anthropic`, `ollama`, ...) | olmOCR, dots.ocr, DeepSeek-OCR, Qwen-VL, GPT, Claude | one image, inline or remote | tokens | per token |
 | `google`, `vertex_ai`, `bedrock` | Gemini, Claude on Bedrock | one image, inline only | tokens | per token |
+| `azure_document_intelligence` | `prebuilt-read`, `prebuilt-layout` | PDFs and images, inline or remote | pages | per page |
 
 `mistral` is served natively: the request reaches Mistral as the client sent
 it (the model replaced by its upstream id), and every field Mistral returns
 reaches the client, so its newer options (`table_format`, `extract_header`,
 `document_annotation_format`, ...) work without a gateway release. Every
 other kind with a chat route serves OCR through it: see
-[Chat-backed models](#chat-backed-models). The full list is in
-[Providers](providers.md#ocr-by-provider-kind).
+[Chat-backed models](#chat-backed-models). The cloud document services
+serve OCR only: see [Document services](#document-services). The full list
+is in [Providers](providers.md#ocr-by-provider-kind).
 
 ## Configure a model
 
@@ -80,7 +82,8 @@ cost_per_1m_output = 1.60
 | `ocr_max_tokens` | `8192` | At least 1. The output-token cap of one page. |
 
 Both are refused at load on a model that does not serve `ocr`, and on the
-`mistral` kind, whose OCR is native and sends no prompt.
+kinds whose OCR is native and sends no prompt (`mistral` and the
+[document services](#document-services)).
 
 The built-in prompt suits general vision models (GPT, Claude, Gemini, Qwen-VL).
 A dedicated OCR model (olmOCR, dots.ocr, DeepSeek-OCR, PaddleOCR-VL,
@@ -113,6 +116,65 @@ As a fallback target, a chat-backed model that cannot take the request (a
 PDF, or a remote URL for an inline-only kind) is skipped before any upstream
 call, so a chain from `mistral/ocr` to a chat model serves images from either
 and PDFs from Mistral only.
+
+## Document services
+
+The cloud document services have their own kind and serve `ocr` only.
+They return the text the service gives: plain text lines in reading order
+(a newline between lines), or Markdown where the service writes it. There
+are no `images`, and `dimensions` carries the service's page size when it
+gives one (`width`, `height`, `unit`). `pages`, `include_image_base64`,
+`image_limit`, `image_min_size` and the Mistral-only fields are dropped,
+except `pages` where the service can select pages (below). They report pages,
+not tokens: price them with `cost_per_page`; the tokens are estimated.
+
+| `kind` | Takes | Returns | Limits per call |
+|---|---|---|---|
+| `azure_document_intelligence` | PDFs, Office files and images, inline or by URL (Azure fetches it) | `prebuilt-read`: plain text lines. `prebuilt-layout`: Markdown (headings, tables) | 500 MB and 2 000 pages on the paid tier (4 MB and 2 pages on the free tier) |
+
+A document the service refuses (its type, its size, its page count, a URL
+it cannot read) is `400 LM-1001` naming the provider and the service's
+status or error code, never its message.
+
+### Azure Document Intelligence
+
+`kind = "azure_document_intelligence"`. `base_url` is the resource endpoint
+(required), the key goes in the `Ocp-Apim-Subscription-Key` header, and
+`api_version` defaults to `2024-11-30`. A model's `upstream_id` is the Azure
+model id: `prebuilt-read` (text) or `prebuilt-layout` (Markdown).
+
+```toml
+[[providers]]
+name = "azure-di"
+kind = "azure_document_intelligence"
+base_url = "https://myres.cognitiveservices.azure.com"
+api_key_env = "AZURE_DOCUMENT_INTELLIGENCE_KEY"
+
+[[providers.models]]
+id = "azure-di/read"
+upstream_id = "prebuilt-read"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+
+[[providers.models]]
+id = "azure-di/layout"
+upstream_id = "prebuilt-layout"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.01
+```
+
+The gateway submits the document (`:analyze`, the inline base64 as
+`base64Source` or the URL as `urlSource`, `pages` as Azure's 1-based ranges),
+then polls the operation Azure names, waiting its `Retry-After` (2 s without
+one, at least 1 s and at most 10 s) until the result. The poll has no
+deadline of its own: the attempt's timeout (at least 270 s) or the client's
+disconnection ends it. The key is sent to the operation's URL only when it
+is on the configured endpoint (same scheme, host and port). Each page's text
+is cut from the result's `content` by the page's spans. A `failed` analysis
+whose error code names the content (`InvalidContent`, `UnsupportedContent`,
+...) is `400 LM-1001`; any other failure is a `502` naming the provider.
 
 ## Request
 

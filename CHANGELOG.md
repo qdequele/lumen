@@ -34,6 +34,17 @@ All notable changes to LUMEN are documented here. The format is based on
   logged) and `ocr_max_tokens` (default 8192); a page cut at it carries
   `truncated: true`. A model can list both `chat` and `ocr`. See
   [OCR](docs/ocr.md#chat-backed-models).
+- **Azure AI Document Intelligence OCR** (ADR 027, D8): a new
+  `azure_document_intelligence` kind serving `ocr` only. `base_url` is the
+  resource endpoint, the key goes in `Ocp-Apim-Subscription-Key`,
+  `api_version` defaults to `2024-11-30` (the field is now accepted on this
+  kind too), and `upstream_id` is the Azure model (`prebuilt-read` for plain
+  text, `prebuilt-layout` for Markdown). The gateway submits the document
+  (inline base64 or a URL Azure fetches, `pages` as 1-based ranges) and
+  polls the operation, honouring `Retry-After` (1 to 10 s), until the result
+  or the client's disconnection; the key is sent only to the configured
+  endpoint's origin. A failed analysis naming the content is `400 LM-1001`.
+  Not BYOK eligible. See [OCR](docs/ocr.md#document-services).
 - `cost_per_page` on a model: USD per OCR'd page, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.
