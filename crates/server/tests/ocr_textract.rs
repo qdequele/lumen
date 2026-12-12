@@ -103,7 +103,8 @@ async fn an_inline_image_is_read_with_estimated_usage() {
         Some(MODEL)
     );
     let body: Value = resp.json().await.expect("json");
-    assert_eq!(body["model"], "detect-document-text");
+    // Textract names no model: the answer names the gateway id.
+    assert_eq!(body["model"], MODEL);
     assert_eq!(body["pages"][0]["index"], 0);
     assert_eq!(body["pages"][0]["markdown"], "Invoice 42\nTotal: 12 EUR");
     assert_eq!(body["pages"][0]["images"], json!([]));

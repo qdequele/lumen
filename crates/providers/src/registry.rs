@@ -2607,6 +2607,33 @@ mod tests {
             matches!(result, Err(RegistryError::MissingRegion { .. })),
             "a custom endpoint with no region source must fail the build"
         );
+
+        // Textract resolves its region the same way (in this test, which
+        // owns the AWS region variables): a custom endpoint with no
+        // `textract.<region>` host and no environment fails the build.
+        let result = Registry::build(
+            vec![spec(
+                ProviderKind::Textract,
+                "textract",
+                Some("http://127.0.0.1:8080"),
+                vec![ModelSpec {
+                    upstream_id: "detect-document-text".to_owned(),
+                    ..model("textract/ocr", &[Capability::Ocr])
+                }],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(RegistryError::MissingRegion {
+                    kind: "textract",
+                    ..
+                })
+            ),
+            "textract with no region source must fail the build"
+        );
     }
 
     #[test]

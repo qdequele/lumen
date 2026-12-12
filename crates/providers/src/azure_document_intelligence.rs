@@ -15,8 +15,13 @@
 //!    `succeeded`, `failed` or `canceled`, waiting `Retry-After` seconds
 //!    between polls (2 s without one, clamped to 1 to 10 s). The key is sent
 //!    there only when the `Operation-Location` has the endpoint's scheme,
-//!    host and port. The loop has no deadline of its own: the attempt
-//!    timeout or the client's cancellation drops it, sleep included.
+//!    host and port, so `base_url` must be the resource's own endpoint (a
+//!    proxy in front that answers with another origin fails closed). A poll
+//!    that fails for a passing reason (429, 5xx, a transport error) is
+//!    polled again after its `Retry-After` (same clamp); any other error
+//!    ends the call, and so does a `succeeded` status with no result. The
+//!    loop has no deadline of its own: the attempt timeout or the client's
+//!    cancellation drops it, sleep included.
 //!
 //! The result's `content` (plain text, or Markdown for `prebuilt-layout`) is
 //! cut into pages by each page's `spans`, in code points (hence
@@ -199,13 +204,25 @@ impl AzureDocumentIntelligenceProvider {
         let mut wait = poll_delay(&submitted.headers);
         loop {
             tokio::time::sleep(wait).await;
-            let answer = self.send(self.keyed(self.client.get(&location))).await?;
+            let answer = match self.send(self.keyed(self.client.get(&location))).await {
+                Ok(answer) => answer,
+                // A poll that failed for a passing reason (429, 5xx, a
+                // transport error) is asked again: the analysis goes on at
+                // Azure, and starting over would bill it twice.
+                Err(e) if e.is_retryable() => {
+                    wait = clamp_poll_delay(e.retry_after());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let operation: Operation = serde_json::from_slice(&answer.body)
                 .map_err(|e| shape_error("azure document intelligence", &e))?;
             match operation.status.as_str() {
                 "notStarted" | "running" => wait = poll_delay(&answer.headers),
                 "succeeded" => {
-                    let result = operation.analyze_result.unwrap_or_default();
+                    let result = operation
+                        .analyze_result
+                        .ok_or_else(|| self.bad_answer("a succeeded analysis with no result"))?;
                     return Ok(build_response(req, result));
                 }
                 "failed" => return Err(self.failed(operation.error.as_ref())),
@@ -362,7 +379,13 @@ fn azure_pages(pages: &PageSelection) -> String {
 /// The wait before the next poll: `Retry-After` seconds, else 2 s, clamped
 /// to 1 to 10 s.
 fn poll_delay(headers: &reqwest::header::HeaderMap) -> Duration {
-    parse_retry_after(headers)
+    clamp_poll_delay(parse_retry_after(headers))
+}
+
+/// The wait before the next poll: `retry_after` when the answer gave one,
+/// else 2 s, clamped to 1 to 10 s.
+fn clamp_poll_delay(retry_after: Option<Duration>) -> Duration {
+    retry_after
         .unwrap_or(DEFAULT_POLL_DELAY)
         .clamp(MIN_POLL_DELAY, MAX_POLL_DELAY)
 }
@@ -408,7 +431,9 @@ fn build_response(req: &OcrRequest, result: AnalyzeResult) -> OcrResponse {
     }
     let pages_processed = u64::try_from(pages.len()).unwrap_or(u64::MAX);
     OcrResponse {
-        model: req.model.clone(),
+        // Azure names no model in its answer: the gateway fills in the id
+        // of the model that served (ADR 027).
+        model: String::new(),
         pages,
         usage_info: OcrUsageInfo {
             pages_processed,

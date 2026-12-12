@@ -114,7 +114,7 @@ async fn signs_detect_document_text_and_joins_the_lines_of_each_page() {
         assert!(!value.contains(SECRET), "the secret is never sent: {name}");
     }
 
-    assert_eq!(resp.model, "detect-document-text");
+    assert_eq!(resp.model, "", "the server fills in the gateway id");
     assert_eq!(resp.pages.len(), 1);
     assert_eq!(resp.pages[0].index, 0);
     assert_eq!(
@@ -242,13 +242,34 @@ async fn an_auth_400_is_not_a_document_refusal() {
             "{class}: {err:?}"
         );
     }
-    // The class from the header alone, on AWS's own 403.
-    let err = error_for(
-        ResponseTemplate::new(403).insert_header("x-amzn-ErrorType", "AccessDeniedException"),
-    )
+}
+
+/// The class from the `x-amzn-ErrorType` header alone, in the form AWS
+/// sends (the class, a `:`, then a URL full of `#` and `:`), on a 400 that
+/// would be a document refusal by its status: a rate limit.
+#[tokio::test]
+async fn the_class_is_read_from_the_header_when_the_body_has_none() {
+    let err = error_for(ResponseTemplate::new(400).insert_header(
+        "x-amzn-ErrorType",
+        "ThrottlingException:http://internal.amazon.com/coral/com.amazon.coral.availability/",
+    ))
+    .await;
+    assert!(matches!(&err, ProviderError::RateLimited { .. }), "{err:?}");
+    // A `#` in the URL is not the namespace separator.
+    let err = error_for(ResponseTemplate::new(400).insert_header(
+        "x-amzn-ErrorType",
+        "ThrottlingException:http://internal.amazon.com/coral/#fragment",
+    ))
+    .await;
+    assert!(matches!(&err, ProviderError::RateLimited { .. }), "{err:?}");
+    // A namespaced class in the header too.
+    let err = error_for(ResponseTemplate::new(400).insert_header(
+        "x-amzn-ErrorType",
+        "com.amazonaws.textract#BadDocumentException:http://internal.amazon.com/coral/",
+    ))
     .await;
     assert!(
-        matches!(&err, ProviderError::Upstream { status: 403, .. }),
+        matches!(&err, ProviderError::UnsupportedInput { reason, .. } if reason.contains("BadDocumentException")),
         "{err:?}"
     );
 }

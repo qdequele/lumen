@@ -61,8 +61,9 @@ All notable changes to LUMEN are documented here. The format is based on
   `upstream_id` is the processor's resource name
   (`projects/.../locations/.../processors/...`, checked at load), and the
   regional host comes from its location unless `base_url` overrides it. A
-  400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` is `400 LM-1001`. Not BYOK
-  eligible. See [OCR](docs/ocr.md#google-document-ai).
+  400 `INVALID_ARGUMENT` is `400 LM-1001`; any other 400 (`FAILED_PRECONDITION`,
+  a processor not enabled or not ready) is `502 LM-3003`, not retried. Not
+  BYOK eligible. See [OCR](docs/ocr.md#google-document-ai).
 - `cost_per_page` on a model: USD per OCR'd page, added to the token cost
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.

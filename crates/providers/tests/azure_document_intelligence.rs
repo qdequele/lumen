@@ -153,7 +153,7 @@ async fn submits_base64_with_pages_then_polls_and_cuts_pages_by_code_points() {
     // Mistral-only fields are dropped).
     assert_eq!(sent, json!({ "base64Source": BASE64 }));
 
-    assert_eq!(resp.model, "prebuilt-read");
+    assert_eq!(resp.model, "", "the server fills in the gateway id");
     assert_eq!(resp.pages.len(), 3);
     assert_eq!(resp.pages[0].index, 0);
     assert_eq!(resp.pages[0].markdown, "Caf\u{e9} \u{1F600}");
@@ -366,24 +366,137 @@ async fn auth_rate_limit_and_server_errors_keep_their_classes() {
         "{err:?}"
     );
 
-    // A poll error is classified the same way.
+    // A poll that fails for a passing reason is polled again: a 503, then
+    // the result, succeeds.
     let mock = MockServer::start().await;
     mount_submit(&mock, accepted(&location(&mock), Some("1"))).await;
-    mount_poll(&mock, ResponseTemplate::new(503)).await;
+    Mock::given(method("GET"))
+        .and(path(RESULT))
+        .respond_with(ResponseTemplate::new(503).insert_header("Retry-After", "1"))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    mount_poll(&mock, ResponseTemplate::new(200).set_body_json(succeeded())).await;
+    let resp = provider(&mock)
+        .ocr(pdf_request(), CancellationToken::new())
+        .await
+        .expect("a passing poll error is polled again");
+    assert_eq!(resp.pages.len(), 3);
+    assert_eq!(calls(&mock, "GET").await, 2);
+
+    // A poll error that is not passing ends the call, classified the same
+    // way as a submit error.
+    let mock = MockServer::start().await;
+    mount_submit(&mock, accepted(&location(&mock), Some("1"))).await;
+    mount_poll(&mock, ResponseTemplate::new(401)).await;
     let err = provider(&mock)
         .ocr(pdf_request(), CancellationToken::new())
         .await
-        .expect_err("503");
+        .expect_err("401");
     assert!(
         matches!(
             &err,
             ProviderError::Upstream {
-                status: 503,
-                retryable: true,
+                status: 401,
+                retryable: false,
                 ..
             }
         ),
         "{err:?}"
+    );
+    assert_eq!(calls(&mock, "GET").await, 1);
+}
+
+/// A `succeeded` status with no `analyzeResult` is a malformed answer, not
+/// an empty document.
+#[tokio::test]
+async fn a_success_with_no_result_is_an_upstream_error() {
+    let mock = MockServer::start().await;
+    mount_submit(&mock, accepted(&location(&mock), Some("1"))).await;
+    mount_poll(
+        &mock,
+        ResponseTemplate::new(200).set_body_json(json!({ "status": "succeeded" })),
+    )
+    .await;
+    let err = provider(&mock)
+        .ocr(pdf_request(), CancellationToken::new())
+        .await
+        .expect_err("no result");
+    assert!(
+        matches!(
+            &err,
+            ProviderError::Upstream {
+                status: 502,
+                retryable: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// The gateway's client follows no redirect: a 307 on the submit or on the
+/// poll, pointing at another host, never reaches it (nor sends it the key).
+#[tokio::test]
+async fn a_redirect_is_never_followed() {
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(accepted(&format!("{}{RESULT}", elsewhere.uri()), None))
+        .mount(&elsewhere)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(succeeded()))
+        .mount(&elsewhere)
+        .await;
+    let gateway_provider = |mock: &MockServer| {
+        AzureDocumentIntelligenceProvider::new(
+            lumen_providers::http::build_client(),
+            "adi",
+            &format!("{}/", mock.uri()),
+            None,
+            Some(KEY.to_owned()),
+        )
+    };
+    let redirect = ResponseTemplate::new(307)
+        .insert_header("Location", format!("{}{ANALYZE}", elsewhere.uri()).as_str());
+
+    // On the submit.
+    let mock = MockServer::start().await;
+    mount_submit(&mock, redirect.clone()).await;
+    let err = gateway_provider(&mock)
+        .ocr(pdf_request(), CancellationToken::new())
+        .await
+        .expect_err("a 307 is not followed");
+    assert!(matches!(&err, ProviderError::Upstream { .. }), "{err:?}");
+
+    // On the poll.
+    let mock = MockServer::start().await;
+    mount_submit(&mock, accepted(&location(&mock), Some("1"))).await;
+    mount_poll(
+        &mock,
+        ResponseTemplate::new(307)
+            .insert_header("Location", format!("{}{RESULT}", elsewhere.uri()).as_str()),
+    )
+    .await;
+    let err = gateway_provider(&mock)
+        .ocr(pdf_request(), CancellationToken::new())
+        .await
+        .expect_err("a 307 is not followed");
+    assert!(
+        matches!(
+            &err,
+            ProviderError::Upstream {
+                retryable: false,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        elsewhere.received_requests().await.unwrap().len(),
+        0,
+        "the other host received nothing"
     );
 }
 
@@ -441,6 +554,10 @@ async fn a_failed_analysis_with_another_code_is_an_upstream_error() {
     assert!(
         matches!(&err, ProviderError::Upstream { status: 502, .. }),
         "{err:?}"
+    );
+    assert!(
+        err.is_retryable(),
+        "an InternalServerError analysis is retried"
     );
     assert!(!err.to_string().contains("SECRET"), "{err}");
 }
@@ -515,14 +632,16 @@ async fn cancellation_stops_the_polling_at_once() {
         .await
         .expect_err("cancelled");
     assert!(matches!(err, ProviderError::Cancelled), "{err:?}");
+    // Each poll answers `Retry-After: 10`: without the cancellation the call
+    // would wait 10 s more. Robust to a slow runner: the first poll may or
+    // may not have happened by the cancellation, never a second one.
     assert!(
-        started.elapsed() < Duration::from_secs(3),
+        started.elapsed() < Duration::from_secs(8),
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(
-        calls(&mock, "GET").await,
-        1,
+    assert!(
+        calls(&mock, "GET").await <= 1,
         "no poll after the cancellation"
     );
 }

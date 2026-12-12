@@ -821,8 +821,10 @@ cost_per_page = 0.0015
   `{"rawDocument": {"content": "<base64>", "mimeType": "<media type>"},
   "fieldMask": "text,pages.pageNumber,pages.dimension,pages.layout"}`, plus
   `processOptions.individualPageSelector.pages` (1-based) for `pages`.
-- **Errors**: a 400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` is
-  `400 LM-1001`; 401/403 are auth, 429 a rate limit, 5xx upstream errors.
+- **Errors**: a 400 `INVALID_ARGUMENT` is `400 LM-1001`; any other 400
+  (`FAILED_PRECONDITION`: a processor not enabled or not ready) is
+  `502 LM-3003`, not retried; 401/403 are auth, 429 a rate limit, 5xx
+  upstream errors.
 - **Usage**: the pages returned; tokens estimated.
 - **Key check**: mints a fresh OAuth token (nothing processed, nothing
   billed); processor IAM permissions are not verified.

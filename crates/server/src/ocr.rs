@@ -195,6 +195,12 @@ async fn run(
     // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
+    // The document services (Azure, Textract, Document AI) name no model:
+    // the answer names the gateway id of the model that served. Mistral and
+    // chat-backed models keep the upstream's own.
+    if response.model.is_empty() {
+        response.model.clone_from(&executed.model_used);
+    }
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);

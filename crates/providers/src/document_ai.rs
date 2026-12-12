@@ -19,9 +19,10 @@
 //! segments (code point offsets, one pass, clamped; see
 //! [`crate::ocr::cut_text`]). Proto3 JSON writes an index as a string or a
 //! number and omits it when 0. Errors carry `{"error": {"code", "status",
-//! "message"}}`: a 400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` refuses
-//! the document (D15). The credentials, the document and the text are never
-//! logged and never in an error.
+//! "message"}}`: a 400 `INVALID_ARGUMENT` refuses the document (D15); any
+//! other 400 (`FAILED_PRECONDITION`: a processor not enabled or not ready)
+//! is an upstream error (502, not retried). The credentials, the document
+//! and the text are never logged and never in an error.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -51,8 +52,8 @@ pub const FIELD_MASK: &str = "text,pages.pageNumber,pages.dimension,pages.layout
 /// rather than sent as a huge list.
 const MAX_SELECTED_PAGES: u64 = 1_000;
 
-/// Google error statuses that refuse the document (D15) on a 400.
-const DOCUMENT_STATUSES: &[&str] = &["INVALID_ARGUMENT", "FAILED_PRECONDITION"];
+/// The Google error status that refuses the document (D15) on a 400.
+const DOCUMENT_STATUS: &str = "INVALID_ARGUMENT";
 
 /// The location of a processor resource name, or why it is not one:
 /// `projects/{p}/locations/{l}/processors/{x}` with an optional
@@ -97,7 +98,9 @@ pub fn model_problem(upstream_id: &str) -> Option<String> {
 }
 
 fn is_resource_id(id: &str) -> bool {
+    // `.` and `..` (or any run of dots alone) would change the URL path.
     !id.is_empty()
+        && !id.bytes().all(|b| b == b'.')
         && id.len() <= 128
         && id
             .bytes()
@@ -216,7 +219,19 @@ impl DocumentAiProvider {
                     ),
                 });
             }
-            Some(selection) => Some(selection.indexes().map(|i| i + 1).collect::<Vec<u32>>()),
+            Some(selection) => {
+                // Document AI numbers pages from 1; the last u32 index has
+                // no such number.
+                let pages = selection
+                    .indexes()
+                    .map(|i| i.checked_add(1))
+                    .collect::<Option<Vec<u32>>>()
+                    .ok_or_else(|| ProviderError::UnsupportedInput {
+                        provider: provider.to_owned(),
+                        reason: format!("a page index above {}", u32::MAX - 1),
+                    })?;
+                Some(pages)
+            }
         };
         let Some(auth) = &self.auth else {
             tracing::warn!(
@@ -248,7 +263,8 @@ impl DocumentAiProvider {
         let body = ProcessRequest {
             raw_document: RawDocument {
                 content: inline.base64,
-                mime_type: inline.media_type,
+                // Document AI matches the media type case-sensitively.
+                mime_type: inline.media_type.to_ascii_lowercase(),
             },
             field_mask: FIELD_MASK,
             process_options: pages.map(|pages| ProcessOptions {
@@ -265,7 +281,7 @@ impl DocumentAiProvider {
             .map_err(|refusal| classify(provider, &refusal))?;
         let parsed: ProcessResponse =
             serde_json::from_slice(&answer.body).map_err(|e| shape_error("document_ai", &e))?;
-        build_response(req, inline.decoded_len(), parsed.document)
+        build_response(inline.decoded_len(), parsed.document)
     }
 }
 
@@ -301,7 +317,7 @@ struct ProcessRequest<'a> {
 #[serde(rename_all = "camelCase")]
 struct RawDocument<'a> {
     content: &'a str,
-    mime_type: &'a str,
+    mime_type: String,
 }
 
 #[derive(Serialize)]
@@ -387,8 +403,11 @@ fn proto_index(value: Option<&Value>) -> Result<u64, ProviderError> {
     })
 }
 
-/// Classify a Document AI error: a 400 whose Google status refuses the
-/// document is the client's fault (D15); everything else by status.
+/// Classify a Document AI error: a 400 `INVALID_ARGUMENT` is the client's
+/// document (D15). Any other 400 (`FAILED_PRECONDITION`, a processor that
+/// is not enabled or not ready, or no status at all) is the operator's setup:
+/// an upstream error, not retried, so it never reaches the generic 400
+/// refusal. Everything else by status.
 fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
     // Logs the upstream message, cut at URLs, as for every provider.
     let by_status = classify_error(provider, refusal.status, refusal.retry_after, &refusal.body);
@@ -403,21 +422,20 @@ fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
                 .map(str::to_owned)
         });
     match status {
-        Some(status) if DOCUMENT_STATUSES.contains(&status.as_str()) => {
-            document_code_refusal(provider, &status)
-        }
-        _ => by_status,
+        Some(status) if status == DOCUMENT_STATUS => document_code_refusal(provider, &status),
+        _ => ProviderError::Upstream {
+            provider: provider.to_owned(),
+            status: 502,
+            retryable: false,
+            retry_after: None,
+        },
     }
 }
 
 /// The gateway's response: one page per Document AI page (`index =
 /// pageNumber - 1`), its text cut out of `document.text`; no page at all is
 /// one page with the whole text.
-fn build_response(
-    req: &OcrRequest,
-    doc_size: u64,
-    document: Document,
-) -> Result<OcrResponse, ProviderError> {
+fn build_response(doc_size: u64, document: Document) -> Result<OcrResponse, ProviderError> {
     let mut spans = Vec::with_capacity(document.pages.len());
     for page in &document.pages {
         let segments = page
@@ -459,7 +477,9 @@ fn build_response(
     }
     let pages_processed = u64::try_from(pages.len()).unwrap_or(u64::MAX);
     Ok(OcrResponse {
-        model: req.model.clone(),
+        // Document AI names no model in its answer: the gateway fills in the
+        // id of the model that served (ADR 027).
+        model: String::new(),
         pages,
         usage_info: OcrUsageInfo {
             pages_processed,
@@ -502,6 +522,10 @@ mod tests {
             "projects/p q/locations/us/processors/x",
             "projects/p/locations//processors/x",
             "/projects/p/locations/us/processors/x",
+            // A segment of dots alone would walk the URL path.
+            "projects/../locations/us/processors/x",
+            "projects/p/locations/us/processors/.",
+            "projects/p/locations/us/processors/x/processorVersions/...",
         ] {
             assert!(model_problem(bad).is_some(), "{bad}");
         }

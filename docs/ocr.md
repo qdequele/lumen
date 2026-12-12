@@ -254,10 +254,11 @@ becomes Document AI's 1-based `individualPageSelector`. A remote URL is
 `400 LM-2004` before any upstream call. Each page's `markdown` is its text,
 cut out of the document's text by the page layout's text segments, and
 `dimensions` is the page's `width`, `height` and `unit` as Document AI
-reports them. A 400 `INVALID_ARGUMENT` or `FAILED_PRECONDITION` (a format,
-size or page count it refuses) is `400 LM-1001` naming that status; a
-rejected service account is a `502` naming the provider, never a client
-fault. Document AI takes at most 15 pages and 40 MB per call: select
+reports them. A 400 `INVALID_ARGUMENT` (a format, size or page count it
+refuses) is `400 LM-1001` naming that status. Any other 400, such as
+`FAILED_PRECONDITION` (a processor that is not enabled or not ready), is the
+operator's setup: `502 LM-3003` naming the provider, not retried. A rejected
+service account is a `502` naming the provider too, never a client fault. Document AI takes at most 15 pages and 40 MB per call: select
 `pages` for a longer PDF.
 
 ## Request

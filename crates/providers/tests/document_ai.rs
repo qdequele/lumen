@@ -137,7 +137,7 @@ async fn processes_inline_bytes_with_a_bearer_token_and_cuts_pages() {
         })
     );
 
-    assert_eq!(resp.model, PROCESSOR);
+    assert_eq!(resp.model, "", "the server fills in the gateway id");
     let pages: Vec<(u32, &str)> = resp
         .pages
         .iter()
@@ -248,21 +248,103 @@ async fn error_for(template: ResponseTemplate) -> ProviderError {
 }
 
 #[tokio::test]
-async fn invalid_argument_and_failed_precondition_refuse_the_document() {
-    for status in ["INVALID_ARGUMENT", "FAILED_PRECONDITION"] {
-        let err = error_for(google_error(400, status)).await;
-        match &err {
-            ProviderError::UnsupportedInput { provider, reason } => {
-                assert_eq!(provider, "docai");
-                assert!(reason.contains(status), "{reason}");
-            }
-            other => panic!("{status}: {other:?}"),
+async fn invalid_argument_refuses_the_document() {
+    let err = error_for(google_error(400, "INVALID_ARGUMENT")).await;
+    match &err {
+        ProviderError::UnsupportedInput { provider, reason } => {
+            assert_eq!(provider, "docai");
+            assert!(reason.contains("INVALID_ARGUMENT"), "{reason}");
         }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        lumen_core::GatewayError::from_provider("docai", err).code(),
+        "LM-1001"
+    );
+}
+
+/// A 400 `FAILED_PRECONDITION` (a processor not enabled or not ready), or
+/// any other 400, is the operator's setup, not the client's document: an
+/// upstream error, not retried.
+#[tokio::test]
+async fn another_400_is_an_upstream_error_not_a_refusal() {
+    for template in [
+        google_error(400, "FAILED_PRECONDITION"),
+        google_error(400, "OUT_OF_RANGE"),
+        ResponseTemplate::new(400).set_body_string("Bad Request"),
+    ] {
+        let err = error_for(template).await;
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Upstream {
+                    status: 502,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
         assert_eq!(
             lumen_core::GatewayError::from_provider("docai", err).code(),
-            "LM-1001"
+            "LM-3003"
         );
     }
+}
+
+/// The last u32 page index has no 1-based number: refused before any call.
+#[tokio::test]
+async fn a_page_index_with_no_one_based_number_is_refused_before_any_call() {
+    let mock = MockServer::start().await;
+    mount_token(&mock).await;
+    mount_process(&mock, ResponseTemplate::new(200).set_body_json(answer())).await;
+    let err = provider(&mock)
+        .ocr(
+            pdf_request(Some(json!([4_294_967_295_u64]))),
+            CancellationToken::new(),
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(&err, ProviderError::UnsupportedInput { .. }),
+        "{err:?}"
+    );
+    assert_eq!(
+        lumen_core::GatewayError::from_provider("docai", err).code(),
+        "LM-1001"
+    );
+    assert!(
+        mock.received_requests().await.unwrap().is_empty(),
+        "no token call, no process call"
+    );
+}
+
+/// Document AI matches `mimeType` case-sensitively: it is sent lowercased.
+#[tokio::test]
+async fn the_mime_type_is_sent_lowercased() {
+    let mock = MockServer::start().await;
+    mount_token(&mock).await;
+    mount_process(&mock, ResponseTemplate::new(200).set_body_json(answer())).await;
+    let mut req = OcrRequest::from_json(json!({
+        "model": "google/docai",
+        "document": { "type": "document_url", "document_url": format!("data:Application/PDF;base64,{PDF_BASE64}") }
+    }))
+    .expect("valid");
+    req.validate().expect("valid");
+    PROCESSOR.clone_into(&mut req.model);
+    provider(&mock)
+        .ocr(req, CancellationToken::new())
+        .await
+        .expect("ocr succeeds");
+    let sent: Value = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find(|r| r.url.path() == PROCESS_PATH)
+        .map(|r| serde_json::from_slice(&r.body).expect("json"))
+        .expect("process call");
+    assert_eq!(sent["rawDocument"]["mimeType"], "application/pdf");
 }
 
 #[tokio::test]

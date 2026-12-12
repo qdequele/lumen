@@ -255,7 +255,7 @@ impl TextractProvider {
             .map_err(|refusal| classify(provider, &refusal))?;
         let parsed: DetectResponse =
             serde_json::from_slice(&answer.body).map_err(|e| shape_error("textract", &e))?;
-        Ok(build_response(req, inline.decoded_len(), parsed))
+        Ok(build_response(inline.decoded_len(), parsed))
     }
 }
 
@@ -331,8 +331,10 @@ fn error_class(refusal: &Refusal) -> Option<String> {
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
     })?;
-    let name = raw.rsplit('#').next().unwrap_or(&raw);
-    let name = name.split(':').next().unwrap_or(name).trim();
+    // `aws.protocol#Class:http://...`: drop what follows the first `:` (a
+    // URL, itself full of `#` and `:`), then the namespace before the `#`.
+    let name = raw.split(':').next().unwrap_or(&raw);
+    let name = name.rsplit('#').next().unwrap_or(name).trim();
     (!name.is_empty()).then(|| name.to_owned())
 }
 
@@ -379,7 +381,7 @@ fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
 /// The gateway's response: one page per page number seen (`PAGE` or `LINE`
 /// blocks; a block without `Page` is page 1), its `LINE` texts in the order
 /// returned joined with a newline. No block at all is one empty page.
-fn build_response(req: &OcrRequest, doc_size: u64, parsed: DetectResponse) -> OcrResponse {
+fn build_response(doc_size: u64, parsed: DetectResponse) -> OcrResponse {
     let mut pages: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     for block in parsed.blocks {
         let page = block.page.unwrap_or(1);
@@ -406,7 +408,9 @@ fn build_response(req: &OcrRequest, doc_size: u64, parsed: DetectResponse) -> Oc
         .and_then(|m| m.pages)
         .unwrap_or_else(|| u64::try_from(pages.len()).unwrap_or(u64::MAX));
     OcrResponse {
-        model: req.model.clone(),
+        // Textract names no model in its answer: the gateway fills in the
+        // id of the model that served (ADR 027).
+        model: String::new(),
         pages,
         usage_info: OcrUsageInfo {
             pages_processed,

@@ -116,7 +116,8 @@ async fn an_inline_pdf_is_analyzed_with_estimated_usage_and_two_pages() {
         Some(MODEL)
     );
     let body: Value = resp.json().await.expect("json");
-    assert_eq!(body["model"], "prebuilt-read");
+    // Azure names no model: the answer names the gateway id.
+    assert_eq!(body["model"], MODEL);
     assert_eq!(body["pages"][0]["index"], 0);
     assert_eq!(body["pages"][0]["markdown"], "Invoice 42");
     assert_eq!(body["pages"][1]["index"], 1);

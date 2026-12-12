@@ -93,3 +93,57 @@ pub async fn spawn_with_limit(body_limit: usize) -> String {
 pub async fn spawn() -> String {
     spawn_with_limit(10 * 1024 * 1024).await
 }
+
+/// Log capture for the log-hygiene test binaries. Tracing caches per
+/// callsite whether anyone listens, so a binary that captures logs holds a
+/// single test (two tests logging at once race on that cache).
+pub mod logs {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct BufMakeWriter(Arc<Mutex<Vec<u8>>>);
+
+    struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufMakeWriter {
+        type Writer = BufGuard;
+        fn make_writer(&'a self) -> Self::Writer {
+            BufGuard(self.0.clone())
+        }
+    }
+
+    impl Write for BufGuard {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("log buffer poisoned")
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Capture the gateway's DEBUG+ events on this thread (use a
+    /// single-threaded runtime: the server task logs through it).
+    pub fn capture() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(BufMakeWriter(buffer.clone()))
+            .with_ansi(false)
+            .with_env_filter(tracing_subscriber::EnvFilter::new(
+                "debug,hyper=off,hyper_util=off,h2=off,reqwest=off,wiremock=off,tower=off",
+            ))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        (buffer, guard)
+    }
+
+    /// What was captured so far.
+    pub fn text(buffer: &Arc<Mutex<Vec<u8>>>) -> String {
+        String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8")
+    }
+}

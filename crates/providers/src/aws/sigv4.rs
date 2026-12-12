@@ -484,6 +484,48 @@ mod tests {
         );
     }
 
+    /// Known-answer test for Textract's signing: service `textract`, the
+    /// `application/x-amz-json-1.1` content type and the signed
+    /// `x-amz-target` header, path `/`. Expected value computed independently
+    /// (Python hashlib/hmac following the documented SigV4 steps) over the
+    /// canonical request with headers `content-type`, `host`,
+    /// `x-amz-content-sha256`, `x-amz-date` and `x-amz-target`.
+    #[test]
+    fn sign_signs_a_textract_request() {
+        let params = SigningParams {
+            access_key_id: "AKIDEXAMPLE",
+            secret_access_key: TEST_SECRET,
+            session_token: None,
+            region: "eu-west-3",
+            service: "textract",
+        };
+        let signed = sign(
+            &params,
+            &RequestParts {
+                method: "POST",
+                host: "textract.eu-west-3.amazonaws.com",
+                wire_path: "/",
+                content_type: "application/x-amz-json-1.1",
+                extra_headers: &[("x-amz-target", "Textract.DetectDocumentText")],
+                body: br#"{"Document":{"Bytes":"iVBORw0KGgo="}}"#,
+                timestamp: 1_440_938_160,
+            },
+        );
+        assert!(signed.authorization.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/eu-west-3/textract/aws4_request, \
+             SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-target, "
+        ));
+        let signature = signed
+            .authorization
+            .rsplit("Signature=")
+            .next()
+            .expect("signature present");
+        assert_eq!(
+            signature,
+            "1fa5db7f14308b95c9106f990722da4c510c87ec8d023209a027362e44292698"
+        );
+    }
+
     #[test]
     fn sign_request_produces_well_formed_authorization() {
         let params = SigningParams {
