@@ -15,7 +15,7 @@ use figment::{
 };
 use lumen_auth::events::SettingsOrigin;
 use lumen_core::{Capability, OcrPrompt, ReleaseDate};
-use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS};
+use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS, MAX_OCR_MAX_TOKENS};
 use lumen_providers::{ModelSpec, ProviderKind, ProviderSpec};
 use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
@@ -798,10 +798,18 @@ pub struct ModelConfig {
     /// never logged, never in `Debug`, never echoed in an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_prompt: Option<OcrPrompt>,
-    /// The output-token cap of a chat-backed OCR call (ADR 027, D7), at
-    /// least 1. Unset: 8192. A page cut at it is marked `truncated`.
+    /// The output-token cap of a chat-backed OCR call (ADR 027, D7), from 1
+    /// to 65 536. Unset: 8192. Sent as `max_completion_tokens` on the
+    /// `openai` and `azure` kinds, `max_tokens` elsewhere. A page cut at it
+    /// is marked `truncated`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_max_tokens: Option<u32>,
+    /// The sampling temperature of a chat-backed OCR call (ADR 027, D6), a
+    /// finite number from 0.0 to 2.0. Unset: no temperature is sent (current
+    /// OpenAI models refuse one); a dedicated OCR model wants the value of
+    /// its model card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_temperature: Option<f32>,
     /// Legacy per-model fallback chain. Removed by ADR 014; still parsed
     /// only so validation can point at `lumen config migrate`, and so the
     /// migrator can read old documents.
@@ -847,6 +855,7 @@ impl ModelConfig {
             cost_per_page: None,
             ocr_prompt: None,
             ocr_max_tokens: None,
+            ocr_temperature: None,
             fallbacks: Vec::new(),
             rerank: None,
             release_date: None,
@@ -909,14 +918,19 @@ impl std::fmt::Debug for RerankCriteriaConfig {
 
 impl ModelConfig {
     /// The chat-backed OCR settings the registry gets (ADR 027, D6, D7):
-    /// `None` for a model that does not serve `ocr` or sets neither field
-    /// (the registry then uses the defaults).
+    /// `None` for a model that does not serve `ocr` or sets none of the
+    /// fields (the registry then uses the defaults). The registry sets the
+    /// cap's field from the provider kind.
     #[must_use]
     pub fn chat_ocr_config(&self) -> Option<ChatOcrConfig> {
-        let configured = self.ocr_prompt.is_some() || self.ocr_max_tokens.is_some();
+        let configured = self.ocr_prompt.is_some()
+            || self.ocr_max_tokens.is_some()
+            || self.ocr_temperature.is_some();
         (configured && self.capabilities.contains(&Capability::Ocr)).then(|| ChatOcrConfig {
             prompt: self.ocr_prompt.clone(),
             max_tokens: self.ocr_max_tokens.unwrap_or(DEFAULT_OCR_MAX_TOKENS),
+            temperature: self.ocr_temperature,
+            ..ChatOcrConfig::default()
         })
     }
 
@@ -990,20 +1004,27 @@ impl From<LogFormatConfig> for LogFormat {
     }
 }
 
-/// `ocr_prompt` and `ocr_max_tokens` (ADR 027, D6, D7): only on a model
-/// serving `ocr` on a kind served through its chat route (not a kind whose
-/// OCR is native: `mistral` and the document services), the prompt not
-/// blank and at most 32 KiB, the cap at least 1. No message quotes the
+/// `ocr_prompt`, `ocr_max_tokens` and `ocr_temperature` (ADR 027, D6, D7):
+/// only on a model serving `ocr` on a kind served through its chat route (a
+/// kind with chat and no native OCR route: not `mistral`, not the document
+/// services, not a kind without chat such as `jina`, `tei` or `voyage`), the
+/// prompt not blank and at most 32 KiB, the cap from 1 to 65 536, the
+/// temperature a finite number from 0.0 to 2.0. No message quotes the
 /// prompt.
 fn validate_ocr_fields(
     provider: &ProviderConfig,
     model: &ModelConfig,
     err: &impl Fn(String) -> ConfigError,
 ) -> Result<(), ConfigError> {
-    let field = match (&model.ocr_prompt, model.ocr_max_tokens) {
-        (Some(_), _) => "ocr_prompt",
-        (None, Some(_)) => "ocr_max_tokens",
-        (None, None) => return Ok(()),
+    let field = match (
+        &model.ocr_prompt,
+        model.ocr_max_tokens,
+        model.ocr_temperature,
+    ) {
+        (Some(_), _, _) => "ocr_prompt",
+        (None, Some(_), _) => "ocr_max_tokens",
+        (None, None, Some(_)) => "ocr_temperature",
+        (None, None, None) => return Ok(()),
     };
     if !model.capabilities.contains(&Capability::Ocr) {
         return Err(err(format!(
@@ -1019,12 +1040,32 @@ fn validate_ocr_fields(
             provider.kind.as_str()
         )));
     }
+    if !provider.kind.serves_ocr_through_chat() {
+        return Err(err(format!(
+            "model '{}': {field} is for a chat-backed OCR model; kind '{}' has no chat \
+             route to serve OCR through",
+            model.id,
+            provider.kind.as_str()
+        )));
+    }
     if let Some(problem) = model.ocr_prompt.as_ref().and_then(OcrPrompt::problem) {
         return Err(err(format!("model '{}': {problem}", model.id)));
     }
-    if model.ocr_max_tokens == Some(0) {
+    if model
+        .ocr_max_tokens
+        .is_some_and(|cap| cap == 0 || cap > MAX_OCR_MAX_TOKENS)
+    {
         return Err(err(format!(
-            "model '{}': ocr_max_tokens must be at least 1",
+            "model '{}': ocr_max_tokens must be from 1 to {MAX_OCR_MAX_TOKENS}",
+            model.id
+        )));
+    }
+    if model
+        .ocr_temperature
+        .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
+    {
+        return Err(err(format!(
+            "model '{}': ocr_temperature must be a finite number from 0.0 to 2.0",
             model.id
         )));
     }

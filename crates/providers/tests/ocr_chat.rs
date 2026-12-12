@@ -12,7 +12,7 @@ use lumen_core::{
     ChatProvider, OcrInputSupport, OcrPrompt, OcrProvider, OcrRequest, ProviderError,
 };
 use lumen_providers::ocr_chat::{
-    ChatOcrConfig, ChatOcrProvider, DEFAULT_OCR_MAX_TOKENS, DEFAULT_OCR_PROMPT,
+    ChatOcrConfig, ChatOcrProvider, TokenCapField, DEFAULT_OCR_MAX_TOKENS, DEFAULT_OCR_PROMPT,
 };
 use lumen_providers::{AnthropicProvider, GoogleProvider, OpenAiProvider};
 use serde_json::{json, Value};
@@ -92,6 +92,8 @@ async fn ocr_reply(content: &str) -> lumen_core::OcrResponse {
         .expect("ocr succeeds")
 }
 
+/// An OpenAI-compatible kind (`vllm`): the cap is `max_tokens`, and no
+/// temperature is sent unless the model sets one (D6, D7).
 #[tokio::test]
 async fn sends_one_user_message_with_the_image_then_the_default_prompt() {
     let mock = MockServer::start().await;
@@ -122,11 +124,10 @@ async fn sends_one_user_message_with_the_image_then_the_default_prompt() {
                     { "type": "text", "text": DEFAULT_OCR_PROMPT }
                 ]
             }],
-            "temperature": 0.0,
             "max_tokens": DEFAULT_OCR_MAX_TOKENS,
             "stream": false
         }),
-        "exactly one user message, no system message, not streamed"
+        "exactly one user message, no system message, no temperature, not streamed"
     );
     let requests = mock.received_requests().await.expect("recording");
     assert_eq!(
@@ -138,6 +139,59 @@ async fn sends_one_user_message_with_the_image_then_the_default_prompt() {
     );
 }
 
+/// Kind `openai` (and `azure`): the cap is `max_completion_tokens`, never
+/// `max_tokens`, and no temperature (current OpenAI models refuse one).
+#[tokio::test]
+async fn an_openai_kind_gets_max_completion_tokens_and_no_temperature() {
+    let mock = MockServer::start().await;
+    mount_chat(&mock, completion(&json!("# Page"), "stop", None)).await;
+    let config = ChatOcrConfig {
+        token_field: TokenCapField::MaxCompletionTokens,
+        ..ChatOcrConfig::default()
+    };
+    adapter(openai(&mock), config)
+        .ocr(image(), CancellationToken::new())
+        .await
+        .expect("ocr succeeds");
+    assert_eq!(
+        sent_body(&mock).await,
+        json!({
+            "model": "olmocr-2",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": PNG } },
+                    { "type": "text", "text": DEFAULT_OCR_PROMPT }
+                ]
+            }],
+            "max_completion_tokens": DEFAULT_OCR_MAX_TOKENS,
+            "stream": false
+        })
+    );
+}
+
+/// `ocr_temperature` is sent as the model sets it, with the cap's field of
+/// the kind.
+#[tokio::test]
+async fn a_model_temperature_is_sent_when_set() {
+    let mock = MockServer::start().await;
+    mount_chat(&mock, completion(&json!("# Page"), "stop", None)).await;
+    let config = ChatOcrConfig {
+        temperature: Some(0.1),
+        max_tokens: 3000,
+        ..ChatOcrConfig::default()
+    };
+    adapter(openai(&mock), config)
+        .ocr(image(), CancellationToken::new())
+        .await
+        .expect("ocr succeeds");
+    let sent = sent_body(&mock).await;
+    let temperature = sent["temperature"].as_f64().expect("a temperature");
+    assert!((temperature - 0.1).abs() < 1e-6, "{sent}");
+    assert_eq!(sent["max_tokens"], 3000);
+    assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+}
+
 #[tokio::test]
 async fn the_model_prompt_and_max_tokens_replace_the_defaults() {
     let mock = MockServer::start().await;
@@ -145,6 +199,7 @@ async fn the_model_prompt_and_max_tokens_replace_the_defaults() {
     let config = ChatOcrConfig {
         prompt: Some(OcrPrompt::new("Read this page. Output Markdown.")),
         max_tokens: 1234,
+        ..ChatOcrConfig::default()
     };
     adapter(openai(&mock), config)
         .ocr(
@@ -218,9 +273,43 @@ async fn one_surrounding_code_fence_is_removed() {
             "```\nfirst\n```\n\n```\nsecond\n```",
             "```\nfirst\n```\n\n```\nsecond\n```",
         ),
+        // Tildes, and a longer fence holding a three-backtick block.
+        ("~~~\n# Title\n~~~", "# Title"),
+        ("~~~markdown\n# Title\n~~~~", "# Title"),
+        (
+            "````markdown\n# Code\n\n```rust\nfn a() {}\n```\n````",
+            "# Code\n\n```rust\nfn a() {}\n```",
+        ),
+        // A complete reply that never closes its fence is left as it is.
+        ("```\n# Open", "```\n# Open"),
     ] {
         let resp = ocr_reply(reply).await;
         assert_eq!(resp.pages[0].markdown, expected, "{reply:?}");
+    }
+}
+
+/// D7: a reply cut at the token limit that opened a fence never closes it;
+/// the opening fence line goes too.
+#[tokio::test]
+async fn a_truncated_reply_loses_its_unclosed_opening_fence() {
+    for (reply, expected) in [
+        (
+            "```markdown\n# Long page\n\nText cut",
+            "# Long page\n\nText cut",
+        ),
+        ("~~~\n# Long page", "# Long page"),
+        ("````\n# Long\n```python\nx", "# Long\n```python\nx"),
+        ("```python\nprint(1)", "```python\nprint(1)"),
+        ("# Unfenced, cut", "# Unfenced, cut"),
+    ] {
+        let mock = MockServer::start().await;
+        mount_chat(&mock, completion(&json!(reply), "length", None)).await;
+        let resp = adapter(openai(&mock), ChatOcrConfig::default())
+            .ocr(image(), CancellationToken::new())
+            .await
+            .expect("ocr succeeds");
+        assert_eq!(resp.pages[0].markdown, expected, "{reply:?}");
+        assert!(resp.pages[0].truncated);
     }
 }
 
@@ -346,17 +435,19 @@ async fn an_upstream_401_never_leaks_the_key_or_the_image() {
     );
 }
 
-/// D15 on a chat-backed call: a plain 400, 413, 415 or 422 from the chat
-/// upstream refuses the image (the only client input), a client fault.
-/// A context-length refusal keeps its own class.
+/// D15 does not cover a chat-backed call: the gateway wrote the request
+/// (prompt, token cap), so a plain 400, 413, 415 or 422 from the chat
+/// upstream keeps the class chat gives it, an upstream error, never the
+/// client's document fault. Its message is never in the error. A
+/// context-length refusal keeps its own class.
 #[tokio::test]
-async fn an_image_the_upstream_refuses_is_a_client_fault() {
+async fn an_upstream_4xx_keeps_its_chat_class() {
     for status in [400, 413, 415, 422] {
         let mock = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
             .respond_with(ResponseTemplate::new(status).set_body_json(json!({
-                "error": { "message": "UPSTREAM-SAYS: the image is not a valid PNG" }
+                "error": { "message": "UPSTREAM-SAYS: Unsupported parameter: 'max_tokens'" }
             })))
             .mount(&mock)
             .await;
@@ -365,11 +456,12 @@ async fn an_image_the_upstream_refuses_is_a_client_fault() {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, ProviderError::UnsupportedInput { ref provider, ref reason }
-                if provider == "vllm" && reason.contains(&status.to_string())),
+            matches!(err, ProviderError::Upstream { status: s, .. } if s == status),
             "{status}: {err:?}"
         );
+        assert!(!matches!(err, ProviderError::UnsupportedInput { .. }));
         assert!(!err.to_string().contains("UPSTREAM-SAYS"));
+        assert!(!format!("{err:?}").contains("iVBORw0KGgo"));
     }
 
     let mock = MockServer::start().await;
@@ -388,6 +480,177 @@ async fn an_image_the_upstream_refuses_is_a_client_fault() {
         matches!(err, ProviderError::ContextLengthExceeded { .. }),
         "{err:?}"
     );
+}
+
+/// The example of ADR 027 D15: a model that refuses `max_tokens` is the
+/// operator's configuration, not the client's image.
+#[tokio::test]
+async fn an_unsupported_parameter_400_is_not_a_client_fault() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.",
+                "type": "invalid_request_error",
+                "param": "max_tokens",
+                "code": "unsupported_parameter"
+            }
+        })))
+        .mount(&mock)
+        .await;
+    let err = adapter(openai(&mock), ChatOcrConfig::default())
+        .ocr(image(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(err, ProviderError::UnsupportedInput { .. }),
+        "{err:?}"
+    );
+    let client = lumen_core::GatewayError::from_provider("vllm", err);
+    assert_eq!(client.code(), "LM-3003");
+}
+
+// ---- D6: only real images reach the chat provider ----
+
+const TIFF: &str = "data:image/tiff;base64,SUkqAAgAAAA=";
+
+/// The image the adapter sent upstream for `document`.
+async fn sent_image(document: &Value) -> Value {
+    let mock = MockServer::start().await;
+    mount_chat(&mock, completion(&json!("text"), "stop", None)).await;
+    adapter(openai(&mock), ChatOcrConfig::default())
+        .ocr(request(document), CancellationToken::new())
+        .await
+        .expect("ocr succeeds");
+    sent_body(&mock).await["messages"][0]["content"][0]["image_url"].clone()
+}
+
+#[tokio::test]
+async fn an_image_of_any_subtype_passes_through_in_canonical_form() {
+    assert_eq!(
+        sent_image(&json!({ "type": "image_url", "image_url": TIFF })).await,
+        json!({ "url": TIFF })
+    );
+    assert_eq!(
+        sent_image(&json!({
+            "type": "image_url",
+            "image_url": format!("DATA:image/PNG;base64,{PNG_BASE64}")
+        }))
+        .await,
+        json!({ "url": PNG })
+    );
+    assert_eq!(
+        sent_image(&json!({
+            "type": "image_url",
+            "image_url": format!("data:image/png;charset=x;base64,{PNG_BASE64}")
+        }))
+        .await,
+        json!({ "url": PNG })
+    );
+}
+
+#[tokio::test]
+async fn the_clients_detail_is_forwarded() {
+    assert_eq!(
+        sent_image(&json!({
+            "type": "image_url",
+            "image_url": { "url": PNG, "detail": "high" }
+        }))
+        .await,
+        json!({ "url": PNG, "detail": "high" })
+    );
+}
+
+#[tokio::test]
+async fn a_document_that_is_not_an_image_is_refused_with_no_upstream_call() {
+    let mock = MockServer::start().await;
+    mount_chat(&mock, completion(&json!("never"), "stop", None)).await;
+    let pdf = "data:application/pdf;base64,JVBERi0xLjcKSECRETPAYLOAD";
+    let err = adapter(openai(&mock), ChatOcrConfig::default())
+        .ocr(
+            request(&json!({ "type": "image_url", "image_url": pdf })),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    match &err {
+        ProviderError::UnsupportedInput { provider, reason } => {
+            assert_eq!(provider, "vllm");
+            assert!(reason.contains("application/pdf"), "{reason}");
+            assert!(!reason.contains("SECRETPAYLOAD"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        lumen_core::GatewayError::from_provider("vllm", err).code(),
+        "LM-1001"
+    );
+    assert_eq!(
+        mock.received_requests().await.expect("recording").len(),
+        0,
+        "refused before any upstream call"
+    );
+}
+
+// ---- D6: a filtered or refused reply is an error ----
+
+async fn reply_error(
+    message: Value,
+    finish_reason: &str,
+) -> Result<lumen_core::OcrResponse, ProviderError> {
+    let mock = MockServer::start().await;
+    let body = json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "gpt-x",
+        "choices": [{ "index": 0, "message": message, "finish_reason": finish_reason }]
+    });
+    mount_chat(&mock, body).await;
+    adapter(openai(&mock), ChatOcrConfig::default())
+        .ocr(image(), CancellationToken::new())
+        .await
+}
+
+#[tokio::test]
+async fn a_filtered_or_refused_reply_is_content_filtered() {
+    for (message, finish_reason) in [
+        (
+            json!({ "role": "assistant", "content": null }),
+            "content_filter",
+        ),
+        (
+            json!({ "role": "assistant", "content": "partial" }),
+            "content_filter",
+        ),
+        (json!({ "role": "assistant", "content": "" }), "refusal"),
+        (
+            json!({ "role": "assistant", "content": null, "refusal": "I can't help with that." }),
+            "stop",
+        ),
+    ] {
+        let err = reply_error(message.clone(), finish_reason)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::ContentFiltered { ref provider, .. } if provider == "vllm"),
+            "{message} {finish_reason}: {err:?}"
+        );
+        assert_eq!(
+            lumen_core::GatewayError::from_provider("vllm", err).code(),
+            "LM-2013"
+        );
+    }
+    // An empty reply that stopped normally is an empty page, and so is a
+    // null `refusal`.
+    for message in [
+        json!({ "role": "assistant", "content": "" }),
+        json!({ "role": "assistant", "content": "", "refusal": null }),
+    ] {
+        let resp = reply_error(message, "stop").await.expect("an empty page");
+        assert_eq!(resp.pages[0].markdown, "");
+    }
 }
 
 #[tokio::test]
@@ -453,7 +716,7 @@ async fn an_anthropic_model_gets_its_own_messages_translation() {
     let sent = sent_body(&mock).await;
     assert_eq!(sent["model"], "claude-sonnet-4-5");
     assert_eq!(sent["max_tokens"], DEFAULT_OCR_MAX_TOKENS);
-    assert_eq!(sent["temperature"], 0.0);
+    assert!(sent.get("temperature").is_none(), "no temperature: {sent}");
     assert!(sent.get("system").is_none(), "no system prompt: {sent}");
     let content = &sent["messages"][0]["content"];
     assert_eq!(sent["messages"][0]["role"], "user");
@@ -470,6 +733,7 @@ fn the_prompt_never_shows_in_debug() {
     let config = ChatOcrConfig {
         prompt: Some(OcrPrompt::new("SECRET-OPERATOR-PROMPT")),
         max_tokens: 10,
+        ..ChatOcrConfig::default()
     };
     let shown = format!("{config:?}");
     assert!(!shown.contains("SECRET"), "{shown}");

@@ -38,7 +38,7 @@ use crate::kind::ProviderKind;
 use crate::mistral::MistralProvider;
 use crate::mixedbread::MixedbreadProvider;
 use crate::nvidia::NvidiaProvider;
-use crate::ocr_chat::{ChatOcrConfig, ChatOcrProvider};
+use crate::ocr_chat::{ChatOcrConfig, ChatOcrProvider, TokenCapField};
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
 use crate::pinecone::PineconeProvider;
@@ -899,7 +899,10 @@ fn build_inner(
                         },
                     );
                 } else if let Some(chat) = &built.chat {
-                    let config = Arc::new(model.ocr_chat.clone().unwrap_or_default());
+                    let mut config = model.ocr_chat.clone().unwrap_or_default();
+                    // The cap goes in the field the kind takes (D7).
+                    config.token_field = TokenCapField::for_kind(spec.kind);
+                    let config = Arc::new(config);
                     inner.ocr.insert(
                         model.id.clone(),
                         OcrRoute {
@@ -2195,6 +2198,7 @@ mod tests {
                             ocr_chat: Some(ChatOcrConfig {
                                 prompt: Some(lumen_core::OcrPrompt::new("SECRET-PROMPT")),
                                 max_tokens: 99,
+                                ..ChatOcrConfig::default()
                             }),
                             ..model("openai/ocr", &[Capability::Chat, Capability::Ocr])
                         },
@@ -2226,6 +2230,11 @@ mod tests {
         let config = chat_backed.chat_ocr.as_deref().expect("chat settings");
         assert_eq!(config.max_tokens, 99);
         assert_eq!(config.prompt_text(), "SECRET-PROMPT");
+        assert_eq!(
+            config.token_field,
+            TokenCapField::MaxCompletionTokens,
+            "kind openai takes max_completion_tokens"
+        );
         assert!(!format!("{chat_backed:?}").contains("SECRET"));
         assert!(
             reg.chat_route("openai/ocr").is_some(),
@@ -2234,7 +2243,10 @@ mod tests {
         let defaults = reg.ocr_route("openai/plain-ocr").expect("default settings");
         assert_eq!(
             defaults.chat_ocr.as_deref(),
-            Some(&ChatOcrConfig::default())
+            Some(&ChatOcrConfig {
+                token_field: TokenCapField::MaxCompletionTokens,
+                ..ChatOcrConfig::default()
+            })
         );
 
         assert!(reg.ocr_route("jina/ocr").is_none());

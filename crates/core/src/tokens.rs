@@ -268,7 +268,18 @@ pub fn estimate_ocr_input(req: &crate::ocr::OcrRequest) -> u64 {
 /// (ADR 027, D10).
 #[must_use]
 pub fn reserve_ocr_output(pages: u64) -> u64 {
-    pages.saturating_mul(crate::ocr::RESERVED_TOKENS_PER_PAGE)
+    reserve_ocr_output_capped(pages, None)
+}
+
+/// [`reserve_ocr_output`] for a model whose own output cap per page is
+/// `cap` (a chat-backed OCR model's `ocr_max_tokens`): the larger of the
+/// cap and the default allowance per page (ADR 027, D10).
+#[must_use]
+pub fn reserve_ocr_output_capped(pages: u64, cap: Option<u32>) -> u64 {
+    let per_page = cap.map_or(crate::ocr::RESERVED_TOKENS_PER_PAGE, |cap| {
+        u64::from(cap).max(crate::ocr::RESERVED_TOKENS_PER_PAGE)
+    });
+    pages.saturating_mul(per_page)
 }
 
 /// `seconds` at `rate` tokens per minute, rounded up; at least 1 for a
@@ -653,6 +664,10 @@ mod tests {
     fn ocr_pages_cost_the_image_estimate_and_reserve_two_thousand_tokens_each() {
         assert_eq!(estimate_ocr_pages(2), 2 * estimate_image_tokens(None));
         assert_eq!(reserve_ocr_output(3), 6_000);
+        // A chat-backed model's own cap, when larger.
+        assert_eq!(reserve_ocr_output_capped(3, Some(8_192)), 24_576);
+        assert_eq!(reserve_ocr_output_capped(3, Some(100)), 6_000);
+        assert_eq!(reserve_ocr_output_capped(3, None), 6_000);
         let req = crate::ocr::OcrRequest::from_json(serde_json::json!({
             "model": "m",
             "document": { "document_url": "https://example.com/a.pdf" },

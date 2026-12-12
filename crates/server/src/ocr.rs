@@ -110,11 +110,19 @@ async fn run(
     }
 
     // Admission BEFORE the upstream call (M5 5.2, D10): per expected page,
-    // the page price, the image token estimate and an output allowance.
+    // the page price, the image token estimate and an output allowance (a
+    // chat-backed primary's own token cap when it asks for more).
     let pricing = state.pricing();
     let expected_pages = req.expected_pages();
     let estimated_input = tokens::estimate_ocr_pages(expected_pages);
-    let reserved_output = tokens::reserve_ocr_output(expected_pages);
+    let reserved_output = tokens::reserve_ocr_output_capped(
+        expected_pages,
+        first
+            .route
+            .chat_ocr
+            .as_deref()
+            .map(|config| config.max_tokens),
+    );
     // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,

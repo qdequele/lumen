@@ -38,9 +38,11 @@ const PDF_DATA_URI: &str =
     "data:application/pdf;base64,JVBERi0xLjcKJcOkw7zDtsOfCjEgMCBvYmoKPDw+PgplbmRvYmoK";
 const REMOTE_IMAGE: &str = "https://images.example.com/scans/page-1.png";
 
-/// Upstreams: an OpenAI-format host (vLLM), a Gemini host and Mistral.
+/// Upstreams: an OpenAI-format host behind kind `openai` (vLLM), one behind
+/// kind `vllm`, a Gemini host and Mistral.
 struct Upstreams {
     vllm: MockServer,
+    selfhost: MockServer,
     google: MockServer,
     mistral: MockServer,
 }
@@ -49,6 +51,7 @@ impl Upstreams {
     async fn start() -> Self {
         Self {
             vllm: MockServer::start().await,
+            selfhost: MockServer::start().await,
             google: MockServer::start().await,
             mistral: MockServer::start().await,
         }
@@ -72,6 +75,19 @@ fn config_text(u: &Upstreams) -> String {
         ocr_max_tokens = 4096
         cost_per_1m_input = 1.0
         cost_per_1m_output = 2.0
+
+        [[providers]]
+        name = "selfhost"
+        kind = "vllm"
+        base_url = "{selfhost}/v1"
+        api_key_env = "LUMEN_TEST_OCR_CHAT_KEY_UNUSED"
+        [[providers.models]]
+        id = "selfhost/dots-ocr"
+        upstream_id = "rednote-hilab/dots.ocr"
+        capabilities = ["ocr"]
+        modalities = ["image"]
+        ocr_max_tokens = 12000
+        ocr_temperature = 0.1
 
         [[providers]]
         name = "google"
@@ -102,6 +118,7 @@ fn config_text(u: &Upstreams) -> String {
         targets = [{{ model = "mistral/ocr" }}, {{ model = "vllm/olmocr" }}]
         "#,
         vllm = u.vllm.uri(),
+        selfhost = u.selfhost.uri(),
         google = u.google.uri(),
         mistral = u.mistral.uri(),
     )
@@ -247,8 +264,11 @@ async fn a_chat_and_ocr_model_transcribes_an_image_through_its_chat_route() {
     assert_eq!(requests.len(), 1);
     let sent: Value = serde_json::from_slice(&requests[0].body).expect("json");
     assert_eq!(sent["model"], "allenai/olmOCR-2-7B");
-    assert_eq!(sent["max_tokens"], 4096);
-    assert_eq!(sent["temperature"], 0.0);
+    // Kind `openai`: the cap is `max_completion_tokens`, and no temperature
+    // is sent when the model sets none (D6, D7).
+    assert_eq!(sent["max_completion_tokens"], 4096);
+    assert!(sent.get("max_tokens").is_none(), "{sent}");
+    assert!(sent.get("temperature").is_none(), "{sent}");
     let messages = sent["messages"].as_array().expect("messages");
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0]["role"], "user");
@@ -276,6 +296,87 @@ async fn a_reply_at_the_token_limit_marks_the_page_truncated() {
     assert_eq!(resp.status(), 200);
     let body: Value = resp.json().await.expect("json");
     assert_eq!(body["pages"][0]["truncated"], true, "{body}");
+}
+
+#[tokio::test]
+async fn an_openai_compatible_kind_gets_max_tokens_and_the_model_temperature() {
+    let u = Upstreams::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(chat_answer("# Page", "stop")))
+        .mount(&u.selfhost)
+        .await;
+    let gw = boot(&u, false).await;
+    let resp = gw
+        .post(&json!({ "model": "selfhost/dots-ocr", "document": image(PNG_DATA_URI) }))
+        .await;
+    assert_eq!(resp.status(), 200);
+    let requests = u.selfhost.received_requests().await.expect("recording");
+    assert_eq!(requests.len(), 1);
+    let sent: Value = serde_json::from_slice(&requests[0].body).expect("json");
+    assert_eq!(sent["max_tokens"], 12000, "{sent}");
+    assert!(sent.get("max_completion_tokens").is_none(), "{sent}");
+    let temperature = sent["temperature"].as_f64().expect("temperature");
+    assert!((temperature - 0.1).abs() < 1e-6, "{sent}");
+}
+
+// ---- D15 does not cover chat-backed models ----
+
+#[tokio::test]
+async fn an_upstream_400_of_a_chat_backed_model_is_a_502_naming_the_provider() {
+    let u = Upstreams::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Unsupported parameter: 'max_tokens' is not supported with this model.",
+                "type": "invalid_request_error",
+                "param": "max_tokens",
+                "code": "unsupported_parameter"
+            }
+        })))
+        .mount(&u.vllm)
+        .await;
+    let gw = boot(&u, false).await;
+    let resp = gw
+        .post(&json!({ "model": "vllm/olmocr", "document": image(PNG_DATA_URI) }))
+        .await;
+    assert_eq!(resp.status(), 502);
+    let err: Value = resp.json().await.expect("json");
+    assert_eq!(err["error"]["code"], "LM-3003", "{err}");
+    let message = err["error"]["message"].as_str().expect("message");
+    assert!(message.contains("vllm"), "{message}");
+    assert!(!message.contains("Unsupported parameter"), "{message}");
+    assert_eq!(calls(&u.vllm).await, 1, "not retried on the same model");
+}
+
+#[tokio::test]
+async fn a_filtered_reply_is_lm_2013_not_an_empty_page() {
+    let u = Upstreams::start().await;
+    mount_vllm(&u, chat_answer("", "content_filter")).await;
+    let gw = boot(&u, false).await;
+    let resp = gw
+        .post(&json!({ "model": "vllm/olmocr", "document": image(PNG_DATA_URI) }))
+        .await;
+    assert_eq!(resp.status(), 400);
+    let err: Value = resp.json().await.expect("json");
+    assert_eq!(err["error"]["code"], "LM-2013", "{err}");
+}
+
+#[tokio::test]
+async fn a_pdf_sent_as_an_image_is_lm_1001_with_no_upstream_call() {
+    let u = Upstreams::start().await;
+    mount_vllm(&u, chat_answer("never", "stop")).await;
+    let gw = boot(&u, false).await;
+    let resp = gw
+        .post(&json!({ "model": "vllm/olmocr", "document": image(PDF_DATA_URI) }))
+        .await;
+    assert_eq!(resp.status(), 400);
+    let err: Value = resp.json().await.expect("json");
+    assert_eq!(err["error"]["code"], "LM-1001", "{err}");
+    let message = err["error"]["message"].as_str().expect("message");
+    assert!(message.contains("application/pdf"), "{message}");
+    assert_eq!(calls(&u.vllm).await, 0);
 }
 
 // ---- Refused before any upstream call ----
@@ -537,4 +638,72 @@ fn config_refuses_bad_ocr_prompts_and_token_caps_without_quoting_the_prompt() {
     )
     .expect("valid");
     assert!(!format!("{ok:?}").contains("SENTINEL"));
+}
+
+/// D6, D7: a kind with no chat route refuses the OCR prompt fields as a
+/// native OCR kind does, and the bounds themselves load.
+#[test]
+fn config_refuses_ocr_prompt_fields_on_kinds_without_chat_and_takes_the_bounds() {
+    // The bounds of the cap and the temperature, and the temperature on a
+    // model that sends no prompt.
+    for (case, kind, field) in [
+        ("tokens over the bound", "openai", "ocr_max_tokens = 65537"),
+        ("negative temperature", "openai", "ocr_temperature = -0.1"),
+        ("temperature over 2", "openai", "ocr_temperature = 2.5"),
+        ("temperature not finite", "openai", "ocr_temperature = nan"),
+        (
+            "temperature on native mistral",
+            "mistral",
+            "ocr_temperature = 0.1",
+        ),
+    ] {
+        let text = one_model(kind, &format!("capabilities = [\"ocr\"]\n        {field}"));
+        let err = Config::load_text(&text, "test")
+            .err()
+            .unwrap_or_else(|| panic!("{case}: accepted"))
+            .to_string();
+        assert!(err.contains("ocr_"), "{case}: {err}");
+        assert!(err.contains("p/m"), "{case}: {err}");
+    }
+    let chat_only = one_model(
+        "openai",
+        "capabilities = [\"chat\"]\n        ocr_temperature = 0.1",
+    );
+    let err = Config::load_text(&chat_only, "test")
+        .expect_err("temperature on a chat-only model")
+        .to_string();
+    assert!(err.contains("ocr_temperature"), "{err}");
+
+    // A kind with no chat route (and so no chat-backed OCR) refuses every
+    // OCR prompt field, as a native OCR kind does.
+    for kind in ["jina", "tei", "voyage", "textract", "document_ai"] {
+        for field in [
+            "ocr_prompt = \"SENTINEL prompt\"",
+            "ocr_max_tokens = 100",
+            "ocr_temperature = 0.1",
+        ] {
+            let text = one_model(kind, &format!("capabilities = [\"ocr\"]\n        {field}"));
+            let err = Config::load_text(&text, "test")
+                .err()
+                .unwrap_or_else(|| panic!("{kind} {field}: accepted"))
+                .to_string();
+            assert!(err.contains("ocr_"), "{kind} {field}: {err}");
+            assert!(!err.contains("SENTINEL"), "{kind} {field}: {err}");
+        }
+    }
+
+    // Valid: the bounds themselves.
+    for fields in [
+        "ocr_max_tokens = 65536\n        ocr_temperature = 2.0",
+        "ocr_max_tokens = 1\n        ocr_temperature = 0.0",
+    ] {
+        Config::load_text(
+            &one_model(
+                "vllm",
+                &format!("capabilities = [\"ocr\"]\n        {fields}"),
+            ),
+            "test",
+        )
+        .unwrap_or_else(|e| panic!("{fields}: {e}"));
+    }
 }

@@ -157,6 +157,37 @@ impl ProviderKind {
         )
     }
 
+    /// Whether this kind has a chat route (`ChatProvider`). The kinds that
+    /// serve only embeddings, rerank, decisions, images, speech to text or
+    /// OCR do not.
+    #[must_use]
+    pub const fn serves_chat(self) -> bool {
+        !matches!(
+            self,
+            ProviderKind::Tei
+                | ProviderKind::Jina
+                | ProviderKind::Voyage
+                | ProviderKind::Mixedbread
+                | ProviderKind::Pinecone
+                | ProviderKind::Nvidia
+                | ProviderKind::Quiver
+                | ProviderKind::Elevenlabs
+                | ProviderKind::AzureDocumentIntelligence
+                | ProviderKind::Textract
+                | ProviderKind::DocumentAi
+                | ProviderKind::Typesafe
+        )
+    }
+
+    /// Whether an `ocr` model of this kind is served through its chat route
+    /// (ADR 027, D6): a kind with chat and no native OCR route. Only such a
+    /// model sends a prompt, so only it takes `ocr_prompt`, `ocr_max_tokens`
+    /// and `ocr_temperature`.
+    #[must_use]
+    pub const fn serves_ocr_through_chat(self) -> bool {
+        self.serves_chat() && !self.serves_ocr_natively()
+    }
+
     /// Whether this kind honours the provider's `api_version` (the Azure
     /// kinds); every other kind would ignore it.
     #[must_use]

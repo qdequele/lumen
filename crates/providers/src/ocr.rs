@@ -4,8 +4,8 @@
 //! An OCR call carries a document the gateway does not check (base64, file
 //! type, page count) and fields it forwards unread, so:
 //!
-//! - an upstream 400, 413, 415 or 422 is the client's document, not an
-//!   upstream fault: [`document_refusal`] turns it into
+//! - on a native OCR call, an upstream 400, 413, 415 or 422 is the client's
+//!   document, not an upstream fault: [`document_refusal`] turns it into
 //!   [`ProviderError::UnsupportedInput`] (400 `LM-1001`, naming the provider
 //!   and the upstream status, never the upstream's message), which is never
 //!   retried, never a breaker failure and never a fallback trigger. 401, 403,
@@ -15,8 +15,11 @@
 //!   or `data:` URI ([`crate::mapping::DOCUMENT_URL_MARKERS`]), since it can
 //!   quote the document's (signed) URL or its bytes.
 //!
-//! A provider wraps its whole upstream call in [`ocr_upstream_call`], which
-//! applies both, whatever transport or chat provider it goes through. A
+//! A native OCR provider (Mistral, the document services) wraps its whole
+//! upstream call in [`ocr_upstream_call`], which applies both, whatever
+//! transport it goes through. A chat-backed OCR model wraps its chat call in
+//! [`ocr_log_cuts`], the cut only: the gateway writes that request (prompt,
+//! token cap), so an upstream 400 there keeps the class chat gives it. A
 //! vendor that names a refused document by its own error code rather than
 //! by the status alone (Textract, Document AI, a failed Azure analysis) maps
 //! it with [`document_code_refusal`], the same client fault naming the code.
@@ -40,25 +43,35 @@ pub const DOCUMENT_REFUSAL_STATUSES: [u16; 4] = [400, 413, 415, 422];
 
 /// D15: an upstream 400, 413, 415 or 422 (unclassified by its body) becomes
 /// a client fault naming the provider and the status; every other error is
-/// returned as is.
+/// returned as is. Each refusal is logged at `warn` with the provider and
+/// the upstream status only, so the operator sees it even when the upstream
+/// body was not JSON (an HTML 413 page) and so logged nothing.
 #[must_use]
 pub fn document_refusal(error: ProviderError) -> ProviderError {
     match error {
         ProviderError::Upstream {
             provider, status, ..
-        } if DOCUMENT_REFUSAL_STATUSES.contains(&status) => ProviderError::UnsupportedInput {
-            provider,
-            reason: format!(
-                "the document it was sent (upstream HTTP {status}): check the document's \
-                 format, size and pages"
-            ),
-        },
+        } if DOCUMENT_REFUSAL_STATUSES.contains(&status) => {
+            tracing::warn!(
+                provider = %provider,
+                upstream_status = status,
+                "OCR upstream refused the document; answered as a client error"
+            );
+            ProviderError::UnsupportedInput {
+                provider,
+                reason: format!(
+                    "the document it was sent (upstream HTTP {status}): check the document's \
+                     format, size and pages"
+                ),
+            }
+        }
         other => other,
     }
 }
 
-/// Run one OCR upstream call: upstream error details it logs are cut at the
-/// first URL or `data:` URI, and a document refusal is mapped by
+/// Run one native OCR upstream call (Mistral, the document services):
+/// upstream error details it logs are cut at the first URL or `data:` URI
+/// ([`ocr_log_cuts`]), and a document refusal is mapped by
 /// [`document_refusal`]. Cancellation is the wrapped future's own.
 ///
 /// # Errors
@@ -67,9 +80,15 @@ pub async fn ocr_upstream_call<T, F>(fut: F) -> Result<T, ProviderError>
 where
     F: Future<Output = Result<T, ProviderError>>,
 {
-    with_error_detail_cuts(DOCUMENT_URL_MARKERS, fut)
-        .await
-        .map_err(document_refusal)
+    ocr_log_cuts(fut).await.map_err(document_refusal)
+}
+
+/// Run one OCR upstream call with the upstream error details it logs cut at
+/// the first URL or `data:` URI ([`DOCUMENT_URL_MARKERS`]), its errors
+/// unchanged. The chat-backed adapter's call: the gateway wrote that
+/// request, so an upstream 400 keeps the class chat gives it (ADR 027, D15).
+pub async fn ocr_log_cuts<F: Future>(fut: F) -> F::Output {
+    with_error_detail_cuts(DOCUMENT_URL_MARKERS, fut).await
 }
 
 /// Longest vendor error code named in a client error or a log line.
@@ -96,14 +115,20 @@ pub fn safe_code(code: &str) -> &str {
 /// D15 for a vendor that names the refusal by its own error code: the same
 /// client fault as [`document_refusal`] (400 `LM-1001`), naming the provider
 /// and the code (made safe by [`safe_code`]), never the upstream's message.
+/// Logged at `warn` with the provider and the code only.
 #[must_use]
 pub fn document_code_refusal(provider: &str, code: &str) -> ProviderError {
+    let code = safe_code(code);
+    tracing::warn!(
+        provider,
+        upstream_error_code = code,
+        "OCR upstream refused the document; answered as a client error"
+    );
     ProviderError::UnsupportedInput {
         provider: provider.to_owned(),
         reason: format!(
-            "the document it was sent (upstream error {}): check the document's format, \
-             size and pages",
-            safe_code(code)
+            "the document it was sent (upstream error {code}): check the document's format, \
+             size and pages"
         ),
     }
 }

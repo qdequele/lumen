@@ -67,6 +67,13 @@ All notable changes to LUMEN are documented here. The format is based on
   and reserved per expected page at admission. The admin usage filter takes
   `capability=ocr`.
 
+### Fixed
+
+- **Bedrock no longer drops an image it cannot send.** An image part that
+  is not a base64 PNG, JPEG, GIF or WebP `data:` URI (a TIFF, for example)
+  was left out of the Converse request, so the model answered without it.
+  It is now refused before any call, `400 LM-1001` naming the media type.
+
 ## [0.14.1] - 2026-12-10
 
 ### Security

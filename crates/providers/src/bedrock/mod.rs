@@ -398,7 +398,7 @@ impl BedrockProvider {
             &req.extra,
             UNSUPPORTED_CHAT_FIELDS,
         )?;
-        let body = serialize_body(&req)?;
+        let body = serialize_body(&req, &self.provider_name)?;
         let path = Self::path(&req.model, "converse-stream");
         let bytes = self.open(&path, body, &cancel).await?;
         let translator = BedrockStreamTranslator::new(
@@ -530,10 +530,57 @@ fn map_finish_reason(stop_reason: Option<&str>) -> Option<String> {
 }
 
 /// Serialize a [`ChatRequest`] into the exact Converse request bytes to sign
-/// and send.
-fn serialize_body(req: &ChatRequest) -> Result<Vec<u8>, ProviderError> {
+/// and send, after [`check_images`].
+fn serialize_body(req: &ChatRequest, provider: &str) -> Result<Vec<u8>, ProviderError> {
+    check_images(req, provider)?;
     serde_json::to_vec(&translate_request(req))
         .map_err(|e| ProviderError::Translation(format!("bedrock request: {e}")))
+}
+
+/// Every image part must translate to a Converse `image` block: a base64
+/// `data:` URI of a format Converse takes (PNG, JPEG, GIF, WebP). Any other
+/// image is refused (`UnsupportedInput`, naming its media type, never its
+/// data) rather than dropped, so the model never answers without the image
+/// it was asked about.
+fn check_images(req: &ChatRequest, provider: &str) -> Result<(), ProviderError> {
+    let images = req.messages.iter().filter_map(|m| match &m.content {
+        Some(MessageContent::Parts(parts)) => {
+            Some(parts.iter().filter_map(|p| p.image_url.as_ref()))
+        }
+        _ => None,
+    });
+    for image in images.flatten() {
+        if converse_image_block(image).is_some() {
+            continue;
+        }
+        let what = match image.as_data_uri() {
+            Some(data) => format!(
+                "an image of media type {}",
+                shown_media_type(&data.media_type)
+            ),
+            None => "an image that is not a base64 data: URI".to_owned(),
+        };
+        return Err(ProviderError::UnsupportedInput {
+            provider: provider.to_owned(),
+            reason: format!("{what} (Converse takes PNG, JPEG, GIF and WebP images)"),
+        });
+    }
+    Ok(())
+}
+
+/// A client's media type fit to name in an error: a short token of letters,
+/// digits and `/ + . - _`, else `unknown`.
+fn shown_media_type(media_type: &str) -> &str {
+    let ok = !media_type.is_empty()
+        && media_type.len() <= 100
+        && media_type
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'+' | b'.' | b'-' | b'_'));
+    if ok {
+        media_type
+    } else {
+        "unknown"
+    }
 }
 
 /// Build the Converse request body from an OpenAI-shaped [`ChatRequest`]. The
@@ -637,8 +684,9 @@ fn push_message(messages: &mut Vec<ConverseMessage>, role: &str, content: Vec<se
 
 /// Build a Converse message `content` array. Text-only messages become a single
 /// `text` block; messages with images become interleaved `text`/`image` blocks.
-/// Remote image URLs are dropped here (the gateway rejects them earlier via
-/// [`ChatProvider::accepts_remote_image_url`] returning `false`).
+/// An image that does not translate never reaches here: [`check_images`]
+/// refuses the request first (a remote URL is also refused earlier by the
+/// gateway, [`ChatProvider::accepts_remote_image_url`] being `false`).
 fn converse_content(content: Option<&MessageContent>, text: &str) -> Vec<serde_json::Value> {
     match content {
         Some(MessageContent::Parts(parts)) if parts.iter().any(|p| p.image_url.is_some()) => {
@@ -843,7 +891,7 @@ impl ChatProvider for BedrockProvider {
             &req.extra,
             UNSUPPORTED_CHAT_FIELDS,
         )?;
-        let body = serialize_body(&req)?;
+        let body = serialize_body(&req, &self.provider_name)?;
         let path = Self::path(&req.model, "converse");
         let bytes = self.send(&path, body, &cancel).await?;
         let parsed: ConverseResponse = serde_json::from_slice(&bytes)
@@ -1305,6 +1353,57 @@ mod tests {
             blocks[1]["image"],
             json!({ "format": "png", "source": { "bytes": "AAAA" } })
         );
+    }
+
+    #[test]
+    fn an_image_converse_cannot_take_is_refused_not_dropped() {
+        let image = |url: &str| {
+            request(vec![ChatMessage {
+                role: "user".to_owned(),
+                content: Some(MessageContent::Parts(vec![
+                    ContentPart {
+                        kind: "text".to_owned(),
+                        text: Some("read it".to_owned()),
+                        image_url: None,
+                        extra: serde_json::Map::new(),
+                    },
+                    ContentPart {
+                        kind: "image_url".to_owned(),
+                        text: None,
+                        image_url: Some(ImageUrl {
+                            url: url.to_owned(),
+                            detail: None,
+                        }),
+                        extra: serde_json::Map::new(),
+                    },
+                ])),
+                name: None,
+                extra: serde_json::Map::new(),
+            }])
+        };
+        let err =
+            serialize_body(&image("data:image/tiff;base64,SUkqAAgAAAA="), "bedrock").unwrap_err();
+        match &err {
+            ProviderError::UnsupportedInput { provider, reason } => {
+                assert_eq!(provider, "bedrock");
+                assert!(reason.contains("image/tiff"), "{reason}");
+                assert!(!reason.contains("SUkqAAgAAAA"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            lumen_core::GatewayError::from_provider("bedrock", err).code(),
+            "LM-1001"
+        );
+        let remote = serialize_body(&image("https://x.example/a.png"), "bedrock").unwrap_err();
+        assert!(
+            matches!(remote, ProviderError::UnsupportedInput { .. }),
+            "{remote:?}"
+        );
+        // A format Converse takes still serializes, with its image.
+        let body = serialize_body(&image("data:image/jpeg;base64,AAAA"), "bedrock").unwrap();
+        let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(out["messages"][0]["content"][1]["image"]["format"], "jpeg");
     }
 
     #[test]

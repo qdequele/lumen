@@ -327,3 +327,60 @@ async fn a_failed_call_releases_its_reservation() {
     }
     assert_eq!(calls(&a).await, 3);
 }
+
+/// A chat-backed OCR model on kind `openai`, priced on output tokens only
+/// ($100 per million), with the token cap `cap`.
+fn chat_config(upstream: &str, cap: u32) -> String {
+    format!(
+        r#"
+        [[providers]]
+        name = "vllm"
+        kind = "openai"
+        base_url = "{upstream}/v1"
+        api_key_env = "LUMEN_TEST_OCR_RESILIENCE_KEY_UNUSED"
+        [[providers.models]]
+        id = "vllm/ocr"
+        upstream_id = "olmocr"
+        capabilities = ["ocr"]
+        ocr_max_tokens = {cap}
+        cost_per_1m_input = 0.0
+        cost_per_1m_output = 100.0
+        "#
+    )
+}
+
+/// D10: admission of a chat-backed model reserves its own token cap per
+/// page when it is above the default 2000 tokens, so a key cannot start a
+/// call whose worst case its budget does not cover.
+#[tokio::test]
+async fn a_chat_backed_model_reserves_its_own_token_cap() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "c", "object": "chat.completion", "created": 1, "model": "olmocr",
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": "# Page" }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        })))
+        .mount(&upstream)
+        .await;
+    let body = json!({ "model": "vllm/ocr", "document": image() });
+
+    // 50 000 tokens at $100 per million: $5 cannot be reserved from $1.
+    let gw = boot(&chat_config(&upstream.uri(), 50_000), Some(1.0)).await;
+    let resp = gw.post(&body).await;
+    assert_eq!(resp.status(), 402);
+    let err: Value = resp.json().await.expect("json");
+    assert_eq!(err["error"]["code"], "LM-4001", "{err}");
+    assert_eq!(
+        calls(&upstream).await,
+        0,
+        "refused before any upstream call"
+    );
+
+    // A cap under the default reserves the default 2000 tokens: $0.20.
+    let gw = boot(&chat_config(&upstream.uri(), 1_000), Some(1.0)).await;
+    let resp = gw.post(&body).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(calls(&upstream).await, 1);
+}

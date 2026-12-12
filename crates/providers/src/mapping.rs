@@ -234,9 +234,12 @@ const REQUEST_ECHO_MARKERS: &[&str] = &["'input'", "\"input\"", "input_value", "
 
 /// Where an upstream message starts quoting a document by its address: a
 /// remote URL (a signed URL is a secret) or a `data:` URI. Matched without
-/// regard to case, at the start of a word. Only the calls that carry a
-/// document cut there (OCR, ADR 027 D13 and D15, through
-/// [`with_error_detail_cuts`]): elsewhere an upstream's URL (a docs link, a
+/// regard to case: a scheme ending in `://` anywhere in the message (a URL
+/// glued to the text before it, `u003dhttps://`, is still a URL), `data:`
+/// only where it starts a word and is followed by a character that is not
+/// whitespace (so `Invalid data: ...` or `...base64.data: The image ...` is
+/// prose, not a URI). Only the calls that carry a document cut there (OCR,
+/// ADR 027 D13 and D15, through [`with_error_detail_cuts`]): elsewhere an upstream's URL (a docs link, a
 /// console page) stays readable on purpose.
 pub const DOCUMENT_URL_MARKERS: &[&str] = &["http://", "https://", "data:"];
 
@@ -248,8 +251,8 @@ tokio::task_local! {
 
 /// Run `fut` with the upstream error details it logs (through
 /// [`classify_error`], whatever the provider and transport) also cut at the
-/// first of `markers` (lowercase; matched without regard to case, at the
-/// start of a word). Used by every OCR call with [`DOCUMENT_URL_MARKERS`],
+/// first of `markers` (lowercase; matched without regard to case, by the
+/// rule of [`DOCUMENT_URL_MARKERS`]). Used by every OCR call with [`DOCUMENT_URL_MARKERS`],
 /// so a native OCR upstream and a chat provider serving OCR share it. The
 /// markers hold for every await inside `fut` on the same task.
 pub async fn with_error_detail_cuts<F: Future>(
@@ -281,7 +284,7 @@ pub fn upstream_error_detail(body: &[u8]) -> Option<String> {
 
 /// [`upstream_error_detail`], also cut at the first of `extra` (lowercase
 /// markers such as [`DOCUMENT_URL_MARKERS`], matched without regard to case
-/// and only at the start of a word, so `metadata:` is not a `data:` URI).
+/// by [`first_marker`]'s rule, so `metadata:` is not a `data:` URI).
 #[must_use]
 pub fn upstream_error_detail_cut(body: &[u8], extra: &[&str]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
@@ -291,7 +294,7 @@ pub fn upstream_error_detail_cut(body: &[u8], extra: &[&str]) -> Option<String> 
         .filter_map(|m| message.find(m))
         .min()
         .map_or(message, |at| &message[..at]);
-    let message = match first_word_marker(message, extra) {
+    let message = match first_marker(message, extra) {
         Some(at) => &message[..at],
         None => message,
     };
@@ -308,9 +311,12 @@ pub fn upstream_error_detail_cut(body: &[u8], extra: &[&str]) -> Option<String> 
 }
 
 /// Byte offset of the first of `markers` (lowercase) in `text`, matched
-/// without regard to ASCII case, where it starts a word (at the start of the
-/// text or after a character that is not a letter or a digit).
-fn first_word_marker(text: &str, markers: &[&str]) -> Option<usize> {
+/// without regard to ASCII case. A marker ending in `://` (a URL scheme)
+/// matches anywhere, glued to a word or not. Any other marker (`data:`)
+/// matches only where it starts a word (at the start of the text or after
+/// a character that is not a letter or a digit) and is followed by a
+/// character that is not whitespace, as the body of a URI is.
+fn first_marker(text: &str, markers: &[&str]) -> Option<usize> {
     if markers.is_empty() {
         return None;
     }
@@ -320,10 +326,18 @@ fn first_word_marker(text: &str, markers: &[&str]) -> Option<usize> {
         .iter()
         .filter_map(|marker| {
             lower.match_indices(marker).map(|(at, _)| at).find(|&at| {
-                lower[..at]
+                if marker.ends_with("://") {
+                    return true;
+                }
+                let starts_word = lower[..at]
                     .chars()
                     .next_back()
-                    .is_none_or(|c| !c.is_alphanumeric())
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let followed = lower[at + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace());
+                starts_word && followed
             })
         })
         .min()
@@ -642,6 +656,51 @@ mod tests {
         // A message that starts with the URL leaves nothing to log.
         let bare = br#"{"message":"http://x/a.pdf: not found"}"#;
         assert_eq!(upstream_error_detail_cut(bare, DOCUMENT_URL_MARKERS), None);
+    }
+
+    #[test]
+    fn a_url_is_cut_wherever_it_starts() {
+        let cut = |message: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap();
+            upstream_error_detail_cut(&body, DOCUMENT_URL_MARKERS)
+        };
+        // After a newline, glued to an escaped `=`, glued to a word.
+        assert_eq!(
+            cut("could not fetch\nhttps://x.example/a.pdf?sig=S").as_deref(),
+            Some("could not fetch")
+        );
+        assert_eq!(
+            cut("bad url=u003dhttps://x.example/a.pdf?sig=S").as_deref(),
+            Some("bad url=u003d")
+        );
+        assert_eq!(cut("fetchhttp://x.example/a.pdf").as_deref(), Some("fetch"));
+    }
+
+    #[test]
+    fn data_is_cut_only_where_a_uri_follows() {
+        let cut = |message: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap();
+            upstream_error_detail_cut(&body, DOCUMENT_URL_MARKERS)
+        };
+        // Prose: a word followed by a space, or nothing.
+        let prose = "messages.0.content.0.image.source.base64.data: The image was specified \
+                     using the image/png media type";
+        assert_eq!(cut(prose).as_deref(), Some(prose));
+        assert_eq!(
+            cut("Invalid data: expected an image").as_deref(),
+            Some("Invalid data: expected an image")
+        );
+        assert_eq!(cut("missing data:").as_deref(), Some("missing data:"));
+        // A URI: the next character is its body.
+        assert_eq!(
+            cut("bad image data:image/png;base64,iVBORw0KGgo").as_deref(),
+            Some("bad image")
+        );
+        // Still only at the start of a word.
+        assert_eq!(
+            cut("metadata:image/png is unknown").as_deref(),
+            Some("metadata:image/png is unknown")
+        );
     }
 
     #[tokio::test]
