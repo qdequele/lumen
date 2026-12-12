@@ -131,7 +131,8 @@ What a chat-backed model takes and answers:
 - A reply the upstream filtered or refused (`finish_reason`
   `content_filter` or `refusal`, or no content and a `refusal`) is
   `400 LM-2013`, as on chat, never an empty page. An empty reply that
-  stopped normally is a page with empty `markdown`, not an error.
+  stopped normally is a page with empty `markdown`, not an error; a reply
+  with no choice at all is `502 LM-3002`.
 - **Usage** is the upstream's token counts, so it is not marked estimated
   when the upstream reports them. Cost is the token prices, plus
   `cost_per_page` when set.
@@ -206,7 +207,8 @@ scheme, host and port); the gateway follows no redirect. Each page's text is
 cut from the result's `content` by the page's spans. A `failed` analysis
 whose error code names the content (`InvalidContent`, `UnsupportedContent`,
 ...) is `400 LM-1001`; any other failure, and a `succeeded` status with no
-result, is a `502` naming the provider.
+result (no `analyzeResult`, or one with no `content` or no page), is a `502`
+naming the provider, never an empty page.
 
 ### AWS Textract
 
@@ -247,7 +249,8 @@ the gateway reads the class: rejected credentials (`AccessDeniedException`,
 (`ThrottlingException`, `ProvisionedThroughputExceededException`,
 `LimitExceededException`) a rate limit, never a client fault. A page's text
 is its `LINE` blocks in the order returned, one per line; an image with no
-text is one page with empty `markdown`.
+text is one page with empty `markdown`. An answer with neither `Blocks` nor
+`DocumentMetadata` carries no result: `502 LM-3002`, never an empty page.
 
 ### Google Document AI
 
@@ -286,7 +289,9 @@ becomes Document AI's 1-based `individualPageSelector`. A remote URL is
 cut out of the document's text by the page layout's text segments (by
 character position, in code points), and
 `dimensions` is the page's `width`, `height` and `unit` as Document AI
-reports them. A 400 `INVALID_ARGUMENT` (a format, size or page count it
+reports them. A document with text and no page is one page holding the whole
+text; an answer with no `document`, or a document with neither text nor
+pages, is `502 LM-3002`, never an empty page. A 400 `INVALID_ARGUMENT` (a format, size or page count it
 refuses) is `400 LM-1001` naming that status. Any other 400, such as
 `FAILED_PRECONDITION` (a processor that is not enabled or not ready), is the
 operator's setup: `502 LM-3003` naming the provider, not retried. A rejected
@@ -423,6 +428,7 @@ and billed, upstream. A virtual model's fallback targets still run.
 | An inline document that is not an image, to a chat-backed model | `400 LM-1001` naming its media type, before any upstream call |
 | A chat-backed model's upstream refuses the call (a 400, 413, 415 or 422) | As on chat: `502 LM-3003` naming the provider, or `LM-2012` / `LM-2013` |
 | A chat-backed model's reply was filtered or refused | `400 LM-2013` |
+| An upstream success that carries no result: Mistral with no `pages`, Textract with neither `Blocks` nor `DocumentMetadata`, Document AI with no `document` (or one with neither text nor pages), a chat-backed reply with no choice, page ranges that cover the text more than twice | `502 LM-3002` naming the provider, never an empty page that is counted and billed. A `succeeded` Azure analysis with no result is `502 LM-3003` |
 | Other upstream failures (401, 403, 404, 429, 5xx, a timeout) | The usual upstream codes, naming the provider (see [Error codes](errors.md)) |
 
 The gateway does not check the document's base64, file type or page count,

@@ -436,6 +436,44 @@ async fn a_success_with_no_result_is_an_upstream_error() {
     );
 }
 
+/// A `succeeded` status whose `analyzeResult` holds no page (an empty
+/// object, or no `pages`) is a malformed answer too, never one blank page
+/// that is counted and billed. A blank page Azure reports is still a page
+/// (see `an_empty_document_is_pages_with_empty_markdown`).
+#[tokio::test]
+async fn a_success_with_an_empty_result_is_an_upstream_error() {
+    for result in [
+        json!({}),
+        json!({ "content": "x" }),
+        json!({ "content": "x", "pages": [] }),
+        json!({ "pages": [{ "pageNumber": 1, "spans": [] }] }),
+    ] {
+        let mock = MockServer::start().await;
+        mount_submit(&mock, accepted(&location(&mock), Some("1"))).await;
+        mount_poll(
+            &mock,
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "status": "succeeded", "analyzeResult": result })),
+        )
+        .await;
+        let err = provider(&mock)
+            .ocr(pdf_request(), CancellationToken::new())
+            .await
+            .expect_err("an empty result");
+        assert!(
+            matches!(
+                &err,
+                ProviderError::Upstream {
+                    status: 502,
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{result}: {err:?}"
+        );
+    }
+}
+
 /// The gateway's client follows no redirect: a 307 on the submit or on the
 /// poll, pointing at another host, never reaches it (nor sends it the key).
 #[tokio::test]

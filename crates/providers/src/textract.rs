@@ -255,7 +255,7 @@ impl TextractProvider {
             .map_err(|refusal| classify(provider, &refusal))?;
         let parsed: DetectResponse =
             serde_json::from_slice(&answer.body).map_err(|e| shape_error("textract", &e))?;
-        Ok(build_response(inline.decoded_len(), parsed))
+        build_response(inline.decoded_len(), parsed)
     }
 }
 
@@ -290,11 +290,15 @@ struct DocumentBytes<'a> {
     bytes: &'a str,
 }
 
+/// The answer. `Blocks` and `DocumentMetadata` are both optional here so
+/// that an answer carrying neither reads as no result (a shape error) rather
+/// than as one empty page; a blank page has its `PAGE` block or its
+/// metadata.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct DetectResponse {
     #[serde(default)]
-    blocks: Vec<Block>,
+    blocks: Option<Vec<Block>>,
     #[serde(default)]
     document_metadata: Option<DocumentMetadata>,
 }
@@ -380,10 +384,20 @@ fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
 
 /// The gateway's response: one page per page number seen (`PAGE` or `LINE`
 /// blocks; a block without `Page` is page 1), its `LINE` texts in the order
-/// returned joined with a newline. No block at all is one empty page.
-fn build_response(doc_size: u64, parsed: DetectResponse) -> OcrResponse {
+/// returned joined with a newline. No block at all, with the document's
+/// metadata or an empty `Blocks`, is one empty page.
+///
+/// # Errors
+/// A shape error when the answer has neither `Blocks` nor
+/// `DocumentMetadata`: no result, never a page to count and bill.
+fn build_response(doc_size: u64, parsed: DetectResponse) -> Result<OcrResponse, ProviderError> {
+    if parsed.blocks.is_none() && parsed.document_metadata.is_none() {
+        return Err(ProviderError::Translation(
+            "textract response has neither Blocks nor DocumentMetadata".to_owned(),
+        ));
+    }
     let mut pages: BTreeMap<u32, Vec<String>> = BTreeMap::new();
-    for block in parsed.blocks {
+    for block in parsed.blocks.unwrap_or_default() {
         let page = block.page.unwrap_or(1);
         match block.kind.as_deref() {
             Some("PAGE") => {
@@ -407,7 +421,7 @@ fn build_response(doc_size: u64, parsed: DetectResponse) -> OcrResponse {
         .document_metadata
         .and_then(|m| m.pages)
         .unwrap_or_else(|| u64::try_from(pages.len()).unwrap_or(u64::MAX));
-    OcrResponse {
+    Ok(OcrResponse {
         // Textract names no model in its answer: the gateway fills in the
         // id of the model that served (ADR 027).
         model: String::new(),
@@ -419,7 +433,7 @@ fn build_response(doc_size: u64, parsed: DetectResponse) -> OcrResponse {
         },
         usage: None,
         extra: serde_json::Map::new(),
-    }
+    })
 }
 
 #[cfg(test)]

@@ -331,9 +331,10 @@ struct PageSelector {
     pages: Vec<u32>,
 }
 
+/// The answer: `document` is required (a success without it is a shape
+/// error, never an empty page).
 #[derive(Deserialize)]
 struct ProcessResponse {
-    #[serde(default)]
     document: Document,
 }
 
@@ -433,9 +434,17 @@ fn classify(provider: &str, refusal: &Refusal) -> ProviderError {
 }
 
 /// The gateway's response: one page per Document AI page (`index =
-/// pageNumber - 1`), its text cut out of `document.text`; no page at all is
-/// one page with the whole text.
+/// pageNumber - 1`), its text cut out of `document.text`; a document with
+/// text and no page is one page with the whole text, and one with neither
+/// is a shape error.
 fn build_response(doc_size: u64, document: Document) -> Result<OcrResponse, ProviderError> {
+    if document.pages.is_empty() && document.text.is_empty() {
+        // Neither text nor a page: no result, not a blank page (a blank
+        // page is reported as a page).
+        return Err(ProviderError::Translation(
+            "document_ai response has a document with neither text nor pages".to_owned(),
+        ));
+    }
     let mut spans = Vec::with_capacity(document.pages.len());
     for page in &document.pages {
         let segments = page
@@ -452,7 +461,7 @@ fn build_response(doc_size: u64, document: Document) -> Result<OcrResponse, Prov
         }
         spans.push(ranges);
     }
-    let texts = cut_text(&document.text, &spans);
+    let texts = cut_text("document_ai", &document.text, &spans)?;
     let mut seen = BTreeSet::new();
     let mut pages: Vec<OcrPage> = Vec::with_capacity(document.pages.len());
     for (position, (page, markdown)) in document.pages.into_iter().zip(texts).enumerate() {

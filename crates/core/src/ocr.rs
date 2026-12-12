@@ -742,8 +742,9 @@ pub struct OcrResponse {
     /// The model that answered, as the upstream names it.
     #[serde(default)]
     pub model: String,
-    /// The pages, in the upstream's order.
-    #[serde(default)]
+    /// The pages, in the upstream's order. Required when read from an
+    /// upstream: a success with no `pages` is a shape error, never an empty
+    /// answer that is counted and billed.
     pub pages: Vec<OcrPage>,
     /// The upstream's accounting of the document.
     #[serde(default)]

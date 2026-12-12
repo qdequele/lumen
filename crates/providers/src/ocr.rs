@@ -197,14 +197,28 @@ pub(crate) fn shape_error(what: &str, e: &serde_json::Error) -> ProviderError {
     ))
 }
 
+/// How many times the source text the pages cut from it may hold in all.
+/// Real pages do not overlap, so their total is at most the text; a
+/// malformed answer whose ranges overlap many times over would otherwise
+/// make the gateway build pages far larger than the answer it received.
+pub const MAX_CUT_FACTOR: usize = 2;
+
 /// Cut `text` into one string per page, each the concatenation of its
 /// `[start, end)` ranges given in Unicode code points (a page with no range
 /// is empty). Offsets past the end are clamped to it and an inverted range
 /// is empty, so a vendor's bad offset never panics. The code point to byte
 /// conversion is ONE pass over `text` for every page together, after
 /// sorting the distinct boundaries (no rescan per page or per range).
-#[must_use]
-pub fn cut_text(text: &str, pages: &[Vec<(u64, u64)>]) -> Vec<String> {
+///
+/// # Errors
+/// A shape error (`LM-3002`) naming `what`, before copying past the bound,
+/// when the pages would hold more than [`MAX_CUT_FACTOR`] times the text's
+/// bytes in all (ranges overlapping over and over).
+pub fn cut_text(
+    what: &str,
+    text: &str,
+    pages: &[Vec<(u64, u64)>],
+) -> Result<Vec<String>, ProviderError> {
     let mut bounds: Vec<u64> = pages
         .iter()
         .flatten()
@@ -239,19 +253,27 @@ pub fn cut_text(text: &str, pages: &[Vec<(u64, u64)>]) -> Vec<String> {
             .and_then(|i| bytes.get(i).copied())
             .unwrap_or(text.len())
     };
-    pages
-        .iter()
-        .map(|ranges| {
-            let mut out = String::new();
-            for &(start, end) in ranges {
-                let (from, to) = (byte_of(start), byte_of(end));
-                if from < to {
-                    out.push_str(text.get(from..to).unwrap_or_default());
+    let limit = text.len().saturating_mul(MAX_CUT_FACTOR);
+    let mut copied: usize = 0;
+    let mut out = Vec::with_capacity(pages.len());
+    for ranges in pages {
+        let mut page = String::new();
+        for &(start, end) in ranges {
+            let (from, to) = (byte_of(start), byte_of(end));
+            if from < to {
+                copied = copied.saturating_add(to - from);
+                if copied > limit {
+                    return Err(ProviderError::Translation(format!(
+                        "{what} response has page ranges that cover its text more than \
+                         {MAX_CUT_FACTOR} times"
+                    )));
                 }
+                page.push_str(text.get(from..to).unwrap_or_default());
             }
-            out
-        })
-        .collect()
+        }
+        out.push(page);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -328,9 +350,11 @@ mod tests {
         // Accents, an emoji (two UTF-16 units, four bytes) and CJK.
         let text = "Caf\u{e9} \u{1F600}\n\u{65e5}\u{672c}\u{8a9e}|fin";
         let pages = cut_text(
+            "t",
             text,
             &[vec![(0, 6)], vec![(7, 10)], vec![(11, 14), (6, 7)], vec![]],
-        );
+        )
+        .unwrap();
         assert_eq!(pages[0], "Caf\u{e9} \u{1F600}");
         assert_eq!(pages[1], "\u{65e5}\u{672c}\u{8a9e}");
         assert_eq!(pages[2], "fin\n");
@@ -340,11 +364,31 @@ mod tests {
     #[test]
     fn out_of_range_and_inverted_ranges_are_clamped_never_panic() {
         let text = "\u{e9}t\u{e9}";
-        let pages = cut_text(text, &[vec![(1, 99)], vec![(50, 60)], vec![(2, 1)]]);
+        let pages = cut_text("t", text, &[vec![(1, 99)], vec![(50, 60)], vec![(2, 1)]]).unwrap();
         assert_eq!(
             pages,
             vec!["t\u{e9}".to_owned(), String::new(), String::new()]
         );
-        assert_eq!(cut_text("", &[vec![(0, 3)]]), vec![String::new()]);
+        assert_eq!(
+            cut_text("t", "", &[vec![(0, 3)]]).unwrap(),
+            vec![String::new()]
+        );
+    }
+
+    #[test]
+    fn overlapping_ranges_cannot_make_pages_larger_than_a_bound() {
+        let text = "x".repeat(1000);
+        // The whole text twice is still within the bound.
+        let twice = cut_text("t", &text, &[vec![(0, 1000)], vec![(0, 1000)]]).unwrap();
+        assert_eq!(twice.len(), 2);
+        // A thousand pages each naming the whole text: refused before the
+        // third copy, as a shape error naming the vendor.
+        let many: Vec<Vec<(u64, u64)>> = (0..1000).map(|_| vec![(0, 1000)]).collect();
+        let err = cut_text("vendor", &text, &many).unwrap_err();
+        assert!(matches!(err, ProviderError::Translation(_)), "{err:?}");
+        assert!(err.to_string().contains("vendor"), "{err}");
+        // So do many overlapping ranges on one page.
+        let one = vec![(0..1000).map(|_| (0u64, 1000u64)).collect::<Vec<_>>()];
+        assert!(cut_text("t", &text, &one).is_err());
     }
 }

@@ -181,6 +181,21 @@ async fn a_document_with_no_text_is_one_empty_page() {
     assert_eq!(resp.usage_info.pages_processed, 1);
 }
 
+/// A 200 with neither `Blocks` nor `DocumentMetadata` is a malformed
+/// answer (`LM-3002`), never one empty page that is counted and billed.
+#[tokio::test]
+async fn a_success_with_no_result_is_a_shape_error() {
+    for body in [json!({}), json!({ "Blocks": null })] {
+        let mock = MockServer::start().await;
+        mount(&mock, ResponseTemplate::new(200).set_body_json(&body)).await;
+        let err = provider(&mock, false)
+            .ocr(image_request(), CancellationToken::new())
+            .await
+            .expect_err("no result");
+        assert!(matches!(err, ProviderError::Translation(_)), "{body}: {err:?}");
+    }
+}
+
 fn aws_error(class: &str) -> ResponseTemplate {
     ResponseTemplate::new(400)
         .insert_header(

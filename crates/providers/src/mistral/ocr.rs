@@ -133,6 +133,20 @@ mod tests {
     }
 
     #[test]
+    fn a_success_without_pages_is_a_shape_error_not_an_empty_answer() {
+        for body in [json!({}), json!({ "usage_info": { "pages_processed": 0 } })] {
+            let err = parse_response(body.to_string().as_bytes()).unwrap_err();
+            assert!(matches!(err, ProviderError::Translation(_)), "{err:?}");
+        }
+        // A result that is there but has no page stays an answer.
+        let none = json!({ "pages": [], "usage_info": { "pages_processed": 0 } });
+        assert!(parse_response(none.to_string().as_bytes())
+            .unwrap()
+            .pages
+            .is_empty());
+    }
+
+    #[test]
     fn a_malformed_response_never_quotes_its_content() {
         let body = json!({ "pages": [{ "index": "SECRET PAGE TEXT", "markdown": "x" }] });
         let err = parse_response(body.to_string().as_bytes()).unwrap_err();

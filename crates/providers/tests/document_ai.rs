@@ -209,7 +209,7 @@ async fn a_document_without_pages_is_one_page_of_its_text() {
     mount_token(&mock).await;
     mount_process(
         &mock,
-        ResponseTemplate::new(200).set_body_json(json!({ "document": {} })),
+        ResponseTemplate::new(200).set_body_json(json!({ "document": { "text": "whole text" } })),
     )
     .await;
     let resp = provider(&mock)
@@ -218,8 +218,40 @@ async fn a_document_without_pages_is_one_page_of_its_text() {
         .expect("ocr succeeds");
     assert_eq!(resp.pages.len(), 1);
     assert_eq!(resp.pages[0].index, 0);
-    assert_eq!(resp.pages[0].markdown, "");
+    assert_eq!(resp.pages[0].markdown, "whole text");
     assert_eq!(resp.usage_info.pages_processed, 1);
+}
+
+/// A 200 with no `document`, or a document with neither text nor pages, is
+/// a malformed answer (`LM-3002`), never one blank page that is counted and
+/// billed. A blank page Document AI reports (a page with no text) is still
+/// a page.
+#[tokio::test]
+async fn a_success_with_no_document_is_a_shape_error() {
+    for body in [json!({}), json!({ "document": {} }), json!({ "document": null })] {
+        let mock = MockServer::start().await;
+        mount_token(&mock).await;
+        mount_process(&mock, ResponseTemplate::new(200).set_body_json(&body)).await;
+        let err = provider(&mock)
+            .ocr(pdf_request(None), CancellationToken::new())
+            .await
+            .expect_err("no document");
+        assert!(matches!(err, ProviderError::Translation(_)), "{body}: {err:?}");
+    }
+    let mock = MockServer::start().await;
+    mount_token(&mock).await;
+    mount_process(
+        &mock,
+        ResponseTemplate::new(200)
+            .set_body_json(json!({ "document": { "pages": [{ "pageNumber": 1 }] } })),
+    )
+    .await;
+    let resp = provider(&mock)
+        .ocr(pdf_request(None), CancellationToken::new())
+        .await
+        .expect("a blank page");
+    assert_eq!(resp.pages.len(), 1);
+    assert_eq!(resp.pages[0].markdown, "");
 }
 
 fn google_error(code: u16, status: &str) -> ResponseTemplate {

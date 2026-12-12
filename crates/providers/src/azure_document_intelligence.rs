@@ -19,7 +19,8 @@
 //!    proxy in front that answers with another origin fails closed). A poll
 //!    that fails for a passing reason (429, 5xx, a transport error) is
 //!    polled again after its `Retry-After` (same clamp); any other error
-//!    ends the call, and so does a `succeeded` status with no result. The
+//!    ends the call, and so does a `succeeded` status with no result (no
+//!    `analyzeResult`, or one with no `content` or no page). The
 //!    loop has no deadline of its own: the attempt timeout or the client's
 //!    cancellation drops it, sleep included.
 //!
@@ -220,10 +221,14 @@ impl AzureDocumentIntelligenceProvider {
             match operation.status.as_str() {
                 "notStarted" | "running" => wait = poll_delay(&answer.headers),
                 "succeeded" => {
+                    // A result with no page (no `analyzeResult`, an empty
+                    // one, or no `content`) is a malformed answer, never one
+                    // blank page that is counted and billed.
                     let result = operation
                         .analyze_result
+                        .filter(AnalyzeResult::has_pages)
                         .ok_or_else(|| self.bad_answer("a succeeded analysis with no result"))?;
-                    return Ok(build_response(req, result));
+                    return build_response(req, result);
                 }
                 "failed" => return Err(self.failed(operation.error.as_ref())),
                 "canceled" => return Err(self.bad_answer("the analysis was canceled")),
@@ -331,12 +336,23 @@ struct AzureError {
     innererror: Option<Box<AzureError>>,
 }
 
+/// A succeeded analysis' result. `content` and `pages` are optional here so
+/// that a result missing either reads as no result
+/// ([`has_pages`](Self::has_pages)) rather than as a parse error.
 #[derive(Deserialize, Default)]
 struct AnalyzeResult {
     #[serde(default)]
-    content: String,
+    content: Option<String>,
     #[serde(default)]
     pages: Vec<AzurePage>,
+}
+
+impl AnalyzeResult {
+    /// Whether the result is really there: its `content` (empty for a blank
+    /// document) and at least one page.
+    fn has_pages(&self) -> bool {
+        self.content.is_some() && !self.pages.is_empty()
+    }
 }
 
 #[derive(Deserialize)]
@@ -399,7 +415,10 @@ fn is_content_code(code: &str) -> bool {
 }
 
 /// The gateway's response from a succeeded analysis.
-fn build_response(req: &OcrRequest, result: AnalyzeResult) -> OcrResponse {
+///
+/// # Errors
+/// A shape error when the pages' spans overlap past [`cut_text`]'s bound.
+fn build_response(req: &OcrRequest, result: AnalyzeResult) -> Result<OcrResponse, ProviderError> {
     let spans: Vec<Vec<(u64, u64)>> = result
         .pages
         .iter()
@@ -410,8 +429,12 @@ fn build_response(req: &OcrRequest, result: AnalyzeResult) -> OcrResponse {
                 .collect()
         })
         .collect();
-    let texts = cut_text(&result.content, &spans);
-    let mut pages: Vec<OcrPage> = result
+    let texts = cut_text(
+        "azure document intelligence",
+        result.content.as_deref().unwrap_or_default(),
+        &spans,
+    )?;
+    let pages: Vec<OcrPage> = result
         .pages
         .into_iter()
         .zip(texts)
@@ -426,11 +449,8 @@ fn build_response(req: &OcrRequest, result: AnalyzeResult) -> OcrResponse {
             out
         })
         .collect();
-    if pages.is_empty() {
-        pages.push(OcrPage::new(0, ""));
-    }
     let pages_processed = u64::try_from(pages.len()).unwrap_or(u64::MAX);
-    OcrResponse {
+    Ok(OcrResponse {
         // Azure names no model in its answer: the gateway fills in the id
         // of the model that served (ADR 027).
         model: String::new(),
@@ -442,7 +462,7 @@ fn build_response(req: &OcrRequest, result: AnalyzeResult) -> OcrResponse {
         },
         usage: None,
         extra: serde_json::Map::<String, Value>::new(),
-    }
+    })
 }
 
 #[cfg(test)]

@@ -355,26 +355,34 @@ const FILTERED_FINISH_REASONS: [&str; 2] = ["content_filter", "refusal"];
 /// # Errors
 /// `ContentFiltered` (`LM-2013`) when the upstream filtered the reply
 /// (`finish_reason` `content_filter` or `refusal`) or refused it (no content
-/// and a `refusal`): never an empty page.
+/// and a `refusal`), and a shape error (`LM-3002`) when the reply has no
+/// choice: never an empty page.
 fn page_from_reply(
     response: ChatResponse,
     doc_size_bytes: Option<u64>,
     provider: &str,
 ) -> Result<OcrResponse, ProviderError> {
-    let choice = response.choices.into_iter().next();
-    let finish_reason = choice.as_ref().and_then(|c| c.finish_reason.as_deref());
+    // A reply with no choice carries no result: a shape error, never a
+    // blank page that is counted and billed. A choice with empty content
+    // that stopped normally is a blank page.
+    let Some(choice) = response.choices.into_iter().next() else {
+        return Err(ProviderError::Translation(format!(
+            "{provider} chat reply to an OCR call has no choice"
+        )));
+    };
+    let finish_reason = choice.finish_reason.as_deref();
     let filtered = finish_reason.is_some_and(|reason| FILTERED_FINISH_REASONS.contains(&reason));
     let truncated = finish_reason == Some("length");
-    let message = choice.map(|c| c.message);
+    let message = choice.message;
     let text = message
+        .content
         .as_ref()
-        .and_then(|m| m.content.as_ref())
         .map(|content| content.text().into_owned())
         .unwrap_or_default();
     let refused = text.trim().is_empty()
         && message
-            .as_ref()
-            .and_then(|m| m.extra.get("refusal"))
+            .extra
+            .get("refusal")
             .is_some_and(|refusal| !refusal.is_null());
     if filtered || refused {
         return Err(ProviderError::ContentFiltered {
@@ -483,6 +491,33 @@ mod tests {
         assert_eq!(strip_fence("```a```", false), "```a```");
         assert_eq!(strip_fence("```\n```", false), "");
         assert_eq!(strip_fence("  plain  ", false), "plain");
+    }
+
+    fn reply(choices: serde_json::Value) -> ChatResponse {
+        serde_json::from_value(serde_json::json!({
+            "id": "c", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": choices
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reply_with_no_choice_is_a_shape_error_not_a_billed_page() {
+        let err = page_from_reply(reply(serde_json::json!([])), Some(3), "p").unwrap_err();
+        assert!(matches!(err, ProviderError::Translation(_)), "{err:?}");
+        // A choice that stopped normally with no text is a blank page.
+        let blank = page_from_reply(
+            reply(serde_json::json!([{
+                "index": 0,
+                "message": { "role": "assistant", "content": null },
+                "finish_reason": "stop"
+            }])),
+            Some(3),
+            "p",
+        )
+        .unwrap();
+        assert_eq!(blank.pages.len(), 1);
+        assert_eq!(blank.pages[0].markdown, "");
     }
 
     #[test]

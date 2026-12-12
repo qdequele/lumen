@@ -24,8 +24,11 @@ All notable changes to LUMEN are documented here. The format is based on
   provider and status, with no retry and no fallback, logged at `warn` with
   the provider and status. Upstream messages are logged cut before any
   `http(s)://` URL or `data:` URI. The document services name no model, so
-  their answer's `model` is the gateway id of the model that served. See
-  [OCR](docs/ocr.md).
+  their answer's `model` is the gateway id of the model that served. An
+  upstream success that carries no result (no `pages` from Mistral, nothing
+  from a document service, no choice from a chat model) is a `502`, never an
+  empty page that is counted and billed; a blank page the upstream reports
+  is still a page. See [OCR](docs/ocr.md).
 - **Chat-backed OCR** (ADR 027, D6, D7): on every kind with a chat route
   but `mistral`, a model with `capabilities` including `ocr` serves
   `POST /v1/ocr` through its chat call: the page image and the model's
