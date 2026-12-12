@@ -155,6 +155,7 @@ impl Attr {
                     | Capability::Rerank
                     | Capability::ImageGeneration
                     | Capability::SpeechToText
+                    | Capability::Ocr
             ),
             Self::Documents => capability == Capability::Rerank,
         }
@@ -553,6 +554,16 @@ mod tests {
         )
         .contains("exactly one"));
         assert!(e(json!({ "metadata.": "x" }), Capability::Chat).contains("unknown condition"));
+        // ADR 027, D12: OCR takes `group`, `metadata` and `input_tokens` only.
+        assert!(e(json!({ "has_images": true }), Capability::Ocr).contains("does not apply"));
+        assert!(e(json!({ "stream": true }), Capability::Ocr).contains("does not apply"));
+        for ok in [
+            json!({ "group": "eu" }),
+            json!({ "metadata.plan": "pro" }),
+            json!({ "input_tokens": { "gt": 1000 } }),
+        ] {
+            assert!(Condition::compile(&when(ok), Capability::Ocr).is_ok());
+        }
     }
 
     #[test]

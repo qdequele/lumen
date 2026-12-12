@@ -5,7 +5,7 @@ use std::fmt;
 
 /// A capability that a model (and the provider backing it) can serve.
 ///
-/// A single provider may implement one to six of the capability traits;
+/// A single provider may implement one to seven of the capability traits;
 /// the router dispatches by `(capability, model)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +26,8 @@ pub enum Capability {
     /// Speech to text (`POST /v1/audio/transcriptions`, ADR 026).
     #[serde(rename = "speech_to_text")]
     SpeechToText,
+    /// OCR: a document or page image to Markdown (`POST /v1/ocr`, ADR 027).
+    Ocr,
 }
 
 impl Capability {
@@ -39,6 +41,7 @@ impl Capability {
             Capability::Decisions => "decisions",
             Capability::ImageGeneration => "image_generation",
             Capability::SpeechToText => "speech_to_text",
+            Capability::Ocr => "ocr",
         }
     }
 }
@@ -73,6 +76,14 @@ mod tests {
         );
         let parsed: Capability = serde_json::from_str("\"speech_to_text\"").unwrap();
         assert_eq!(parsed, Capability::SpeechToText);
+    }
+
+    #[test]
+    fn ocr_is_spelled_ocr_on_the_wire() {
+        assert_eq!(Capability::Ocr.as_str(), "ocr");
+        assert_eq!(serde_json::to_string(&Capability::Ocr).unwrap(), "\"ocr\"");
+        let parsed: Capability = serde_json::from_str("\"ocr\"").unwrap();
+        assert_eq!(parsed, Capability::Ocr);
     }
 
     #[test]

@@ -42,6 +42,7 @@ fn chat_model(id: &str) -> ModelSpec {
         capabilities: vec![Capability::Chat],
         modalities: vec!["text".to_owned()],
         release_date: None,
+        ocr_chat: None,
     }
 }
 

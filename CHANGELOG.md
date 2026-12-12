@@ -6,6 +6,119 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **OCR: `POST /v1/ocr`** (ADR 027), a seventh capability, `ocr`. Mistral's
+  OCR format, so the Mistral SDKs' `ocr.process` works unchanged: a
+  `document` (`document_url` for a PDF, `image_url` for an image, each a
+  `data:` URI or an `http(s)` URL the upstream fetches; the gateway never
+  fetches it), optional `pages` (indexes or a range string such as
+  `"0,2-4"`), answered with Markdown per page. Served natively by `mistral`
+  (Mistral OCR): the request is forwarded as sent and every page and
+  top-level field Mistral returns is passed through. The response's `usage`
+  counts `pages` (Mistral's `pages_processed`) and tokens, estimated when the
+  upstream reports none (765 per page in, the text out). Virtual models and
+  fallbacks apply; one attempt per target with at least 270 s. For Mistral
+  and the document services (not chat-backed models, below), an upstream
+  400, 413, 415 or 422 refuses the document, whatever its message says (a
+  413 "Input is too long" is not `LM-2012`): `400 LM-1001` naming the
+  provider and status, with no retry and no fallback, logged at `warn` with
+  the provider and status. Upstream messages are logged cut before any
+  `http(s)://` URL or `data:` URI; the document services' messages are not
+  logged at all (they can quote the document's bare base64), only the
+  provider, status and vendor error code. Debug output of an OCR request
+  names its media type only when it is a known one (`unknown` otherwise)
+  and never prints the upstream's extra usage fields. The document services name no model, so
+  their answer's `model` is the gateway id of the model that served. An
+  upstream success that carries no result (no `pages` from Mistral, nothing
+  from a document service, no choice from a chat model) is a `502`, never an
+  empty page that is counted and billed; a blank page the upstream reports
+  is still a page. See [OCR](docs/ocr.md).
+- **Chat-backed OCR** (ADR 027, D6, D7): on every kind with a chat route
+  but `mistral`, a model with `capabilities` including `ocr` serves
+  `POST /v1/ocr` through its chat call: the page image and the model's
+  prompt in one user message, the reply as the page's Markdown (one
+  surrounding code fence of backticks or tildes removed, an inner fence
+  that opens a block kept as content), billed by the
+  upstream's tokens. One image per request: a PDF is refused (`LM-1001`),
+  and a remote URL on `google`, `vertex_ai` and `bedrock` (`LM-2004`),
+  before any upstream call; such a fallback target is skipped. An inline
+  image is sent as a canonical `data:image/<subtype>;base64,` URI (the
+  subtype an RFC 6838 name), and an inline document of any other media type
+  is `LM-1001` naming it, before any call. A chat provider declares the
+  image types it can send: on `bedrock` (PNG, JPEG, GIF, WebP) another type
+  is `LM-1001` before any call, and such a fallback target is skipped. New per-model `ocr_prompt` (at most 32 KiB, default a faithful
+  Markdown transcription prompt; never logged), `ocr_max_tokens` (1 to
+  65536, default 8192; sent as `max_completion_tokens` on `openai` and
+  `azure`, `max_tokens` elsewhere) and `ocr_temperature` (0.0 to 2.0, sent
+  only when set); a page cut at the cap carries `truncated: true`. The three
+  fields are refused at load on a kind without a chat route or with native
+  OCR. An upstream 4xx keeps its chat class (`502 LM-3003`, `LM-2012`,
+  `LM-2013`), and a filtered or refused reply is `LM-2013`, never an empty
+  page. Admission reserves the model's `ocr_max_tokens` per page when it is
+  above 2000. A model can list both `chat` and `ocr`. See
+  [OCR](docs/ocr.md#chat-backed-models).
+- **Azure AI Document Intelligence OCR** (ADR 027, D8): a new
+  `azure_document_intelligence` kind serving `ocr` only. `base_url` is the
+  resource endpoint, the key goes in `Ocp-Apim-Subscription-Key`,
+  `api_version` defaults to `2024-11-30` (the field is now accepted on this
+  kind too), and `upstream_id` is the Azure model (`prebuilt-read` for plain
+  text, `prebuilt-layout` for Markdown). The gateway submits the document
+  (inline base64 or a URL Azure fetches, `pages` as 1-based ranges) and
+  polls the operation, honouring `Retry-After` (1 to 10 s) and polling again
+  through a 429, 5xx or transport error, until the result or the client's
+  disconnection; the key is sent only to the configured endpoint's origin,
+  so `base_url` must be the resource's own endpoint. A failed analysis
+  naming the content is `400 LM-1001`; a success with no result is a `502`.
+  Not BYOK eligible. See [OCR](docs/ocr.md#document-services).
+- **AWS Textract OCR** (ADR 027, D8): a new `textract` kind serving `ocr`
+  only, through `DetectDocumentText`: one image or a one-page PDF of at most
+  10 MB, inline only (a remote URL is `400 LM-2004` before any call), plain
+  text lines per page. Admission reserves one page, whatever `pages` asks
+  for. Signed with SigV4 and the Bedrock credentials and
+  region rules; a model's `upstream_id` must be `detect-document-text`
+  (another value fails at load). Errors are classified by AWS error class:
+  the document classes are `400 LM-1001`, an auth or throttling 400 keeps
+  its class. Not BYOK eligible. See [OCR](docs/ocr.md#aws-textract).
+- **Google Document AI OCR** (ADR 027, D8): a new `document_ai` kind
+  serving `ocr` only, through a processor's `:process`: PDFs and images,
+  inline only (a remote URL is `400 LM-2004` before any call), `pages` sent
+  as Document AI's page selector, each page's text cut out of the document
+  text by its layout (by character position). Use an OCR processor: other
+  processors answer in fields the gateway does not read. Auth is the
+  `vertex_ai` service account; a model's
+  `upstream_id` is the processor's resource name
+  (`projects/.../locations/.../processors/...`, checked at load), and the
+  regional host comes from its location unless `base_url` overrides it. A
+  400 `INVALID_ARGUMENT` is `400 LM-1001`; any other 400 (`FAILED_PRECONDITION`,
+  a processor not enabled or not ready) is `502 LM-3003`, not retried. Not
+  BYOK eligible. See [OCR](docs/ocr.md#google-document-ai).
+- `cost_per_page` on a model: USD per OCR'd page, added to the token cost
+  and reserved per expected page at admission. The admin usage filter takes
+  `capability=ocr`.
+
+### Fixed
+
+- **Bedrock no longer drops an image it cannot send.** An image part that
+  is not a base64 PNG, JPEG, GIF or WebP `data:` URI (a TIFF, for example)
+  was left out of the Converse request, so the model answered without it.
+  It is now refused before any call, `400 LM-1001` naming the media type.
+  So is an image of any format on a message whose images the translation
+  drops: a `system` or `developer` message, a `tool` result, or an
+  assistant message with `tool_calls`.
+- **AWS credentials: an empty value is a missing one.** An empty
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `api_key_env` value was
+  taken as a credential and requests were signed with it (an upstream 403).
+  Now an empty key id or secret means no credentials (`bedrock` and
+  `textract` fail with the "no credentials configured" warning, before any
+  call), an empty `api_key_env` value falls back to
+  `AWS_SECRET_ACCESS_KEY`, and an empty `AWS_SESSION_TOKEN` is no token.
+  The region in a `base_url` host is now found whatever its case.
+- **Google service account: an empty `access_token` is a failure.** A token
+  endpoint answering 200 with an empty `access_token` was cached and sent
+  as a blank Bearer. It is now the malformed-answer `502` (`vertex_ai`,
+  `document_ai`), and nothing is cached.
+
 ## [0.14.1] - 2026-12-10
 
 ### Security

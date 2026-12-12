@@ -14,7 +14,8 @@ use figment::{
     Figment,
 };
 use lumen_auth::events::SettingsOrigin;
-use lumen_core::{Capability, ReleaseDate};
+use lumen_core::{Capability, OcrPrompt, ReleaseDate};
+use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS, MAX_OCR_MAX_TOKENS};
 use lumen_providers::{ModelSpec, ProviderKind, ProviderSpec};
 use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
@@ -785,6 +786,30 @@ pub struct ModelConfig {
     /// vendors that bill by duration. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_minute: Option<f64>,
+    /// Price per **OCR'd page**, USD (ADR 027), for OCR vendors that bill by
+    /// page. Added to the token cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_page: Option<f64>,
+    /// The prompt a chat-backed OCR model sends with each page image (ADR
+    /// 027, D6): an `ocr` model on a kind served through its chat route
+    /// (every kind with chat but `mistral`). Unset: a built-in prompt asking
+    /// for a faithful GitHub-Flavored Markdown transcription. At most 32 KiB,
+    /// not blank. Operator config, like a virtual model's preset prompt:
+    /// never logged, never in `Debug`, never echoed in an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_prompt: Option<OcrPrompt>,
+    /// The output-token cap of a chat-backed OCR call (ADR 027, D7), from 1
+    /// to 65 536. Unset: 8192. Sent as `max_completion_tokens` on the
+    /// `openai` and `azure` kinds, `max_tokens` elsewhere. A page cut at it
+    /// is marked `truncated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_max_tokens: Option<u32>,
+    /// The sampling temperature of a chat-backed OCR call (ADR 027, D6), a
+    /// finite number from 0.0 to 2.0. Unset: no temperature is sent (current
+    /// OpenAI models refuse one); a dedicated OCR model wants the value of
+    /// its model card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_temperature: Option<f32>,
     /// Legacy per-model fallback chain. Removed by ADR 014; still parsed
     /// only so validation can point at `lumen config migrate`, and so the
     /// migrator can read old documents.
@@ -827,6 +852,10 @@ impl ModelConfig {
             cost_per_1k_searches: None,
             cost_per_image: None,
             cost_per_minute: None,
+            cost_per_page: None,
+            ocr_prompt: None,
+            ocr_max_tokens: None,
+            ocr_temperature: None,
             fallbacks: Vec::new(),
             rerank: None,
             release_date: None,
@@ -888,6 +917,23 @@ impl std::fmt::Debug for RerankCriteriaConfig {
 }
 
 impl ModelConfig {
+    /// The chat-backed OCR settings the registry gets (ADR 027, D6, D7):
+    /// `None` for a model that does not serve `ocr` or sets none of the
+    /// fields (the registry then uses the defaults). The registry sets the
+    /// cap's field from the provider kind.
+    #[must_use]
+    pub fn chat_ocr_config(&self) -> Option<ChatOcrConfig> {
+        let configured = self.ocr_prompt.is_some()
+            || self.ocr_max_tokens.is_some()
+            || self.ocr_temperature.is_some();
+        (configured && self.capabilities.contains(&Capability::Ocr)).then(|| ChatOcrConfig {
+            prompt: self.ocr_prompt.clone(),
+            max_tokens: self.ocr_max_tokens.unwrap_or(DEFAULT_OCR_MAX_TOKENS),
+            temperature: self.ocr_temperature,
+            ..ChatOcrConfig::default()
+        })
+    }
+
     /// The upstream model id to send to the provider (falls back to `id`).
     /// Ignores the `provider/` prefix: see [`Self::upstream_for`].
     #[must_use]
@@ -958,11 +1004,79 @@ impl From<LogFormatConfig> for LogFormat {
     }
 }
 
+/// `ocr_prompt`, `ocr_max_tokens` and `ocr_temperature` (ADR 027, D6, D7):
+/// only on a model serving `ocr` on a kind served through its chat route (a
+/// kind with chat and no native OCR route: not `mistral`, not the document
+/// services, not a kind without chat such as `jina`, `tei` or `voyage`), the
+/// prompt not blank and at most 32 KiB, the cap from 1 to 65 536, the
+/// temperature a finite number from 0.0 to 2.0. No message quotes the
+/// prompt.
+fn validate_ocr_fields(
+    provider: &ProviderConfig,
+    model: &ModelConfig,
+    err: &impl Fn(String) -> ConfigError,
+) -> Result<(), ConfigError> {
+    let field = match (
+        &model.ocr_prompt,
+        model.ocr_max_tokens,
+        model.ocr_temperature,
+    ) {
+        (Some(_), _, _) => "ocr_prompt",
+        (None, Some(_), _) => "ocr_max_tokens",
+        (None, None, Some(_)) => "ocr_temperature",
+        (None, None, None) => return Ok(()),
+    };
+    if !model.capabilities.contains(&Capability::Ocr) {
+        return Err(err(format!(
+            "model '{}': {field} is for a model serving the 'ocr' capability",
+            model.id
+        )));
+    }
+    if provider.kind.serves_ocr_natively() {
+        return Err(err(format!(
+            "model '{}': {field} is for a chat-backed OCR model; kind '{}' serves OCR \
+             natively and sends no prompt",
+            model.id,
+            provider.kind.as_str()
+        )));
+    }
+    if !provider.kind.serves_ocr_through_chat() {
+        return Err(err(format!(
+            "model '{}': {field} is for a chat-backed OCR model; kind '{}' has no chat \
+             route to serve OCR through",
+            model.id,
+            provider.kind.as_str()
+        )));
+    }
+    if let Some(problem) = model.ocr_prompt.as_ref().and_then(OcrPrompt::problem) {
+        return Err(err(format!("model '{}': {problem}", model.id)));
+    }
+    if model
+        .ocr_max_tokens
+        .is_some_and(|cap| cap == 0 || cap > MAX_OCR_MAX_TOKENS)
+    {
+        return Err(err(format!(
+            "model '{}': ocr_max_tokens must be from 1 to {MAX_OCR_MAX_TOKENS}",
+            model.id
+        )));
+    }
+    if model
+        .ocr_temperature
+        .is_some_and(|t| !t.is_finite() || !(0.0..=2.0).contains(&t))
+    {
+        return Err(err(format!(
+            "model '{}': ocr_temperature must be a finite number from 0.0 to 2.0",
+            model.id
+        )));
+    }
+    Ok(())
+}
+
 /// Per-provider knob validation: timeout and retry overrides must not be 0, and
 /// `api_version` must be non-blank, carry no leading/trailing whitespace
 /// (a padded value would be percent-encoded verbatim into the request URL
 /// and fail upstream with an Azure 4xx only at request time), and only
-/// appear on the `azure` kind (issue #65) - every other kind would silently
+/// appear on the Azure kinds (issue #65) - every other kind would silently
 /// ignore it, so a boot-time error beats a misconfigured provider
 /// discovered at request time.
 fn validate_provider_knobs(
@@ -996,10 +1110,10 @@ fn validate_provider_knobs(
                 provider.name
             )));
         }
-        if provider.kind != ProviderKind::Azure {
+        if !provider.kind.takes_api_version() {
             return Err(err(format!(
-                "provider '{}': api_version is only supported by kind 'azure' \
-                 (kind '{}' would ignore it)",
+                "provider '{}': api_version is only supported by kinds 'azure' and \
+                 'azure_document_intelligence' (kind '{}' would ignore it)",
                 provider.name,
                 provider.kind.as_str()
             )));
@@ -1989,6 +2103,7 @@ impl Config {
                     ("cost_per_1k_searches", model.cost_per_1k_searches),
                     ("cost_per_image", model.cost_per_image),
                     ("cost_per_minute", model.cost_per_minute),
+                    ("cost_per_page", model.cost_per_page),
                 ] {
                     if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
                         return Err(err(format!(
@@ -1997,6 +2112,7 @@ impl Config {
                         )));
                     }
                 }
+                validate_ocr_fields(provider, model, &err)?;
                 self.reject_legacy_fields(provider, model, &err)?;
                 if let Some(problem) = foundation_id_problem(&provider.name, &model.id) {
                     return Err(err(format!(
@@ -2224,6 +2340,7 @@ impl Config {
                         capabilities: m.capabilities.clone(),
                         modalities: m.modalities.clone(),
                         release_date: m.release_date,
+                        ocr_chat: m.chat_ocr_config(),
                     })
                     .collect(),
             })
@@ -2354,6 +2471,32 @@ mod tests {
     fn load_str(s: &str) -> Result<Config, ConfigError> {
         let figment = Figment::new().merge(Toml::string(s));
         Config::from_figment_with_env(&figment, "test.toml", |_| None)
+    }
+
+    #[test]
+    fn cost_per_page_parses_and_must_be_non_negative() {
+        let ocr = |price: &str| {
+            load_str(&format!(
+                r#"
+                [[providers]]
+                name = "mistral"
+                kind = "mistral"
+                [[providers.models]]
+                id = "mistral/ocr"
+                capabilities = ["ocr"]
+                modalities = ["image"]
+                cost_per_page = {price}
+                "#
+            ))
+        };
+        let cfg = ocr("0.001").expect("valid");
+        assert_eq!(cfg.providers[0].models[0].cost_per_page, Some(0.001));
+        assert_eq!(
+            cfg.providers[0].models[0].capabilities,
+            vec![lumen_core::Capability::Ocr]
+        );
+        let err = ocr("-1.0").unwrap_err().to_string();
+        assert!(err.contains("cost_per_page"), "{err}");
     }
 
     // ---- Outbound budget webhooks (ADR 011) --------------------------------
@@ -3841,6 +3984,37 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("api_version"), "{msg}");
         assert!(msg.contains("azure"), "{msg}");
+    }
+
+    #[test]
+    fn azure_document_intelligence_takes_api_version_and_refuses_an_ocr_prompt() {
+        let toml = r#"
+            [[providers]]
+            name = "adi"
+            kind = "azure_document_intelligence"
+            base_url = "https://res.cognitiveservices.azure.com"
+            api_version = "2024-11-30"
+            [[providers.models]]
+            id = "adi/read"
+            upstream_id = "prebuilt-read"
+            capabilities = ["ocr"]
+            cost_per_page = 0.0015
+        "#;
+        let cfg = load_str(toml).expect("loads");
+        let specs = cfg.provider_specs();
+        assert_eq!(
+            specs[0].kind,
+            lumen_providers::ProviderKind::AzureDocumentIntelligence
+        );
+        assert_eq!(specs[0].api_version.as_deref(), Some("2024-11-30"));
+
+        let with_prompt = toml.replace(
+            "cost_per_page = 0.0015",
+            "cost_per_page = 0.0015\n            ocr_prompt = \"read it\"",
+        );
+        let msg = load_str(&with_prompt).unwrap_err().to_string();
+        assert!(msg.contains("azure_document_intelligence"), "{msg}");
+        assert!(msg.contains("natively"), "{msg}");
     }
 
     #[test]

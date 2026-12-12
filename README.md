@@ -43,6 +43,7 @@ reference.
 | `POST /v1/images/generations`  | Image generation, OpenAI Images format (`prompt`, `n`), images returned inline as `b64_json`. Served by `openai`, `google` (Nano Banana), `xai`, `together`, `openrouter`, `vllm` and `quiver` (SVG). See [Image generation](docs/images/generation.md). |
 | `POST /v1/images/edits`        | Image in, image out, OpenAI edit format (`images`, optional `prompt` and `mask`), JSON or multipart. Served by `openai`, `xai`, `google`, `vllm` and `quiver` (raster to SVG vectorization, or SVG from references). See [Image edits](docs/images/edits.md). |
 | `POST /v1/audio/transcriptions` | Speech to text, OpenAI multipart format (`file`, `model`, `language`), JSON response with the transcript and its usage (tokens and audio seconds). Served by `openai`, `groq`, `mistral` (Voxtral), `elevenlabs` (Scribe), `together`, `deepinfra` and `vllm`. See [Speech to text](docs/audio/transcriptions.md). |
+| `POST /v1/ocr`                 | OCR, Mistral format (`model`, `document` as a `data:` URI or URL, `pages`): Markdown per page, with its usage (tokens and pages). Served by `mistral` (Mistral OCR), `azure_document_intelligence`, `textract`, `document_ai`, and any vision chat model through its chat route. See [OCR](docs/ocr.md). |
 | `GET  /v1/models`              | Lists configured models with a `capabilities` array and `"virtual": true/false` (virtual models also carry an optional `description`; `listed = false` hides one), plus `release_date` / `created` when configured, to sort by release. |
 | `GET  /v1/models/{id}`         | Retrieves one model (same object as the list entry); unknown id is a 404 (`LM-2001`). |
 | `GET  /health`                 | Liveness. No I/O, never touches the DB or providers.    |
@@ -171,17 +172,17 @@ non-empty (an empty list is rejected with `LM-2010`).
 
 ## Providers × capabilities
 
-Twenty-eight provider kinds: seventeen **native** integrations plus eleven
+Thirty-two provider kinds: twenty-one **native** integrations plus eleven
 **OpenAI-compatible** hosts. The `kind` string is what you put in a
 `[[providers]]` block. **Self-hosted** kinds are keyless and require a
 `base_url`; hosted kinds read their API key from the env var named by
-`api_key_env` (`bedrock` uses AWS env credentials; for `vertex_ai` the
+`api_key_env` (`bedrock` and `textract` use AWS env credentials; for `vertex_ai` and `document_ai` the
 `api_key_env` var holds a GCP service-account JSON).
 
 | `kind`      | Chat | Embed | Rerank | Decisions | Auth                  | Notes                          |
 |-------------|:----:|:-----:|:------:|:---------:|-----------------------|--------------------------------|
 | `openai`    |  ✅  |  ✅   |        |    ✅     | `api_key_env`         | decisions: `gpt-6-luna`        |
-| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module; speech to text (Voxtral) |
+| `mistral`   |  ✅  |  ✅   |        |           | `api_key_env`         | OpenAI-style API, native module; speech to text (Voxtral), OCR (Mistral OCR) |
 | `anthropic` |  ✅  |       |        |           | `api_key_env`         | bidirectional translation      |
 | `google`    |  ✅  |  ✅   |        |           | `api_key_env`         | Gemini Developer API           |
 | `vertex_ai` |  ✅  |  ✅   |        |           | GCP service account   | Gemini on GCP; `base_url` = region |
@@ -200,6 +201,9 @@ Twenty-eight provider kinds: seventeen **native** integrations plus eleven
 | `cloudflare`|  ✅  |  ✅   |   ✅   |    ✅     | `api_key_env`, **`base_url`** | Workers AI; decisions: Clef |
 | `quiver`    |      |       |        |           | `api_key_env`         | image generation and edits (`/v1/images/generations`, `/v1/images/edits`): QuiverAI Arrow, SVG |
 | `elevenlabs`|      |       |        |           | `api_key_env`         | speech to text (`/v1/audio/transcriptions`): ElevenLabs Scribe |
+| `azure_document_intelligence` | |  |        |           | `api_key_env`, **`base_url`** | OCR (`/v1/ocr`): Azure AI Document Intelligence (`prebuilt-read`, `prebuilt-layout`) |
+| `textract`  |      |       |        |           | AWS SigV4 (env creds) | OCR (`/v1/ocr`): AWS Textract `DetectDocumentText` |
+| `document_ai` |    |       |        |           | `api_key_env` (GCP SA JSON) | OCR (`/v1/ocr`): Google Document AI processors |
 
 **OpenAI-compatible hosts** (chat + embed, reusing the OpenAI path with a
 built-in base URL): `groq`, `together`, `fireworks`, `deepseek`, `openrouter`,

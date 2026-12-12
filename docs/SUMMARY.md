@@ -38,6 +38,10 @@
 
 - [Speech to text](audio/transcriptions.md)
 
+# OCR
+
+- [OCR](ocr.md)
+
 # Routing
 
 - [Virtual models](virtual-models.md)

@@ -1295,7 +1295,7 @@ pub struct UsageParams {
     /// Only rows served by this provider instance.
     pub provider: Option<String>,
     /// Only rows of this capability: `chat` | `embed` | `rerank` | `decisions`
-    /// | `image_generation` | `speech_to_text`.
+    /// | `image_generation` | `speech_to_text` | `ocr`.
     pub capability: Option<String>,
     /// Window start (inclusive): unix seconds or RFC3339. Default: 24 hours
     /// before `until`.
@@ -1364,9 +1364,10 @@ pub async fn usage_report(
                 | "systemone"
                 | "image_generation"
                 | "speech_to_text"
+                | "ocr"
         ) {
             return Err(GatewayError::InvalidRequest(format!(
-                "invalid `capability` '{capability}': expected chat, embed, rerank, decisions, image_generation or speech_to_text"
+                "invalid `capability` '{capability}': expected chat, embed, rerank, decisions, image_generation, speech_to_text or ocr"
             ))
             .into());
         }

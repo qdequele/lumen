@@ -22,12 +22,14 @@ pub mod virtual_models;
 
 pub use attempts::{
     decision_links, resolve_chat_decision, resolve_decisions, resolve_embedding_decision,
-    resolve_image_decision, resolve_rerank_decision, resolve_transcription_decision,
+    resolve_image_decision, resolve_ocr_decision, resolve_rerank_decision,
+    resolve_transcription_decision,
 };
 
 use lumen_core::{Capability, GatewayError};
 use lumen_providers::{
-    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, Registry, RerankRoute, TranscriptionRoute,
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, OcrRoute, Registry, RerankRoute,
+    TranscriptionRoute,
 };
 
 /// Resolve a model id to a chat route, or the appropriate routing error.
@@ -123,6 +125,15 @@ pub struct TranscriptionChainLink {
     pub model_id: String,
 }
 
+/// One resolved attempt of an OCR request (ADR 027).
+#[derive(Debug, Clone)]
+pub struct OcrChainLink {
+    /// The resolved route.
+    pub route: OcrRoute,
+    /// The foundation model id of this attempt.
+    pub model_id: String,
+}
+
 /// Warn that a configured fallback no longer resolves for `capability` and is skipped.
 pub(crate) fn warn_skipped_fallback(model_id: &str, capability: &str) {
     tracing::warn!(
@@ -198,6 +209,7 @@ mod tests {
             capabilities: caps.to_vec(),
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }
     }
 

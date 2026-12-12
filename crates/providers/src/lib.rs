@@ -11,13 +11,16 @@
 #![forbid(unsafe_code)]
 
 pub mod anthropic;
+pub mod aws;
 pub mod azure;
+pub mod azure_document_intelligence;
 pub mod batch;
 pub mod bedrock;
 pub mod chat;
 pub mod cloudflare;
 pub mod cohere;
 pub mod decisions;
+pub mod document_ai;
 pub mod elevenlabs;
 pub mod google;
 pub mod http;
@@ -30,6 +33,8 @@ pub mod mapping;
 pub mod mistral;
 pub mod mixedbread;
 pub mod nvidia;
+pub mod ocr;
+pub mod ocr_chat;
 pub mod ollama;
 pub mod openai;
 pub mod pinecone;
@@ -38,18 +43,21 @@ pub mod registry;
 pub mod rerank;
 pub mod sse;
 pub mod tei;
+pub mod textract;
 pub mod together;
 pub mod transcription;
 pub mod voyage;
 
 pub use anthropic::AnthropicProvider;
 pub use azure::AzureProvider;
+pub use azure_document_intelligence::AzureDocumentIntelligenceProvider;
 pub use batch::embed_batched;
 pub use bedrock::BedrockProvider;
 pub use cloudflare::CloudflareRerankProvider;
 pub use cohere::CohereProvider;
 pub use decisions::family::FamilyDecisionProvider;
 pub use decisions::openai::OpenAiDecisionProvider;
+pub use document_ai::DocumentAiProvider;
 pub use elevenlabs::ElevenLabsProvider;
 pub use google::vertex::VertexProvider;
 pub use google::GoogleProvider;
@@ -65,10 +73,11 @@ pub use openai::OpenAiProvider;
 pub use pinecone::PineconeProvider;
 pub use quiver::QuiverProvider;
 pub use registry::{
-    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec,
+    ChatRoute, DecisionRoute, EmbeddingRoute, ImageRoute, LoadedModelSummary, ModelSpec, OcrRoute,
     ProviderSet, ProviderSpec, Registry, RegistryError, RerankRoute, TranscriptionRoute,
 };
 pub use tei::TeiProvider;
+pub use textract::TextractProvider;
 pub use together::TogetherRerankProvider;
 pub use transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 pub use voyage::VoyageProvider;

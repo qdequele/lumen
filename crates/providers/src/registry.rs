@@ -10,8 +10,8 @@
 
 use arc_swap::ArcSwap;
 use lumen_core::{
-    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, ReleaseDate,
-    RerankProvider, TranscriptionProvider,
+    Capability, ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, OcrProvider,
+    ReleaseDate, RerankProvider, TranscriptionProvider,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,11 +21,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::anthropic::AnthropicProvider;
 use crate::azure::AzureProvider;
+use crate::azure_document_intelligence::AzureDocumentIntelligenceProvider;
 use crate::bedrock::{self, BedrockProvider};
 use crate::cloudflare::CloudflareRerankProvider;
 use crate::cohere::CohereProvider;
 use crate::decisions::family::FamilyDecisionProvider;
 use crate::decisions::openai::OpenAiDecisionProvider;
+use crate::document_ai::{self, DocumentAiProvider};
 use crate::elevenlabs::ElevenLabsProvider;
 use crate::google::vertex::VertexProvider;
 use crate::google::GoogleProvider;
@@ -36,11 +38,13 @@ use crate::kind::ProviderKind;
 use crate::mistral::MistralProvider;
 use crate::mixedbread::MixedbreadProvider;
 use crate::nvidia::NvidiaProvider;
+use crate::ocr_chat::{ChatOcrConfig, ChatOcrProvider, TokenCapField};
 use crate::ollama::OllamaProvider;
 use crate::openai::OpenAiProvider;
 use crate::pinecone::PineconeProvider;
 use crate::quiver::QuiverProvider;
 use crate::tei::TeiProvider;
+use crate::textract::{self, TextractProvider};
 use crate::together::TogetherRerankProvider;
 use crate::transcription::{OpenAiTranscriptionProvider, TranscriptionDialect};
 use crate::voyage::VoyageProvider;
@@ -59,6 +63,10 @@ pub struct ModelSpec {
     /// Operator-declared release date, surfaced on `GET /v1/models` so
     /// clients can sort by release. Metadata only: never used for routing.
     pub release_date: Option<ReleaseDate>,
+    /// A chat-backed OCR model's `ocr_prompt` and `ocr_max_tokens` (ADR
+    /// 027, D6 and D7); `None` for the defaults. Read only when the model
+    /// serves `ocr` on a kind without a native OCR route.
+    pub ocr_chat: Option<ChatOcrConfig>,
 }
 
 /// A provider instance to build. `api_key` is already resolved from the
@@ -138,12 +146,32 @@ pub enum RegistryError {
     /// with a guessed default region would only fail later with an opaque
     /// upstream 403, so this is surfaced at build time instead.
     #[error(
-        "provider '{name}' (kind 'bedrock') needs an AWS region: set base_url to a \
-         bedrock-runtime.<region> endpoint, or export AWS_REGION / AWS_DEFAULT_REGION"
+        "provider '{name}' (kind '{kind}') needs an AWS region: set base_url to a \
+         regional endpoint of the service (bedrock-runtime.<region>, \
+         textract.<region>), or export AWS_REGION / AWS_DEFAULT_REGION"
     )]
     MissingRegion {
         /// The offending provider's name.
         name: String,
+        /// Its kind (`bedrock`, `textract`).
+        kind: &'static str,
+    },
+
+    /// A model that its kind can never serve, as declared (a `textract`
+    /// model whose `upstream_id` is not an operation it serves, a
+    /// `document_ai` model whose `upstream_id` is not a processor name).
+    /// Every request could only fail, so the build fails instead, like
+    /// [`RegistryError::NoUpstreamEmbeddings`].
+    #[error("model '{model}' on provider '{name}' (kind '{kind}'): {reason}")]
+    UnusableModel {
+        /// The offending provider's name.
+        name: String,
+        /// Its kind.
+        kind: &'static str,
+        /// The model.
+        model: String,
+        /// What is wrong, secret-free.
+        reason: String,
     },
 
     /// Two providers declared the same model id. The registry is the last line
@@ -305,6 +333,55 @@ impl std::fmt::Debug for TranscriptionRoute {
     }
 }
 
+/// A resolved OCR route: the provider to call and the upstream model id
+/// (ADR 027).
+#[derive(Clone)]
+pub struct OcrRoute {
+    /// The provider serving the model.
+    pub provider: Arc<dyn OcrProvider>,
+    /// The configured provider name (for attributing upstream errors).
+    pub provider_name: String,
+    /// The upstream model id to send (already alias-resolved).
+    pub upstream_id: String,
+    /// For a model served through its kind's chat route (ADR 027, D6): its
+    /// prompt and token cap, so a team or platform key's [`ProviderSet`]
+    /// can serve it too ([`OcrRoute::provider_in`]). `None` for a native
+    /// OCR route.
+    pub chat_ocr: Option<Arc<ChatOcrConfig>>,
+}
+
+impl OcrRoute {
+    /// The OCR provider for this route out of a provider set built for
+    /// another key (BYOK, platform key pools): the set's native OCR
+    /// provider, or, for a chat-backed model, an adapter over the set's
+    /// chat provider with this model's prompt. `None` when the set cannot
+    /// serve it.
+    #[must_use]
+    pub fn provider_in(&self, set: &ProviderSet) -> Option<Arc<dyn OcrProvider>> {
+        match &self.chat_ocr {
+            None => set.ocr.clone(),
+            Some(config) => set.chat.clone().map(|chat| {
+                Arc::new(ChatOcrProvider::new(
+                    chat,
+                    self.provider_name.clone(),
+                    config.clone(),
+                )) as Arc<dyn OcrProvider>
+            }),
+        }
+    }
+}
+
+impl std::fmt::Debug for OcrRoute {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OcrRoute")
+            .field("provider_name", &self.provider_name)
+            .field("upstream_id", &self.upstream_id)
+            .field("provider", &"<dyn OcrProvider>")
+            .field("chat_ocr", &self.chat_ocr)
+            .finish()
+    }
+}
+
 /// A resolved chat route: the provider to call and the upstream model id.
 #[derive(Clone)]
 pub struct ChatRoute {
@@ -355,6 +432,8 @@ struct Inner {
     image: HashMap<String, ImageRoute>,
     /// model id -> speech-to-text route (ADR 026).
     transcription: HashMap<String, TranscriptionRoute>,
+    /// model id -> OCR route (ADR 027).
+    ocr: HashMap<String, OcrRoute>,
     /// model id -> declared capabilities (all of them, even not-yet-served
     /// ones like chat). Lets the router tell "unknown model" apart from
     /// "known model, wrong capability".
@@ -390,6 +469,8 @@ pub struct ProviderSet {
     pub image: Option<Arc<dyn ImageProvider>>,
     /// The speech-to-text provider, if the kind serves it (ADR 026).
     pub transcribe: Option<Arc<dyn TranscriptionProvider>>,
+    /// The OCR provider, if the kind serves it (ADR 027).
+    pub ocr: Option<Arc<dyn OcrProvider>>,
 }
 
 impl std::fmt::Debug for ProviderSet {
@@ -401,6 +482,7 @@ impl std::fmt::Debug for ProviderSet {
             .field("decide", &self.decide.is_some())
             .field("image", &self.image.is_some())
             .field("transcribe", &self.transcribe.is_some())
+            .field("ocr", &self.ocr.is_some())
             .finish()
     }
 }
@@ -415,6 +497,7 @@ struct BuiltProviders {
     decisions: Option<Arc<dyn DecisionProvider>>,
     image: Option<Arc<dyn ImageProvider>>,
     transcribe: Option<Arc<dyn TranscriptionProvider>>,
+    ocr: Option<Arc<dyn OcrProvider>>,
 }
 
 /// The process-wide provider registry.
@@ -523,6 +606,7 @@ impl Registry {
                 decide: built.decisions,
                 image: built.image,
                 transcribe: built.transcribe,
+                ocr: built.ocr,
             })),
             Err(error) => {
                 // Unreachable in practice (the same spec built at reload);
@@ -567,6 +651,12 @@ impl Registry {
     #[must_use]
     pub fn transcription_route(&self, model_id: &str) -> Option<TranscriptionRoute> {
         self.inner.load().transcription.get(model_id).cloned()
+    }
+
+    /// Resolve an OCR model to its route (ADR 027).
+    #[must_use]
+    pub fn ocr_route(&self, model_id: &str) -> Option<OcrRoute> {
+        self.inner.load().ocr.get(model_id).cloned()
     }
 
     /// Whether any provider declares this model id (for any capability).
@@ -785,6 +875,51 @@ fn build_inner(
                     warn_unsupported(spec, &model.id, "speech_to_text");
                 }
             }
+
+            if model.capabilities.contains(&Capability::Ocr) {
+                if let Some(reason) = ocr_model_problem(spec.kind, &model.upstream_id) {
+                    return Err(RegistryError::UnusableModel {
+                        name: spec.name.clone(),
+                        kind: spec.kind.as_str(),
+                        model: model.id.clone(),
+                        reason,
+                    });
+                }
+                // A native OCR route (Mistral, the document services) wins;
+                // any other kind with a chat route serves OCR through it
+                // (ADR 027, D6).
+                if let Some(provider) = &built.ocr {
+                    inner.ocr.insert(
+                        model.id.clone(),
+                        OcrRoute {
+                            provider: provider.clone(),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                            chat_ocr: None,
+                        },
+                    );
+                } else if let Some(chat) = &built.chat {
+                    let mut config = model.ocr_chat.clone().unwrap_or_default();
+                    // The cap goes in the field the kind takes (D7).
+                    config.token_field = TokenCapField::for_kind(spec.kind);
+                    let config = Arc::new(config);
+                    inner.ocr.insert(
+                        model.id.clone(),
+                        OcrRoute {
+                            provider: Arc::new(ChatOcrProvider::new(
+                                chat.clone(),
+                                spec.name.clone(),
+                                config.clone(),
+                            )),
+                            provider_name: spec.name.clone(),
+                            upstream_id: model.upstream_id.clone(),
+                            chat_ocr: Some(config),
+                        },
+                    );
+                } else {
+                    warn_unsupported(spec, &model.id, "ocr");
+                }
+            }
         }
     }
 
@@ -860,8 +995,8 @@ fn warn_unsupported(spec: &ProviderSpec, model_id: &str, capability: &str) {
 }
 
 /// Build the key checker for one spec and register it under the provider's
-/// name: Vertex AI and Bedrock sign with their provider's own machinery,
-/// every other kind is one plain request.
+/// name: Vertex AI, Document AI, Bedrock and Textract sign with their
+/// provider's own machinery, every other kind is one plain request.
 fn insert_prober(
     inner: &mut Inner,
     spec: &ProviderSpec,
@@ -870,6 +1005,8 @@ fn insert_prober(
     let prober = match spec.kind {
         ProviderKind::VertexAi => KeyProber::Vertex(vertex_from_spec(spec, client)?),
         ProviderKind::Bedrock => KeyProber::Bedrock(bedrock_from_spec(spec, client)?),
+        ProviderKind::Textract => KeyProber::Textract(textract_from_spec(spec, client)?),
+        ProviderKind::DocumentAi => KeyProber::DocumentAi(document_ai_from_spec(spec, client)?),
         kind => KeyProber::Http(HttpProber {
             client: client.clone(),
             kind,
@@ -924,6 +1061,7 @@ fn bedrock_from_spec(
     let region = bedrock::resolve_region(spec.base_url.as_deref()).ok_or_else(|| {
         RegistryError::MissingRegion {
             name: spec.name.clone(),
+            kind: spec.kind.as_str(),
         }
     })?;
     Ok(BedrockProvider::new_with_env_credentials(
@@ -934,6 +1072,57 @@ fn bedrock_from_spec(
         spec.api_key.clone(),
     )
     .with_strict(spec.strict))
+}
+
+/// Textract signs like Bedrock (see [`bedrock_from_spec`]): the region from
+/// a `textract.<region>` endpoint host or the AWS environment, a missing one
+/// a build error; credentials re-read from the environment per request.
+fn textract_from_spec(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+) -> Result<TextractProvider, RegistryError> {
+    let region = textract::resolve_region(spec.base_url.as_deref()).ok_or_else(|| {
+        RegistryError::MissingRegion {
+            name: spec.name.clone(),
+            kind: spec.kind.as_str(),
+        }
+    })?;
+    Ok(TextractProvider::new_with_env_credentials(
+        client.clone(),
+        spec.name.clone(),
+        region,
+        spec.base_url.clone(),
+        spec.api_key.clone(),
+    ))
+}
+
+/// Document AI takes the `vertex_ai` service account in `api_key` (inline
+/// JSON; garbage is a build error, an absent one fails per request) and an
+/// optional host override in `base_url`.
+fn document_ai_from_spec(
+    spec: &ProviderSpec,
+    client: &reqwest::Client,
+) -> Result<DocumentAiProvider, RegistryError> {
+    DocumentAiProvider::new(
+        client.clone(),
+        spec.name.clone(),
+        spec.api_key.as_deref(),
+        spec.base_url.clone(),
+    )
+    .map_err(|e| RegistryError::ProviderConfig {
+        name: spec.name.clone(),
+        message: e.to_string(),
+    })
+}
+
+/// Why `kind` can never serve an OCR model with this `upstream_id`, if it
+/// cannot (ADR 027, D8).
+fn ocr_model_problem(kind: ProviderKind, upstream_id: &str) -> Option<String> {
+    match kind {
+        ProviderKind::Textract => textract::model_problem(upstream_id),
+        ProviderKind::DocumentAi => document_ai::model_problem(upstream_id),
+        _ => None,
+    }
 }
 
 /// Build the capability-provider instances for one spec.
@@ -951,14 +1140,16 @@ fn build_providers(
         })
     };
 
-    // `api_version` is an Azure-only knob. The server config rejects it on
-    // other kinds at boot; this warning covers callers that build specs
-    // directly (mirrors `warn_unsupported` for capabilities).
-    if spec.api_version.is_some() && spec.kind != ProviderKind::Azure {
+    // `api_version` is an Azure-only knob (`azure` and
+    // `azure_document_intelligence`). The server config rejects it on other
+    // kinds at boot; this warning covers callers that build specs directly
+    // (mirrors `warn_unsupported` for capabilities).
+    if spec.api_version.is_some() && !spec.kind.takes_api_version() {
         tracing::warn!(
             provider = %spec.name,
             kind = %spec.kind.as_str(),
-            "api_version is only honored by kind 'azure'; ignoring it"
+            "api_version is only honored by kinds 'azure' and \
+             'azure_document_intelligence'; ignoring it"
         );
     }
 
@@ -1053,6 +1244,7 @@ fn build_providers(
                 decisions,
                 image,
                 transcribe,
+                ocr: None,
             })
         }
         // Cloudflare Workers AI: chat + embed via the same OpenAI-compatible
@@ -1094,6 +1286,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Together AI: chat + embed via the same OpenAI-compatible wiring as
@@ -1136,6 +1329,7 @@ fn build_providers(
                 decisions: None,
                 image,
                 transcribe,
+                ocr: None,
             })
         }
         ProviderKind::Quiver => {
@@ -1152,6 +1346,7 @@ fn build_providers(
                 decisions: None,
                 image: Some(image),
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Elevenlabs => {
@@ -1168,6 +1363,54 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: Some(transcribe),
+                ocr: None,
+            })
+        }
+        // Azure AI Document Intelligence: OCR only (ADR 027, D8). The
+        // resource endpoint is operator-specific, so `base_url` is required.
+        ProviderKind::AzureDocumentIntelligence => {
+            let base_url = require_base_url()?;
+            let ocr: Arc<dyn OcrProvider> = Arc::new(AzureDocumentIntelligenceProvider::new(
+                client.clone(),
+                spec.name.clone(),
+                &base_url,
+                spec.api_version.clone(),
+                spec.api_key.clone(),
+            ));
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
+            })
+        }
+        // Google Document AI: OCR only (ADR 027, D8), Vertex's auth.
+        ProviderKind::DocumentAi => {
+            let ocr: Arc<dyn OcrProvider> = Arc::new(document_ai_from_spec(spec, client)?);
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
+            })
+        }
+        // AWS Textract: OCR only (ADR 027, D8), signed like Bedrock.
+        ProviderKind::Textract => {
+            let ocr: Arc<dyn OcrProvider> = Arc::new(textract_from_spec(spec, client)?);
+            Ok(BuiltProviders {
+                chat: None,
+                embed: None,
+                rerank: None,
+                decisions: None,
+                image: None,
+                transcribe: None,
+                ocr: Some(ocr),
             })
         }
         ProviderKind::Mixedbread => {
@@ -1184,6 +1427,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Pinecone => {
@@ -1200,6 +1444,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // NVIDIA NIM: rerank via `/v1/ranking`. `base_url` is required (the NIM
@@ -1219,6 +1464,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // TypeSafe: typed decisions only (ADR 013, 016). `base_url`
@@ -1239,6 +1485,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Mistral => {
@@ -1249,7 +1496,9 @@ fn build_providers(
                 spec.api_key.clone(),
             ));
             let chat: Arc<dyn ChatProvider> = provider.clone();
-            let embed: Arc<dyn EmbeddingProvider> = provider;
+            let embed: Arc<dyn EmbeddingProvider> = provider.clone();
+            // Mistral OCR, served natively (ADR 027, D5).
+            let ocr: Arc<dyn OcrProvider> = provider;
             // Voxtral speech to text (ADR 026): Mistral's own variant of the
             // OpenAI transcription endpoint.
             let transcribe = openai_format_transcription(
@@ -1266,6 +1515,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe,
+                ocr: Some(ocr),
             })
         }
         ProviderKind::Anthropic => {
@@ -1285,6 +1535,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Ollama: native embeddings via `{root}/api/embed`, chat via its
@@ -1339,6 +1590,7 @@ fn build_providers(
                 decisions: Some(decisions),
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Cohere => {
@@ -1361,6 +1613,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Jina => {
@@ -1379,6 +1632,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Tei => {
@@ -1398,6 +1652,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Voyage => {
@@ -1416,6 +1671,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         // Gemini Developer API: chat via `generateContent`, embeddings via
@@ -1442,6 +1698,7 @@ fn build_providers(
                 decisions: None,
                 image: Some(image),
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Azure => {
@@ -1464,6 +1721,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::VertexAi => {
@@ -1480,6 +1738,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
         ProviderKind::Bedrock => {
@@ -1496,6 +1755,7 @@ fn build_providers(
                 decisions: None,
                 image: None,
                 transcribe: None,
+                ocr: None,
             })
         }
     }
@@ -1884,6 +2144,7 @@ mod tests {
             capabilities: caps.to_vec(),
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }
     }
 
@@ -1909,6 +2170,117 @@ mod tests {
         assert!(reg.embedding_route("chat-1").is_none());
         assert!(reg.knows_model("chat-1"));
         assert!(!reg.knows_model("does-not-exist"));
+    }
+
+    #[test]
+    fn mistral_serves_ocr_natively_chat_kinds_through_chat_others_only_warn() {
+        // ADR 027: Mistral serves OCR natively (D5); a kind with a chat
+        // route serves it through chat (D6), with the model's settings; a
+        // kind with neither keeps loading (a warning, not an error) and gets
+        // no OCR route.
+        let reg = Registry::build(
+            vec![
+                spec(
+                    ProviderKind::Mistral,
+                    "mistral",
+                    None,
+                    vec![ModelSpec {
+                        upstream_id: "mistral-ocr-latest".to_owned(),
+                        ..model("mistral/ocr", &[Capability::Ocr])
+                    }],
+                ),
+                spec(
+                    ProviderKind::Openai,
+                    "openai",
+                    None,
+                    vec![
+                        ModelSpec {
+                            ocr_chat: Some(ChatOcrConfig {
+                                prompt: Some(lumen_core::OcrPrompt::new("SECRET-PROMPT")),
+                                max_tokens: 99,
+                                ..ChatOcrConfig::default()
+                            }),
+                            ..model("openai/ocr", &[Capability::Chat, Capability::Ocr])
+                        },
+                        model("openai/plain-ocr", &[Capability::Ocr]),
+                    ],
+                ),
+                spec(
+                    ProviderKind::Jina,
+                    "jina",
+                    None,
+                    vec![model("jina/ocr", &[Capability::Ocr])],
+                ),
+            ],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+
+        let route = reg.ocr_route("mistral/ocr").expect("ocr route");
+        assert_eq!(route.provider_name, "mistral");
+        assert_eq!(route.upstream_id, "mistral-ocr-latest");
+        assert_eq!(route.provider.ocr_provider_name(), "mistral");
+        assert!(route.chat_ocr.is_none(), "mistral stays native");
+        assert!(!format!("{route:?}").contains("sk-test"));
+        assert!(reg.chat_route("mistral/ocr").is_none());
+
+        let chat_backed = reg.ocr_route("openai/ocr").expect("chat-backed route");
+        assert_eq!(chat_backed.provider_name, "openai");
+        let config = chat_backed.chat_ocr.as_deref().expect("chat settings");
+        assert_eq!(config.max_tokens, 99);
+        assert_eq!(config.prompt_text(), "SECRET-PROMPT");
+        assert_eq!(
+            config.token_field,
+            TokenCapField::MaxCompletionTokens,
+            "kind openai takes max_completion_tokens"
+        );
+        assert!(!format!("{chat_backed:?}").contains("SECRET"));
+        assert!(
+            reg.chat_route("openai/ocr").is_some(),
+            "both routes of a chat and ocr model"
+        );
+        let defaults = reg.ocr_route("openai/plain-ocr").expect("default settings");
+        assert_eq!(
+            defaults.chat_ocr.as_deref(),
+            Some(&ChatOcrConfig {
+                token_field: TokenCapField::MaxCompletionTokens,
+                ..ChatOcrConfig::default()
+            })
+        );
+
+        assert!(reg.ocr_route("jina/ocr").is_none());
+        assert!(reg.knows_model("jina/ocr"));
+    }
+
+    #[test]
+    fn a_team_key_set_serves_a_chat_backed_ocr_model_with_its_settings() {
+        let reg = Registry::build(
+            vec![spec(
+                ProviderKind::Openai,
+                "openai",
+                None,
+                vec![model("openai/ocr", &[Capability::Ocr])],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .unwrap();
+        let route = reg.ocr_route("openai/ocr").expect("route");
+        let set = reg.rekeyed("openai", "sk-test-team-key").expect("rekeyed");
+        let provider = route.provider_in(&set).expect("served by the set");
+        assert_eq!(provider.ocr_provider_name(), "openai");
+        assert!(set.ocr.is_none(), "the set has no native OCR provider");
+        let empty = ProviderSet {
+            chat: None,
+            embed: None,
+            rerank: None,
+            decide: None,
+            image: None,
+            transcribe: None,
+            ocr: None,
+        };
+        assert!(route.provider_in(&empty).is_none());
     }
 
     #[test]
@@ -2235,6 +2607,33 @@ mod tests {
             matches!(result, Err(RegistryError::MissingRegion { .. })),
             "a custom endpoint with no region source must fail the build"
         );
+
+        // Textract resolves its region the same way (in this test, which
+        // owns the AWS region variables): a custom endpoint with no
+        // `textract.<region>` host and no environment fails the build.
+        let result = Registry::build(
+            vec![spec(
+                ProviderKind::Textract,
+                "textract",
+                Some("http://127.0.0.1:8080"),
+                vec![ModelSpec {
+                    upstream_id: "detect-document-text".to_owned(),
+                    ..model("textract/ocr", &[Capability::Ocr])
+                }],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(RegistryError::MissingRegion {
+                    kind: "textract",
+                    ..
+                })
+            ),
+            "textract with no region source must fail the build"
+        );
     }
 
     #[test]
@@ -2265,6 +2664,7 @@ mod tests {
                     capabilities: vec![Capability::Embed],
                     modalities: vec!["text".to_owned()],
                     release_date: None,
+                    ocr_chat: None,
                 }],
             )],
             reqwest::Client::new(),
@@ -2599,6 +2999,141 @@ mod tests {
             assert!(reg.rerank_route("rr").is_some(), "{kind:?} rerank");
             assert!(reg.embedding_route("rr").is_none(), "{kind:?} no embed");
             assert!(reg.chat_route("rr").is_none(), "{kind:?} no chat");
+        }
+    }
+
+    #[test]
+    fn azure_document_intelligence_serves_ocr_only_and_needs_its_endpoint() {
+        let reg = Registry::build(
+            vec![spec(
+                ProviderKind::AzureDocumentIntelligence,
+                "adi",
+                Some("https://res.cognitiveservices.azure.com"),
+                vec![
+                    ModelSpec {
+                        upstream_id: "prebuilt-read".to_owned(),
+                        ..model("adi/read", &[Capability::Ocr])
+                    },
+                    model("adi/chat", &[Capability::Chat, Capability::Ocr]),
+                ],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        )
+        .expect("builds");
+        let route = reg.ocr_route("adi/read").expect("ocr route");
+        assert_eq!(route.upstream_id, "prebuilt-read");
+        assert!(route.chat_ocr.is_none(), "native, never chat-backed");
+        assert_eq!(route.provider.ocr_provider_name(), "adi");
+        // Another capability only warns, as on every kind without it.
+        assert!(reg.chat_route("adi/chat").is_none());
+        assert!(reg.ocr_route("adi/chat").is_some());
+
+        let missing = Registry::build(
+            vec![spec(
+                ProviderKind::AzureDocumentIntelligence,
+                "adi",
+                None,
+                vec![model("adi/read", &[Capability::Ocr])],
+            )],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        );
+        assert!(matches!(missing, Err(RegistryError::MissingBaseUrl { .. })));
+    }
+
+    #[test]
+    fn document_ai_serves_ocr_for_a_processor_name_only() {
+        let build = |upstream_id: &str| {
+            let mut spec = spec(
+                ProviderKind::DocumentAi,
+                "docai",
+                None,
+                vec![ModelSpec {
+                    upstream_id: upstream_id.to_owned(),
+                    ..model("google/docai", &[Capability::Ocr])
+                }],
+            );
+            // No credentials: the provider builds and fails per request.
+            spec.api_key = None;
+            Registry::build(vec![spec], reqwest::Client::new(), Duration::from_secs(300))
+        };
+        let reg = build("projects/p/locations/eu/processors/x").expect("builds");
+        let route = reg.ocr_route("google/docai").expect("ocr route");
+        assert!(route.chat_ocr.is_none());
+        assert_eq!(route.provider.ocr_provider_name(), "docai");
+        assert_eq!(
+            route.provider.ocr_input(),
+            lumen_core::OcrInputSupport::new(true, false)
+        );
+        match build("ocr-processor") {
+            Err(RegistryError::UnusableModel { kind, reason, .. }) => {
+                assert_eq!(kind, "document_ai");
+                assert!(reason.contains("projects/"), "{reason}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("an unusable model must fail the build"),
+        }
+        // Garbage credentials are a build error that never echoes them.
+        let mut garbage = spec(
+            ProviderKind::DocumentAi,
+            "docai",
+            None,
+            vec![model("google/docai", &[Capability::Ocr])],
+        );
+        garbage.models[0].upstream_id = "projects/p/locations/eu/processors/x".to_owned();
+        match Registry::build(
+            vec![garbage],
+            reqwest::Client::new(),
+            Duration::from_secs(300),
+        ) {
+            Err(err @ RegistryError::ProviderConfig { .. }) => {
+                assert!(!err.to_string().contains("sk-test-xxx"), "{err}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("unparseable credentials must fail the build"),
+        }
+    }
+
+    #[test]
+    fn textract_serves_detect_document_text_only() {
+        let build = |upstream_id: &str| {
+            Registry::build(
+                vec![spec(
+                    ProviderKind::Textract,
+                    "textract",
+                    Some("https://textract.eu-west-3.amazonaws.com"),
+                    vec![ModelSpec {
+                        upstream_id: upstream_id.to_owned(),
+                        ..model("aws/textract", &[Capability::Ocr])
+                    }],
+                )],
+                reqwest::Client::new(),
+                Duration::from_secs(300),
+            )
+        };
+        let reg = build("detect-document-text").expect("builds");
+        let route = reg.ocr_route("aws/textract").expect("ocr route");
+        assert!(route.chat_ocr.is_none());
+        assert_eq!(route.provider.ocr_provider_name(), "textract");
+        assert_eq!(
+            route.provider.ocr_input(),
+            lumen_core::OcrInputSupport::new(true, false).with_max_pages(1)
+        );
+
+        match build("analyze-document") {
+            Err(RegistryError::UnusableModel {
+                name,
+                kind,
+                model,
+                reason,
+            }) => {
+                assert_eq!((name.as_str(), kind), ("textract", "textract"));
+                assert_eq!(model, "aws/textract");
+                assert!(reason.contains("detect-document-text"), "{reason}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("an unusable model must fail the build"),
         }
     }
 

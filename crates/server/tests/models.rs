@@ -29,6 +29,7 @@ fn registry() -> Arc<Registry> {
                 capabilities: vec![Capability::Embed, Capability::Rerank],
                 modalities: vec!["text".to_owned()],
                 release_date: None,
+                ocr_chat: None,
             }],
             decisions_path: None,
             forward_unknown_fields: None,
@@ -48,6 +49,7 @@ fn registry() -> Arc<Registry> {
                     capabilities: vec![Capability::Chat],
                     modalities: vec!["text".to_owned()],
                     release_date: Some("2024-05-13".parse().unwrap()),
+                    ocr_chat: None,
                 },
                 ModelSpec {
                     // A slash-containing id (HF-style), legal in config: the
@@ -57,6 +59,7 @@ fn registry() -> Arc<Registry> {
                     capabilities: vec![Capability::Chat],
                     modalities: vec!["text".to_owned()],
                     release_date: None,
+                    ocr_chat: None,
                 },
             ],
             decisions_path: None,

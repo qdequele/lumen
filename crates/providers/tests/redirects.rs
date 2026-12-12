@@ -138,6 +138,7 @@ async fn key_check_reports_a_redirect_without_following_it() {
             capabilities: vec![Capability::Rerank],
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }],
         decisions_path: None,
         forward_unknown_fields: None,

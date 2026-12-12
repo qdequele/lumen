@@ -33,6 +33,7 @@ pub mod lab_identity;
 pub mod lifecycle;
 pub mod metadata;
 pub mod models;
+pub mod ocr;
 pub mod openapi;
 pub mod platform_keys_admin;
 pub mod pricing;

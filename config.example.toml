@@ -332,10 +332,11 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 # Each `[[providers]]` block declares one upstream. `kind` selects the built-in
 # implementation - one of the native integrations (openai | anthropic | google |
 # azure | vertex_ai | bedrock | mistral | cohere | jina | voyage | mixedbread |
-# pinecone | nvidia | tei | ollama | typesafe) or one of the OpenAI-compatible
-# hosts (groq | together | fireworks | deepseek | openrouter | perplexity | xai |
-# deepinfra | huggingface | cloudflare | vllm). See docs/providers.md for the
-# full matrix.
+# pinecone | nvidia | tei | ollama | typesafe | quiver | elevenlabs |
+# azure_document_intelligence | textract | document_ai) or one of the
+# OpenAI-compatible hosts (groq | together | fireworks | deepseek | openrouter |
+# perplexity | xai | deepinfra | huggingface | cloudflare | vllm). See
+# docs/providers.md for the full matrix.
 # `name` is your own label and must be unique.
 #
 # Each `[[providers.models]]` block declares a FOUNDATION model: one upstream
@@ -352,7 +353,7 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #   upstream_id   what LUMEN sends upstream (defaults to `id` without its
 #                 `<provider>/` prefix)
 #   capabilities  any of: "chat", "embed", "rerank", "image_generation",
-#                 "speech_to_text" (ADR 026), "decisions" (ADR 017; the
+#                 "speech_to_text" (ADR 026), "ocr" (ADR 027), "decisions" (ADR 017; the
 #                 old spelling "systemone" is still accepted with a boot
 #                 warning, `lumen config migrate` rewrites it). A typesafe
 #                 model serves "decisions" only; any decision model can be
@@ -364,9 +365,21 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 /v1/decisions. Image input to a model without "image" is
 #                 rejected with LM-2003.
 #   cost_per_1m_input / cost_per_1m_output / cost_per_1k_searches / cost_per_image
-#   / cost_per_minute
+#   / cost_per_minute / cost_per_page
 #                 optional prices (USD), the source of cost counting and hard
-#                 budgets (cost_per_minute: per minute of audio, speech to text)
+#                 budgets (cost_per_minute: per minute of audio, speech to text;
+#                 cost_per_page: per OCR'd page)
+#   ocr_prompt / ocr_max_tokens / ocr_temperature
+#                 an "ocr" model on a kind served through its chat route
+#                 (every kind with chat but mistral): the prompt sent with
+#                 each page image (not blank, at most 32 KiB; default: a
+#                 faithful Markdown transcription), the output-token cap
+#                 per page (1 to 65536, default 8192; sent as
+#                 max_completion_tokens on openai and azure, max_tokens
+#                 elsewhere) and the temperature (0.0 to 2.0; unset: none
+#                 sent). Refused on a model without "ocr", on the kinds with
+#                 native OCR (mistral and the document services) and on the
+#                 kinds without chat (jina, tei, voyage, ...).
 #   cost_per_1m_cached_input / cost_per_1m_cache_write
 #                 optional prices (USD) for the part of a chat call's input
 #                 that the provider read from, or wrote to, its prompt cache.
@@ -701,6 +714,103 @@ capabilities = ["rerank"]
 # modalities = ["audio"]
 # cost_per_minute = 0.001
 
+# OCR (ADR 027): a document or an image to Markdown on POST /v1/ocr, in
+# Mistral's format. Served natively by the mistral kind; vendors that bill by
+# page take `cost_per_page` (USD per page, added to the token cost).
+#
+# [[providers.models]]            # under the `mistral` provider
+# id = "mistral/ocr"
+# upstream_id = "mistral-ocr-latest"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# cost_per_page = 0.001
+#
+# Every other kind with chat serves an "ocr" model through its chat route:
+# one page image per request (a PDF is refused: send its pages as images),
+# sent with the model's `ocr_prompt` (and `ocr_temperature` when set), billed
+# by the tokens the upstream reports. Only real images are sent: an inline
+# document of another media type is refused. A dedicated OCR model needs the
+# prompt (and temperature) of its model card; a general vision model can keep
+# the built-in prompt and send no temperature.
+#
+# [[providers]]                   # olmOCR served by vLLM
+# name = "vllm-ocr"
+# kind = "vllm"
+# base_url = "http://localhost:8000/v1"
+#
+# [[providers.models]]
+# id = "vllm-ocr/olmocr"
+# upstream_id = "allenai/olmOCR-2-7B-1025"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# # A placeholder: replace it with the prompt of the model card.
+# ocr_prompt = "Attached is one page of a document. Return its text as Markdown, in reading order, with tables as HTML. Return nothing else."
+# ocr_max_tokens = 8000
+# ocr_temperature = 0.1           # the model card's value
+#
+# [[providers.models]]            # under the `openai` provider
+# id = "openai/gpt-4.1-mini-ocr"
+# upstream_id = "gpt-4.1-mini"
+# capabilities = ["chat", "ocr"]
+# modalities = ["text", "image"]
+# cost_per_1m_input = 0.40
+# cost_per_1m_output = 1.60
+
+# Azure AI Document Intelligence: OCR only (ADR 027). `base_url` is the
+# resource's own endpoint (not a proxy: the poll is followed only on that
+# origin), the key goes in `Ocp-Apim-Subscription-Key`, and
+# `api_version` defaults to 2024-11-30. `upstream_id` is the Azure model:
+# prebuilt-read (plain text) or prebuilt-layout (Markdown). Takes PDFs and
+# images, inline or by URL (Azure fetches it). Billed by the page.
+# [[providers]]
+# name = "azure-di"
+# kind = "azure_document_intelligence"
+# base_url = "https://myres.cognitiveservices.azure.com"
+# api_key_env = "AZURE_DOCUMENT_INTELLIGENCE_KEY"
+#
+# [[providers.models]]
+# id = "azure-di/read"
+# upstream_id = "prebuilt-read"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# cost_per_page = 0.0015
+
+# AWS Textract: OCR only (ADR 027), DetectDocumentText. Signed like bedrock
+# (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN; the region
+# from a textract.<region> base_url, else AWS_REGION). `upstream_id` must be
+# detect-document-text. One image or a one-page PDF of at most 10 MB, inline
+# only; plain text lines. Billed by the page.
+# [[providers]]
+# name = "aws"
+# kind = "textract"
+# base_url = "https://textract.eu-west-3.amazonaws.com"
+#
+# [[providers.models]]
+# id = "aws/textract"
+# upstream_id = "detect-document-text"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# cost_per_page = 0.0015
+
+# Google Document AI: OCR only (ADR 027), a processor's :process. Auth as
+# vertex_ai: the env var holds the full service-account key JSON. The
+# upstream_id is the processor's resource name; its location picks the
+# regional host (base_url overrides it). Use an OCR processor (Enterprise
+# Document OCR); other processors answer in fields the gateway does not
+# read. PDFs and images, inline only, at most 15 pages and 40 MB per call.
+# Billed by the page.
+# [[providers]]
+# name = "docai"
+# kind = "document_ai"
+# api_key_env = "GCP_DOCUMENT_AI_CREDENTIALS"
+#
+# [[providers.models]]
+# id = "docai/ocr"
+# upstream_id = "projects/my-project/locations/eu/processors/0123456789abcdef"
+# capabilities = ["ocr"]
+# modalities = ["image"]
+# cost_per_page = 0.0015
+
 # Pinecone: hosted reranking. Auth is the `Api-Key` header (not a bearer token).
 # Pinecone reports real usage (rerank_units), carried through as search_units.
 [[providers]]
@@ -843,8 +953,9 @@ capabilities = ["rerank"]
 # `api_version` field below; for back-compat, `base_url` may instead carry an
 # `?api-version=YYYY-MM-DD` query string. Precedence: the `api_version` field
 # wins over the `base_url` query string, which wins over a pinned built-in
-# default (see `crates/providers/src/azure`). `api_version` is azure-only:
-# setting it on any other kind is a boot-time config error.
+# default (see `crates/providers/src/azure`). `api_version` is taken by the
+# `azure` and `azure_document_intelligence` kinds only: setting it on any
+# other kind is a boot-time config error.
 [[providers]]
 name = "azure-openai"
 kind = "azure"

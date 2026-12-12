@@ -22,8 +22,10 @@ use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::bedrock::BedrockProvider;
+use crate::document_ai::DocumentAiProvider;
 use crate::google::vertex::VertexProvider;
 use crate::kind::ProviderKind;
+use crate::textract::TextractProvider;
 
 /// Upper bound on one check, so a black-holed host cannot pin an admin call.
 pub(crate) const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -269,6 +271,10 @@ pub(crate) enum KeyProber {
     Vertex(VertexProvider),
     /// Bedrock: a SigV4-signed control-plane listing.
     Bedrock(BedrockProvider),
+    /// Textract: whether credentials are configured (no free endpoint).
+    Textract(TextractProvider),
+    /// Document AI: a fresh OAuth token minted for the service account.
+    DocumentAi(DocumentAiProvider),
 }
 
 impl KeyProber {
@@ -278,6 +284,8 @@ impl KeyProber {
             Self::Http(prober) => prober.check(cancel).await,
             Self::Vertex(provider) => provider.check_key(cancel).await,
             Self::Bedrock(provider) => provider.check_key(cancel).await,
+            Self::Textract(provider) => provider.check_key(),
+            Self::DocumentAi(provider) => provider.check_key(cancel).await,
         }
     }
 }
@@ -288,6 +296,8 @@ impl fmt::Debug for KeyProber {
             Self::Http(prober) => prober.fmt(f),
             Self::Vertex(provider) => provider.fmt(f),
             Self::Bedrock(provider) => provider.fmt(f),
+            Self::Textract(provider) => provider.fmt(f),
+            Self::DocumentAi(provider) => provider.fmt(f),
         }
     }
 }
@@ -489,6 +499,21 @@ impl HttpProber {
                     Auth::Header("api-key", &[]),
                 ))
             }
+            // Listing the resource's models is free and authenticated.
+            ProviderKind::AzureDocumentIntelligence => {
+                let version = self
+                    .api_version
+                    .as_deref()
+                    .unwrap_or(crate::azure_document_intelligence::DEFAULT_API_VERSION);
+                Some(get(
+                    format!(
+                        "{}/documentintelligence/documentModels?api-version={}",
+                        base(""),
+                        crate::azure::percent_encode(version)
+                    ),
+                    Auth::Header(crate::azure_document_intelligence::API_KEY_HEADER, &[]),
+                ))
+            }
             ProviderKind::Pinecone => Some(get(
                 format!("{}/indexes", base(crate::pinecone::DEFAULT_BASE_URL)),
                 Auth::Header(
@@ -498,7 +523,8 @@ impl HttpProber {
             )),
             // No documented endpoint that is both free and authenticated (or,
             // for NVIDIA's hosted catalog, one that actually checks the key).
-            // Vertex and Bedrock never reach here: they have their own probers.
+            // Vertex, Document AI, Bedrock and Textract never reach here:
+            // they have their own probers.
             ProviderKind::Jina
             | ProviderKind::Voyage
             | ProviderKind::Mixedbread
@@ -508,7 +534,9 @@ impl HttpProber {
             | ProviderKind::Tei
             | ProviderKind::Ollama
             | ProviderKind::VertexAi
-            | ProviderKind::Bedrock => None,
+            | ProviderKind::Bedrock
+            | ProviderKind::Textract
+            | ProviderKind::DocumentAi => None,
         }
     }
 }

@@ -730,6 +730,163 @@ cost_per_minute = 0.000667
 
 Prices above are examples: check the vendor's pricing page before use.
 
+## azure_document_intelligence
+
+- **kind**: `azure_document_intelligence` · **capabilities**: ocr only
+  (Azure AI Document Intelligence). See [OCR](ocr.md#document-services).
+- **Auth**: `api_key_env` (e.g. `AZURE_DOCUMENT_INTELLIGENCE_KEY`), sent as
+  the `Ocp-Apim-Subscription-Key` header. Team keys (BYOK) are not accepted:
+  the key belongs to the operator's own Azure resource, like `azure`.
+- **base_url**: **required**, the resource's own endpoint
+  (`https://<resource>.cognitiveservices.azure.com`), not a proxy in front of
+  it: the poll is followed only on that origin, so a proxy answering with
+  another origin fails closed (`502`).
+- **api_version**: optional, default `2024-11-30`.
+- **upstream_id**: the Azure model id, `prebuilt-read` (plain text) or
+  `prebuilt-layout` (Markdown, asked with `outputContentFormat=markdown`).
+- **Call**: `POST {base_url}/documentintelligence/documentModels/{model}:analyze?api-version=...&stringIndexType=unicodeCodePoint`
+  (plus `pages` as 1-based ranges), body `{"base64Source": ...}` or
+  `{"urlSource": ...}`; then `GET` on the `Operation-Location` Azure answers
+  with, every `Retry-After` seconds (2 s without one, clamped to 1 to 10 s),
+  until `succeeded`; a poll that fails for a passing reason (429, 5xx, a
+  transport error) is polled again. The key is sent there only when that URL
+  has the endpoint's scheme, host and port.
+- **Usage**: pages (the pages returned); tokens estimated.
+- **Key check**: `GET {base_url}/documentintelligence/documentModels`.
+
+```toml
+[[providers]]
+name = "azure-di"
+kind = "azure_document_intelligence"
+base_url = "https://myres.cognitiveservices.azure.com"
+api_key_env = "AZURE_DOCUMENT_INTELLIGENCE_KEY"
+
+[[providers.models]]
+id = "azure-di/read"
+upstream_id = "prebuilt-read"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
+## textract
+
+- **kind**: `textract` · **capabilities**: ocr only (AWS Textract
+  `DetectDocumentText`). See [OCR](ocr.md#aws-textract).
+- **Auth**: AWS SigV4 for the service `textract`, with the same credentials
+  as `bedrock`: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` and the optional
+  `AWS_SESSION_TOKEN`, re-read per request; `api_key_env`, when set,
+  overrides the secret. Team keys (BYOK) are not accepted.
+- **base_url**: optional; defaults to `https://textract.{region}.amazonaws.com`.
+  The region comes from a `textract.<region>` (or `textract-fips.<region>`)
+  host, else `AWS_REGION` / `AWS_DEFAULT_REGION`; none is a load error.
+- **upstream_id**: `detect-document-text`, the only value accepted (any other
+  is a load error).
+- **Call**: `POST /` with `Content-Type: application/x-amz-json-1.1`,
+  `X-Amz-Target: Textract.DetectDocumentText` and
+  `{"Document": {"Bytes": "<base64>"}}`.
+- **Errors**: by the body's `__type` (or `x-amzn-ErrorType`): the document
+  classes are `400 LM-1001`, the credential classes keep their auth class
+  and the throttling classes are rate limits, even on Textract's HTTP 400.
+- **Usage**: `DocumentMetadata.Pages`; tokens estimated.
+- **Key check**: none (Textract has no free endpoint): reports whether
+  credentials are configured.
+
+```toml
+[[providers]]
+name = "aws"
+kind = "textract"
+base_url = "https://textract.eu-west-3.amazonaws.com"
+
+[[providers.models]]
+id = "aws/textract"
+upstream_id = "detect-document-text"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
+## document_ai
+
+- **kind**: `document_ai` · **capabilities**: ocr only (Google Document AI,
+  a processor's `:process`). See [OCR](ocr.md#google-document-ai).
+- **Auth**: as `vertex_ai`: `api_key_env` names an env var holding the **full
+  service-account key JSON**, exchanged for a cached OAuth2 token (scope
+  `cloud-platform`) sent as a `Bearer` header. The private key and the token
+  never appear in logs, errors or `Debug`. Team keys (BYOK) are not accepted.
+- **upstream_id**: the processor's resource name,
+  `projects/{project}/locations/{location}/processors/{processor}`, optionally
+  followed by `/processorVersions/{version}`; another shape is a load error.
+  Use an OCR processor (Enterprise Document OCR): the gateway reads `text`
+  and `pages[].layout`, which other processors (the layout parser, form and
+  custom extractors) do not answer. Each page's text is cut out of `text` by
+  character position (code points).
+- **base_url**: optional host override; defaults to
+  `https://{location}-documentai.googleapis.com`, the location taken from the
+  `upstream_id`.
+- **Call**: `POST {host}/v1/{upstream_id}:process` with
+  `{"rawDocument": {"content": "<base64>", "mimeType": "<media type, lowercased>"},
+  "fieldMask": "text,pages.pageNumber,pages.dimension,pages.layout"}`, plus
+  `processOptions.individualPageSelector.pages` (1-based) for `pages`.
+- **Errors**: a 400 `INVALID_ARGUMENT` is `400 LM-1001`; any other 400
+  (`FAILED_PRECONDITION`: a processor not enabled or not ready) is
+  `502 LM-3003`, not retried; 401/403 are auth, 429 a rate limit, 5xx
+  upstream errors.
+- **Usage**: the pages returned; tokens estimated.
+- **Key check**: mints a fresh OAuth token (nothing processed, nothing
+  billed); processor IAM permissions are not verified.
+
+```toml
+[[providers]]
+name = "docai"
+kind = "document_ai"
+api_key_env = "GCP_DOCUMENT_AI_CREDENTIALS"
+
+[[providers.models]]
+id = "docai/ocr"
+upstream_id = "projects/my-project/locations/eu/processors/0123456789abcdef"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.0015
+```
+
+## OCR by provider kind
+
+`POST /v1/ocr` ([OCR](ocr.md), [ADR 027](adr/027-ocr-capability.md)) is
+served by the kinds below. Declare the model with `capabilities = ["ocr"]` in
+the provider block you already have.
+
+| `kind` | Upstream call | Takes | Notes |
+|---|---|---|---|
+| `mistral` | `POST {base_url}/ocr` | PDFs and images, inline or by URL | Native: the request is forwarded as sent and every response field passed through. Reports pages, not tokens: price it with `cost_per_page`. |
+| `openai`, `azure`, `anthropic`, `cohere`, `ollama`, `groq`, `together`, `fireworks`, `deepseek`, `openrouter`, `perplexity`, `xai`, `deepinfra`, `huggingface`, `cloudflare`, `vllm` | the kind's chat call | One image, inline or by URL | Chat-backed: the image (an inline one in canonical `data:image/...` form) and the model's `ocr_prompt` in one user message, `ocr_max_tokens` (as `max_completion_tokens` on `openai` and `azure`, `max_tokens` elsewhere), `ocr_temperature` only when set. Billed by the tokens the upstream reports. |
+| `google`, `vertex_ai`, `bedrock` | the kind's chat call | One image, inline only | Chat-backed, as above. A remote URL is refused (`LM-2004`): these upstreams take inline image bytes only. |
+| `azure_document_intelligence` | `POST {base_url}/documentintelligence/documentModels/{model}:analyze`, then polling | PDFs, Office files and images, inline or by URL | OCR only, see [azure_document_intelligence](#azure_document_intelligence). Reports pages: price it with `cost_per_page`. |
+| `document_ai` | `POST https://{location}-documentai.googleapis.com/v1/{processor}:process` | PDFs and images, inline only | OCR only, see [document_ai](#document_ai). Plain text per page. A remote URL is refused (`LM-2004`). |
+| `textract` | `POST https://textract.{region}.amazonaws.com/` (`Textract.DetectDocumentText`) | One image or a one-page PDF, inline only | OCR only, see [textract](#textract). Plain text lines. A remote URL is refused (`LM-2004`). |
+
+Chat-backed OCR takes one page image per request: a `document_url` (a PDF)
+is refused with `LM-1001` naming the model as image-only. See
+[OCR](ocr.md#chat-backed-models). A model that declares `ocr` on a kind with
+neither (`tei`, `jina`, `voyage`, `mixedbread`, `pinecone`, `nvidia`,
+`quiver`, `elevenlabs`, `typesafe`) logs a
+warning at load and answers `400 LM-2002`.
+
+```toml
+[[providers.models]]            # under the `mistral` provider
+id = "mistral/ocr"
+upstream_id = "mistral-ocr-latest"
+capabilities = ["ocr"]
+modalities = ["image"]
+cost_per_page = 0.001
+
+[[providers.models]]            # under an `openai` provider
+id = "openai/gpt-4.1-mini"
+upstream_id = "gpt-4.1-mini"
+capabilities = ["chat", "ocr"]  # chat and OCR from one model
+modalities = ["text", "image"]
+```
+
 ## pinecone
 
 - **kind**: `pinecone` · **capabilities**: rerank (hosted inference).
@@ -1062,8 +1219,9 @@ capabilities = ["decisions"]
   string, which wins over LUMEN's pinned built-in default (see the `azure`
   module doc comment for the exact value). Any query parameters on `base_url`
   other than `api-version` are ignored when building request URLs.
-  `api_version` is azure-only: setting it on any other kind is rejected at
-  boot.
+  `api_version` is for the Azure kinds only (`azure`,
+  `azure_document_intelligence`): setting it on any other kind is rejected
+  at boot.
 - **Deployment routing**: Azure routes by URL path
   (`/openai/deployments/{deployment}/...`), not by the `model` field in the
   body. Set each model's `upstream_id` to the **Azure deployment name** - the

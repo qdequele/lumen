@@ -13,8 +13,8 @@ use lumen_telemetry::DecisionMetrics;
 use crate::executor::Link;
 use crate::virtual_models::decide::{Attempt, Decision};
 use crate::{
-    ChatChainLink, DecisionChainLink, EmbeddingChainLink, ImageChainLink, RerankChainLink,
-    TranscriptionChainLink,
+    ChatChainLink, DecisionChainLink, EmbeddingChainLink, ImageChainLink, OcrChainLink,
+    RerankChainLink, TranscriptionChainLink,
 };
 
 /// Resolve every attempt; a missing primary is the routing error, a missing
@@ -136,6 +136,58 @@ pub fn resolve_transcription_decision(
             model_id: a.model_id.clone(),
         })
         .collect())
+}
+
+/// Resolve an OCR decision (ADR 027). The primary must take the request
+/// (`req`'s document kind and source, D3): when it cannot, that is the
+/// error, before any upstream call. A fallback target that cannot take it
+/// (a PDF to an image-only target, a remote URL to one that fetches none) is
+/// skipped (D12): it is not an attempt, so it never reaches the executor,
+/// `usage_log` or a circuit breaker.
+///
+/// # Errors
+/// The primary's routing miss (`LM-2001` / `LM-2002`), or why the primary
+/// cannot take the request (`LM-1001` / `LM-2004`).
+pub fn resolve_ocr_decision(
+    registry: &Registry,
+    decision: &mut Decision,
+    req: &lumen_core::OcrRequest,
+) -> Result<Vec<OcrChainLink>, GatewayError> {
+    let routes = resolve(registry, decision, Capability::Ocr, |r, a| {
+        r.ocr_route(&a.model_id)
+    })?;
+    let keep: Vec<bool> = routes
+        .iter()
+        .zip(&decision.attempts)
+        .enumerate()
+        .map(
+            |(i, (route, a))| match route.provider.check_ocr(req, &a.model_id) {
+                Ok(()) => Ok(true),
+                Err(e) if i == 0 => Err(e),
+                Err(e) => {
+                    tracing::debug!(
+                        model = %a.model_id,
+                        provider = %route.provider_name,
+                        code = e.code(),
+                        "skipping an OCR fallback that cannot take the document"
+                    );
+                    Ok(false)
+                }
+            },
+        )
+        .collect::<Result<_, _>>()?;
+    let links: Vec<OcrChainLink> = routes
+        .into_iter()
+        .zip(&decision.attempts)
+        .zip(&keep)
+        .filter(|(_, k)| **k)
+        .map(|((route, a), _)| OcrChainLink {
+            route,
+            model_id: a.model_id.clone(),
+        })
+        .collect();
+    decision.retain_mask(&keep);
+    Ok(links)
 }
 
 /// Resolve a decision request (ADR 017): every attempt must serve
@@ -309,6 +361,7 @@ mod tests {
                         capabilities: caps.to_vec(),
                         modalities: vec!["text".into()],
                         release_date: None,
+                        ocr_chat: None,
                     })
                     .collect(),
                 decisions_path: None,
@@ -345,6 +398,31 @@ mod tests {
     }
 
     #[test]
+    fn ocr_resolves_mistral_targets_and_refuses_other_capabilities() {
+        let reg = registry(
+            &[("ocr", &[Capability::Ocr]), ("small", &[Capability::Chat])],
+            ProviderKind::Mistral,
+        );
+        let req = lumen_core::OcrRequest::from_json(serde_json::json!({
+            "model": "ocr",
+            "document": { "document_url": "https://example.com/a.pdf" }
+        }))
+        .unwrap();
+        let mut d = Decision::linear(["ocr", "ghost"].map(str::to_owned));
+        let chain = resolve_ocr_decision(&reg, &mut d, &req).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].model_id, "ocr");
+        assert_eq!(chain[0].route.provider_name, "p");
+        let mut chat = Decision::direct("small");
+        assert_eq!(
+            resolve_ocr_decision(&reg, &mut chat, &req)
+                .unwrap_err()
+                .code(),
+            "LM-2002"
+        );
+    }
+
+    #[test]
     fn a_remap_attempt_resolves_through_the_decision_route() {
         let reg = registry(&[("jev", &[Capability::Decisions])], ProviderKind::Typesafe);
         let mut d = Decision::direct("jev");
@@ -369,6 +447,7 @@ mod tests {
             capabilities: vec![Capability::Decisions],
             modalities: modalities.iter().map(|m| (*m).to_owned()).collect(),
             release_date: None,
+            ocr_chat: None,
         };
         let provider = |name: &str, kind: ProviderKind, models: Vec<ModelSpec>| ProviderSpec {
             name: name.into(),

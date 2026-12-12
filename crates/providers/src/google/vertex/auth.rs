@@ -25,6 +25,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::http::{map_transport, with_cancel};
+use crate::key_check::{elapsed_ms, endpoint_label, KeyCheck, CHECK_TIMEOUT};
 use crate::mapping::{classify_error, parse_retry_after};
 
 /// The OAuth scope Vertex AI requires.
@@ -222,6 +223,90 @@ impl TokenSource {
         &self.token_uri
     }
 
+    /// Check the service account without spending anything: mint a fresh
+    /// OAuth token (bypassing the cache). Success proves the key signs and
+    /// Google accepts it; it does not prove IAM access to any resource.
+    /// Shared by every Google service-account kind (Vertex AI, Document AI).
+    pub(crate) async fn check(&self, cancel: &CancellationToken) -> KeyCheck {
+        if !self.can_sign() {
+            return KeyCheck::without_request(
+                Some(false),
+                "service-account private key could not sign a token request",
+            );
+        }
+        let endpoint = endpoint_label(&reqwest::Method::POST, self.token_uri());
+        let started = std::time::Instant::now();
+        let minted = tokio::time::timeout(CHECK_TIMEOUT, self.mint_fresh(cancel)).await;
+        let latency_ms = Some(elapsed_ms(started));
+        let (key_valid, reachable, http_status, detail) = match minted {
+            Ok(Ok(())) => (
+                Some(true),
+                Some(true),
+                Some(200),
+                "service account accepted (OAuth token minted); model IAM \
+                 permissions are not verified"
+                    .to_owned(),
+            ),
+            Ok(Err(ProviderError::Cancelled)) => return KeyCheck::cancelled(endpoint),
+            Ok(Err(ProviderError::Upstream { status, .. }))
+                if matches!(status, 400 | 401 | 403) =>
+            {
+                (
+                    Some(false),
+                    Some(true),
+                    Some(status),
+                    format!("service account rejected by the token endpoint (HTTP {status})"),
+                )
+            }
+            // A 2xx whose body is not a token response is rewritten by the
+            // token source as a synthetic, non-retryable 502 (a real 5xx is
+            // always classified retryable): no upstream 502 happened, so no
+            // HTTP status is reported for it.
+            Ok(Err(ProviderError::Upstream {
+                status: 502,
+                retryable: false,
+                ..
+            })) => (
+                None,
+                Some(true),
+                None,
+                "unexpected token endpoint response".to_owned(),
+            ),
+            Ok(Err(ProviderError::Upstream { status, .. })) => (
+                None,
+                Some(true),
+                Some(status),
+                format!("token endpoint error (HTTP {status})"),
+            ),
+            Ok(Err(ProviderError::RateLimited { .. })) => (
+                None,
+                Some(true),
+                Some(429),
+                "token endpoint rate limited (HTTP 429)".to_owned(),
+            ),
+            Ok(Err(_)) => (
+                None,
+                Some(false),
+                None,
+                "token endpoint unreachable".to_owned(),
+            ),
+            Err(_) => (
+                None,
+                Some(false),
+                None,
+                "token endpoint timed out".to_owned(),
+            ),
+        };
+        KeyCheck {
+            key_valid,
+            reachable,
+            http_status,
+            latency_ms,
+            endpoint: Some(endpoint),
+            detail,
+        }
+    }
+
     /// Perform the JWT-bearer exchange once, honouring cancellation.
     async fn fetch(&self, cancel: &CancellationToken) -> Result<CachedToken, ProviderError> {
         let assertion = self.signed_assertion()?;
@@ -252,16 +337,18 @@ impl TokenSource {
                 .bytes()
                 .await
                 .map_err(|e| map_transport(provider, &e))?;
-            let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                // Malformed token payload: the upstream's fault, so 502-class.
-                ProviderError::Upstream {
+            // A malformed token payload, or one whose `access_token` is
+            // empty (a blank Bearer would be sent and cached as if valid):
+            // the upstream's fault, so 502-class.
+            serde_json::from_slice::<TokenResponse>(&bytes)
+                .ok()
+                .filter(|parsed| !parsed.access_token.trim().is_empty())
+                .ok_or_else(|| ProviderError::Upstream {
                     provider: provider.to_owned(),
                     status: 502,
                     retryable: false,
                     retry_after: None,
-                }
-            })?;
-            Ok(parsed)
+                })
         };
 
         let parsed = with_cancel(cancel, call).await?;
@@ -425,6 +512,35 @@ mod tests {
             assert_eq!(source.token(&cancel).await.expect("token"), "ya29.x");
         }
         assert_eq!(mock.received_requests().await.expect("recorded").len(), 1);
+    }
+
+    /// A 200 whose `access_token` is empty is a malformed answer (the
+    /// synthetic non-retryable 502), never a blank Bearer that is cached.
+    #[tokio::test]
+    async fn an_empty_access_token_is_a_malformed_answer() {
+        for token in ["", "  "] {
+            let (mock, source) = mock_token_endpoint(
+                serde_json::json!({ "access_token": token, "expires_in": 3600 }),
+            )
+            .await;
+            let cancel = CancellationToken::new();
+            for _ in 0..2 {
+                let err = source.token(&cancel).await.expect_err("empty token");
+                assert!(
+                    matches!(
+                        err,
+                        ProviderError::Upstream {
+                            status: 502,
+                            retryable: false,
+                            ..
+                        }
+                    ),
+                    "{err:?}"
+                );
+            }
+            // Not cached: each call asks again.
+            assert_eq!(mock.received_requests().await.expect("recorded").len(), 2);
+        }
     }
 
     /// Once the refresh deadline passes, the next call mints a new token.

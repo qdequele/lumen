@@ -43,6 +43,7 @@ fn registry(upstream: &str) -> Arc<Registry> {
                 capabilities: vec![Capability::Chat],
                 modalities: vec!["text".to_owned()],
                 release_date: None,
+                ocr_chat: None,
             },
             ModelSpec {
                 id: "openai/embed-small".to_owned(),
@@ -50,6 +51,7 @@ fn registry(upstream: &str) -> Arc<Registry> {
                 capabilities: vec![Capability::Embed],
                 modalities: vec!["text".to_owned()],
                 release_date: None,
+                ocr_chat: None,
             },
         ],
         decisions_path: None,

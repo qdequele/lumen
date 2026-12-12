@@ -6,6 +6,7 @@
 //! bodies but share this failure classification.
 
 use lumen_core::{EmbedInput, ProviderError};
+use std::future::Future;
 use std::time::Duration;
 
 /// Reject pre-tokenized embedding input (token-id arrays) for providers whose
@@ -231,6 +232,42 @@ const CREDENTIAL_CONNECTIVES: &[&str] = &["provided", "is", "was", "value"];
 /// log.
 const REQUEST_ECHO_MARKERS: &[&str] = &["'input'", "\"input\"", "input_value", "input="];
 
+/// Where an upstream message starts quoting a document by its address: a
+/// remote URL (a signed URL is a secret) or a `data:` URI. Matched without
+/// regard to case: a scheme ending in `://` anywhere in the message (a URL
+/// glued to the text before it, `u003dhttps://`, is still a URL), `data:`
+/// only where it starts a word and is followed by a character that is not
+/// whitespace (so `Invalid data: ...` or `...base64.data: The image ...` is
+/// prose, not a URI). Only the calls that carry a document cut there (OCR,
+/// ADR 027 D13 and D15, through [`with_error_detail_cuts`]): elsewhere an upstream's URL (a docs link, a
+/// console page) stays readable on purpose.
+pub const DOCUMENT_URL_MARKERS: &[&str] = &["http://", "https://", "data:"];
+
+tokio::task_local! {
+    /// Extra cut markers for the upstream error details logged while a
+    /// [`with_error_detail_cuts`] future runs.
+    static EXTRA_DETAIL_CUTS: &'static [&'static str];
+}
+
+/// Run `fut` with the upstream error details it logs (through
+/// [`classify_error`], whatever the provider and transport) also cut at the
+/// first of `markers` (lowercase; matched without regard to case, by the
+/// rule of [`DOCUMENT_URL_MARKERS`]). Used by every OCR call with [`DOCUMENT_URL_MARKERS`],
+/// so a native OCR upstream and a chat provider serving OCR share it. The
+/// markers hold for every await inside `fut` on the same task.
+pub async fn with_error_detail_cuts<F: Future>(
+    markers: &'static [&'static str],
+    fut: F,
+) -> F::Output {
+    EXTRA_DETAIL_CUTS.scope(markers, fut).await
+}
+
+/// The extra cut markers of the running [`with_error_detail_cuts`] scope,
+/// none outside one.
+fn ambient_detail_cuts() -> &'static [&'static str] {
+    EXTRA_DETAIL_CUTS.try_with(|m| *m).unwrap_or(&[])
+}
+
 /// The upstream's own error message, made safe for the log: the vendor's
 /// message string (`error.message`, `message`, `error_description`, a string
 /// `error`, `detail`, or the same inside the first element of a JSON array,
@@ -242,6 +279,14 @@ const REQUEST_ECHO_MARKERS: &[&str] = &["'input'", "\"input\"", "input_value", "
 /// returned to a client.
 #[must_use]
 pub fn upstream_error_detail(body: &[u8]) -> Option<String> {
+    upstream_error_detail_cut(body, &[])
+}
+
+/// [`upstream_error_detail`], also cut at the first of `extra` (lowercase
+/// markers such as [`DOCUMENT_URL_MARKERS`], matched without regard to case
+/// by [`first_marker`]'s rule, so `metadata:` is not a `data:` URI).
+#[must_use]
+pub fn upstream_error_detail_cut(body: &[u8], extra: &[&str]) -> Option<String> {
     let value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let message = json_error_message(&value)?;
     let message = REQUEST_ECHO_MARKERS
@@ -249,6 +294,10 @@ pub fn upstream_error_detail(body: &[u8]) -> Option<String> {
         .filter_map(|m| message.find(m))
         .min()
         .map_or(message, |at| &message[..at]);
+    let message = match first_marker(message, extra) {
+        Some(at) => &message[..at],
+        None => message,
+    };
     let collapsed = message.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
@@ -259,6 +308,39 @@ pub fn upstream_error_detail(body: &[u8]) -> Option<String> {
         Some((at, _)) => format!("{}...", &redacted[..at]),
         None => redacted,
     })
+}
+
+/// Byte offset of the first of `markers` (lowercase) in `text`, matched
+/// without regard to ASCII case. A marker ending in `://` (a URL scheme)
+/// matches anywhere, glued to a word or not. Any other marker (`data:`)
+/// matches only where it starts a word (at the start of the text or after
+/// a character that is not a letter or a digit) and is followed by a
+/// character that is not whitespace, as the body of a URI is.
+fn first_marker(text: &str, markers: &[&str]) -> Option<usize> {
+    if markers.is_empty() {
+        return None;
+    }
+    // ASCII lowercasing keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    markers
+        .iter()
+        .filter_map(|marker| {
+            lower.match_indices(marker).map(|(at, _)| at).find(|&at| {
+                if marker.ends_with("://") {
+                    return true;
+                }
+                let starts_word = lower[..at]
+                    .chars()
+                    .next_back()
+                    .is_none_or(|c| !c.is_alphanumeric());
+                let followed = lower[at + marker.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace());
+                starts_word && followed
+            })
+        })
+        .min()
 }
 
 /// The human-readable message string of a vendor error body, if it has one.
@@ -380,7 +462,9 @@ fn preceding_key(before: &str) -> Option<&str> {
 /// [`ProviderError::ContextLengthExceeded`] / [`ProviderError::ContentFiltered`]
 /// (ADR 014). The body is never returned to a client; its message, bounded
 /// and with credentials redacted ([`upstream_error_detail`]), is logged at
-/// `warn` under the request span so an upstream 4xx can be diagnosed.
+/// `warn` under the request span so an upstream 4xx can be diagnosed;
+/// inside a [`with_error_detail_cuts`] scope (an OCR call) it is also cut
+/// at that scope's markers.
 #[must_use]
 pub fn classify_error(
     provider: &str,
@@ -388,7 +472,21 @@ pub fn classify_error(
     retry_after: Option<Duration>,
     body: &[u8],
 ) -> ProviderError {
-    if let Some(detail) = upstream_error_detail(body) {
+    classify_error_cut(provider, status, retry_after, body, ambient_detail_cuts())
+}
+
+/// [`classify_error`] with the logged detail also cut at the first of
+/// `extra_cuts` (see [`upstream_error_detail_cut`]); the classification
+/// itself is the same.
+#[must_use]
+pub fn classify_error_cut(
+    provider: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &[u8],
+    extra_cuts: &[&str],
+) -> ProviderError {
+    if let Some(detail) = upstream_error_detail_cut(body, extra_cuts) {
         tracing::warn!(
             provider,
             status,
@@ -396,6 +494,20 @@ pub fn classify_error(
             "upstream returned an error"
         );
     }
+    classify_error_unlogged(provider, status, retry_after, body)
+}
+
+/// [`classify_error`]'s classification, logging nothing: for a caller that
+/// must not log the upstream's message at all (an upstream that receives
+/// the document as a bare payload, whose error can quote it in a form no
+/// cut marker recognises) and logs what it can itself.
+#[must_use]
+pub fn classify_error_unlogged(
+    provider: &str,
+    status: u16,
+    retry_after: Option<Duration>,
+    body: &[u8],
+) -> ProviderError {
     if needs_error_body(status) && !body.is_empty() {
         let text = String::from_utf8_lossy(body).to_ascii_lowercase();
         let matches = |codes: &[&str], phrases: &[&str]| {
@@ -531,6 +643,101 @@ mod tests {
             br#"{"message":"value is not a valid enum; input_value='a private prompt'"}"#;
         let detail = upstream_error_detail(pydantic_v1).unwrap();
         assert_eq!(detail, "value is not a valid enum;");
+    }
+
+    #[test]
+    fn document_markers_cut_urls_and_data_uris_only_where_asked() {
+        let signed = br#"{"message":"Could not fetch document_url HTTPS://docs.example.com/a.pdf?sig=SECRET"}"#;
+        assert_eq!(
+            upstream_error_detail_cut(signed, DOCUMENT_URL_MARKERS).as_deref(),
+            Some("Could not fetch document_url")
+        );
+        // Without the markers the URL stays readable (other capabilities).
+        assert!(upstream_error_detail(signed)
+            .unwrap()
+            .contains("docs.example.com"));
+        let inline = br#"{"message":"Invalid image: 'data:image/png;base64,iVBORw0KGgo' is not a valid image"}"#;
+        assert_eq!(
+            upstream_error_detail_cut(inline, DOCUMENT_URL_MARKERS).as_deref(),
+            Some("Invalid image: '")
+        );
+        // A word that merely ends in a marker is not one.
+        let metadata = br#"{"message":"bad metadata: field 'x'"}"#;
+        assert_eq!(
+            upstream_error_detail_cut(metadata, DOCUMENT_URL_MARKERS).as_deref(),
+            Some("bad metadata: field 'x'")
+        );
+        // A message that starts with the URL leaves nothing to log.
+        let bare = br#"{"message":"http://x/a.pdf: not found"}"#;
+        assert_eq!(upstream_error_detail_cut(bare, DOCUMENT_URL_MARKERS), None);
+    }
+
+    #[test]
+    fn a_url_is_cut_wherever_it_starts() {
+        let cut = |message: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap();
+            upstream_error_detail_cut(&body, DOCUMENT_URL_MARKERS)
+        };
+        // After a newline, glued to an escaped `=`, glued to a word.
+        assert_eq!(
+            cut("could not fetch\nhttps://x.example/a.pdf?sig=S").as_deref(),
+            Some("could not fetch")
+        );
+        assert_eq!(
+            cut("bad url=u003dhttps://x.example/a.pdf?sig=S").as_deref(),
+            Some("bad url=u003d")
+        );
+        assert_eq!(cut("fetchhttp://x.example/a.pdf").as_deref(), Some("fetch"));
+    }
+
+    #[test]
+    fn data_is_cut_only_where_a_uri_follows() {
+        let cut = |message: &str| {
+            let body = serde_json::to_vec(&serde_json::json!({ "message": message })).unwrap();
+            upstream_error_detail_cut(&body, DOCUMENT_URL_MARKERS)
+        };
+        // Prose: a word followed by a space, or nothing.
+        let prose = "messages.0.content.0.image.source.base64.data: The image was specified \
+                     using the image/png media type";
+        assert_eq!(cut(prose).as_deref(), Some(prose));
+        assert_eq!(
+            cut("Invalid data: expected an image").as_deref(),
+            Some("Invalid data: expected an image")
+        );
+        assert_eq!(cut("missing data:").as_deref(), Some("missing data:"));
+        // A URI: the next character is its body.
+        assert_eq!(
+            cut("bad image data:image/png;base64,iVBORw0KGgo").as_deref(),
+            Some("bad image")
+        );
+        // Still only at the start of a word.
+        assert_eq!(
+            cut("metadata:image/png is unknown").as_deref(),
+            Some("metadata:image/png is unknown")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_document_markers_hold_for_classify_error_inside_their_scope() {
+        let body = br#"{"message":"bad url https://x/a.pdf?sig=SECRET"}"#;
+        let inside =
+            with_error_detail_cuts(DOCUMENT_URL_MARKERS, async { ambient_detail_cuts().len() })
+                .await;
+        assert_eq!(inside, DOCUMENT_URL_MARKERS.len());
+        assert_eq!(ambient_detail_cuts().len(), 0);
+        // Same classification either way.
+        let err = with_error_detail_cuts(DOCUMENT_URL_MARKERS, async {
+            classify_error("p", 422, None, body)
+        })
+        .await;
+        assert!(matches!(
+            err,
+            ProviderError::Upstream {
+                status: 422,
+                retryable: false,
+                ..
+            }
+        ));
     }
 
     #[test]

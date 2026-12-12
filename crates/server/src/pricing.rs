@@ -2,7 +2,7 @@
 //!
 //! Prices come from the operator's config (`cost_per_1m_input`,
 //! `cost_per_1m_output`, `cost_per_1k_searches`, `cost_per_image`,
-//! `cost_per_minute` on each
+//! `cost_per_minute`, `cost_per_page` on each
 //! model). A model with
 //! no configured price costs 0 - budgets then only bite on priced models,
 //! which is the operator's deliberate choice.
@@ -34,6 +34,8 @@ struct ModelPrice {
     image: f64,
     /// One second of transcribed audio (ADR 026).
     audio_second: f64,
+    /// One OCR'd page (ADR 027).
+    page: f64,
 }
 
 /// Price lookup by client-facing model id.
@@ -56,6 +58,7 @@ impl CostTable {
                     && model.cost_per_1k_searches.is_none()
                     && model.cost_per_image.is_none()
                     && model.cost_per_minute.is_none()
+                    && model.cost_per_page.is_none()
                 {
                     continue;
                 }
@@ -74,6 +77,7 @@ impl CostTable {
                         search_unit: model.cost_per_1k_searches.unwrap_or(0.0) / 1_000.0,
                         image: model.cost_per_image.unwrap_or(0.0),
                         audio_second: model.cost_per_minute.unwrap_or(0.0) / 60.0,
+                        page: model.cost_per_page.unwrap_or(0.0),
                     },
                 );
             }
@@ -167,6 +171,15 @@ impl CostTable {
         self.prices
             .get(model)
             .map_or(0.0, |p| seconds * p.audio_second)
+    }
+
+    /// The per-page part of an OCR call's cost (ADR 027, D10): zero for a
+    /// model priced by token only.
+    #[must_use]
+    pub fn page_cost(&self, model: &str, pages: u64) -> f64 {
+        self.prices
+            .get(model)
+            .map_or(0.0, |p| to_f64(pages) * p.page)
     }
 }
 
@@ -357,6 +370,31 @@ mod tests {
         assert!(t.audio_cost("groq/whisper", -1.0).abs() < f64::EPSILON);
         assert!(t.audio_cost("groq/chat", 90.0).abs() < f64::EPSILON);
         assert!(t.audio_cost("unknown", 90.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn page_cost_is_per_page_and_zero_when_unpriced() {
+        let t = table(
+            r#"
+            [[providers]]
+            name = "mistral"
+            kind = "mistral"
+            [[providers.models]]
+            id = "mistral/ocr"
+            capabilities = ["ocr"]
+            modalities = ["image"]
+            cost_per_page = 0.001
+            [[providers.models]]
+            id = "mistral/small"
+            capabilities = ["chat"]
+            cost_per_1m_input = 0.1
+            "#,
+        );
+        assert!((t.page_cost("mistral/ocr", 3) - 0.003).abs() < 1e-12);
+        // Priced by page only: tokens cost nothing.
+        assert!(t.token_cost("mistral/ocr", 1_000, 1_000).abs() < f64::EPSILON);
+        assert!(t.page_cost("mistral/small", 3).abs() < f64::EPSILON);
+        assert!(t.page_cost("unknown", 3).abs() < f64::EPSILON);
     }
 
     #[test]

@@ -2,10 +2,9 @@
 //!
 //! This crate is deliberately free of any web framework, HTTP client or
 //! database dependency: it defines the vocabulary the rest of the workspace
-//! speaks. Six capabilities are first-class citizens - chat, embeddings,
-//! reranking, typed decisions, image generation and speech to text - each
-//! with its own
-//! request/response types and provider trait.
+//! speaks. Seven capabilities are first-class citizens - chat, embeddings,
+//! reranking, typed decisions, image generation, speech to text and OCR -
+//! each with its own request/response types and provider trait.
 //!
 //! # Modules
 //! * [`chat`] - OpenAI `chat/completions` request/response/chunk types.
@@ -14,6 +13,7 @@
 //! * [`decisions`] - vendor-neutral decision types (ADR 017).
 //! * [`image`] - OpenAI Images types (ADR 024, 025).
 //! * [`transcription`] - OpenAI audio transcription types (ADR 026).
+//! * [`ocr`] - Mistral-format OCR types (ADR 027).
 //! * [`provider`] - the [`ChatProvider`], [`EmbeddingProvider`],
 //!   [`RerankProvider`] and [`DecisionProvider`] traits.
 //! * [`error`] - the [`ProviderError`] / [`GatewayError`] taxonomy.
@@ -29,6 +29,7 @@ pub mod embed;
 pub mod error;
 pub mod image;
 pub mod media;
+pub mod ocr;
 pub mod provider;
 pub mod release;
 pub mod rerank;
@@ -55,8 +56,12 @@ pub use error::{
 };
 pub use image::{ImageData, ImageEditRequest, ImageInput, ImageRequest, ImageResponse, ImageUsage};
 pub use media::{measure_media, MediaTypeUsage, MediaUsage};
+pub use ocr::{
+    DocumentKind, DocumentSource, InlineDocument, OcrDocument, OcrInputSupport, OcrPage, OcrPrompt,
+    OcrRequest, OcrResponse, OcrUsage, OcrUsageInfo, PageSelection,
+};
 pub use provider::{
-    ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, RerankProvider,
+    ChatProvider, DecisionProvider, EmbeddingProvider, ImageProvider, OcrProvider, RerankProvider,
     TranscriptionProvider,
 };
 pub use release::{ReleaseDate, ReleaseDateError};

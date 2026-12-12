@@ -1,7 +1,7 @@
 //! Assembly of the axum application and its middleware stack.
 
 use crate::{
-    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, images, models,
+    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, images, models, ocr,
     openapi, platform_keys_admin, rerank, routes, state::AppState, transcription,
 };
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
@@ -97,6 +97,7 @@ pub fn build_app(state: AppState) -> Router {
             "/v1/audio/transcriptions",
             post(transcription::transcriptions_handler),
         )
+        .route("/v1/ocr", post(ocr::ocr_handler))
         // Added before the auth layer so it runs inside it: it needs the
         // `AuthedKey` extension to credit the key's bandwidth.
         .route_layer(middleware::from_fn(crate::bandwidth::count_bandwidth))

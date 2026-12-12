@@ -35,6 +35,7 @@ fn spec(kind: ProviderKind, base_url: Option<String>, api_key: Option<&str>) -> 
             capabilities: vec![Capability::Chat],
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }],
         decisions_path: None,
         forward_unknown_fields: None,
@@ -276,6 +277,72 @@ async fn azure_probes_models_with_api_key_header_and_api_version() {
 
     let outcome = check(spec(ProviderKind::Azure, Some(mock.uri()), Some(KEY))).await;
     assert_eq!(outcome.key_valid, Some(true));
+}
+
+#[tokio::test]
+async fn azure_document_intelligence_probes_its_model_list_with_its_key_header() {
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/documentintelligence/documentModels"))
+        .and(query_param("api-version", "2024-11-30"))
+        .and(header("Ocp-Apim-Subscription-Key", KEY))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let mut spec = spec(
+        ProviderKind::AzureDocumentIntelligence,
+        Some(format!("{}/", mock.uri())),
+        Some(KEY),
+    );
+    spec.models[0].capabilities = vec![Capability::Ocr];
+    let outcome = check(spec).await;
+    assert_eq!(outcome.key_valid, Some(false));
+    assert_no_secret(&outcome);
+}
+
+#[tokio::test]
+async fn textract_reports_without_a_request() {
+    let mut spec = spec(
+        ProviderKind::Textract,
+        Some("https://textract.eu-west-3.amazonaws.com".to_owned()),
+        Some(KEY),
+    );
+    spec.models[0].capabilities = vec![Capability::Ocr];
+    spec.models[0].upstream_id = "detect-document-text".to_owned();
+    let outcome = check(spec).await;
+    // No free Textract endpoint: never a verdict of "valid", never a call.
+    assert_ne!(outcome.key_valid, Some(true));
+    assert_eq!(outcome.reachable, None);
+    assert_eq!(outcome.http_status, None);
+    assert_no_secret(&outcome);
+}
+
+#[tokio::test]
+async fn document_ai_mints_a_token_for_its_service_account() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({"error": "invalid_grant"})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let creds = json!({
+        "type": "service_account",
+        "client_email": "svc@my-project.iam.gserviceaccount.com",
+        "private_key": TEST_PEM,
+        "token_uri": format!("{}/token", mock.uri()),
+    })
+    .to_string();
+    let mut spec = spec(ProviderKind::DocumentAi, None, Some(&creds));
+    spec.models[0].capabilities = vec![Capability::Ocr];
+    spec.models[0].upstream_id = "projects/p/locations/eu/processors/x".to_owned();
+    let outcome = check(spec).await;
+    assert_eq!(outcome.key_valid, Some(false));
+    assert_eq!(outcome.http_status, Some(400));
+    let serialized = serde_json::to_string(&outcome).expect("serializes");
+    assert!(!serialized.contains("PRIVATE KEY"), "{serialized}");
 }
 
 #[tokio::test]

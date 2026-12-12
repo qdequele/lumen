@@ -32,6 +32,7 @@ fn openai_registry(upstream: &str) -> Arc<Registry> {
             capabilities: vec![Capability::Chat],
             modalities: vec!["text".to_owned()],
             release_date: None,
+            ocr_chat: None,
         }],
         decisions_path: None,
         forward_unknown_fields: None,

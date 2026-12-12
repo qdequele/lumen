@@ -53,7 +53,10 @@ const fn fields(capability: Capability) -> &'static [(&'static str, Ty)] {
         Capability::Chat => CHAT_FIELDS,
         Capability::Embed => EMBED_FIELDS,
         Capability::Rerank => RERANK_FIELDS,
-        Capability::Decisions | Capability::ImageGeneration | Capability::SpeechToText => &[],
+        Capability::Decisions
+        | Capability::ImageGeneration
+        | Capability::SpeechToText
+        | Capability::Ocr => &[],
     }
 }
 
@@ -613,6 +616,8 @@ mod tests {
         assert!(
             bad(json!({ "set": { "top_n": 3 } }), Capability::Decisions).contains("not allowed")
         );
+        // ADR 027, D12: no OCR request field is overridable.
+        assert!(bad(json!({ "set": { "pages": [0] } }), Capability::Ocr).contains("not allowed"));
         assert!(bad(json!({}), Capability::Chat).contains("at least one"));
     }
 

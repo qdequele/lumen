@@ -872,6 +872,7 @@ mod tests {
                 capabilities: vec![Capability::Chat],
                 modalities: vec!["text".to_owned()],
                 release_date: None,
+                ocr_chat: None,
             }],
         };
         Registry::build(vec![spec], reqwest::Client::new(), Duration::from_secs(5))
