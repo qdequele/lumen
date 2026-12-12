@@ -140,10 +140,8 @@ mod tests {
         }
         // A result that is there but has no page stays an answer.
         let none = json!({ "pages": [], "usage_info": { "pages_processed": 0 } });
-        assert!(parse_response(none.to_string().as_bytes())
-            .unwrap()
-            .pages
-            .is_empty());
+        let parsed = parse_response(none.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.pages, Vec::new());
     }
 
     #[test]

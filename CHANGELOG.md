@@ -98,6 +98,21 @@ All notable changes to LUMEN are documented here. The format is based on
   is not a base64 PNG, JPEG, GIF or WebP `data:` URI (a TIFF, for example)
   was left out of the Converse request, so the model answered without it.
   It is now refused before any call, `400 LM-1001` naming the media type.
+  So is an image of any format on a message whose images the translation
+  drops: a `system` or `developer` message, a `tool` result, or an
+  assistant message with `tool_calls`.
+- **AWS credentials: an empty value is a missing one.** An empty
+  `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` or `api_key_env` value was
+  taken as a credential and requests were signed with it (an upstream 403).
+  Now an empty key id or secret means no credentials (`bedrock` and
+  `textract` fail with the "no credentials configured" warning, before any
+  call), an empty `api_key_env` value falls back to
+  `AWS_SECRET_ACCESS_KEY`, and an empty `AWS_SESSION_TOKEN` is no token.
+  The region in a `base_url` host is now found whatever its case.
+- **Google service account: an empty `access_token` is a failure.** A token
+  endpoint answering 200 with an empty `access_token` was cached and sent
+  as a blank Bearer. It is now the malformed-answer `502` (`vertex_ai`,
+  `document_ai`), and nothing is cached.
 
 ## [0.14.1] - 2026-12-10
 

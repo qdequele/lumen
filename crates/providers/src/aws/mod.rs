@@ -112,13 +112,19 @@ impl Credentials {
     /// `AWS_SESSION_TOKEN`), overriding the secret with `api_key_override` when
     /// the operator configured one via `api_key_env`. Returns `None` when the
     /// access key id or secret is absent (the provider then fails cleanly at
-    /// request time rather than sending an unsigned request).
+    /// request time rather than sending an unsigned request). An empty (or
+    /// all-whitespace) value counts as absent: an empty override falls back
+    /// to `AWS_SECRET_ACCESS_KEY`, and an empty session token is no token.
     #[must_use]
     pub fn from_env(api_key_override: Option<String>) -> Option<Self> {
-        let access_key_id = std::env::var("AWS_ACCESS_KEY_ID").ok()?;
+        fn present(value: Option<String>) -> Option<String> {
+            value.filter(|v| !v.trim().is_empty())
+        }
+        let env = |name: &str| present(std::env::var(name).ok());
+        let access_key_id = env("AWS_ACCESS_KEY_ID")?;
         let secret_access_key =
-            api_key_override.or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())?;
-        let session_token = std::env::var("AWS_SESSION_TOKEN").ok();
+            present(api_key_override).or_else(|| env("AWS_SECRET_ACCESS_KEY"))?;
+        let session_token = env("AWS_SESSION_TOKEN");
         Some(Self::new(access_key_id, secret_access_key, session_token))
     }
 
@@ -163,14 +169,18 @@ pub(crate) fn url_host(url: &str) -> Option<&str> {
 /// The region label following the first of `service_labels` in the host of
 /// `base_url` (`bedrock-runtime.us-east-1.amazonaws.com`,
 /// `vpce-x.textract.eu-west-1.vpce.amazonaws.com`), when it looks like a
-/// region. `None` for any other host (a proxy, a test mock).
+/// region. Host names are compared without regard to case, and the region
+/// is returned lowercased (SigV4 signs the lowercase name). `None` for any
+/// other host (a proxy, a test mock).
 pub(crate) fn region_after_label(
     base_url: Option<&str>,
     service_labels: &[&str],
 ) -> Option<String> {
-    let host = url_host(base_url?)?;
+    let host = url_host(base_url?)?.to_ascii_lowercase();
     let labels: Vec<&str> = host.split('.').collect();
-    let index = labels.iter().position(|l| service_labels.contains(l))?;
+    let index = labels
+        .iter()
+        .position(|l| service_labels.iter().any(|s| s.eq_ignore_ascii_case(l)))?;
     let candidate = labels.get(index + 1)?;
     looks_like_region(candidate).then(|| (*candidate).to_owned())
 }
@@ -237,5 +247,17 @@ mod tests {
             None
         );
         assert_eq!(region_after_label(None, labels), None);
+        // A host name is case-insensitive.
+        assert_eq!(
+            region_after_label(Some("https://Textract.EU-West-3.AmazonAWS.com"), labels),
+            Some("eu-west-3".to_owned())
+        );
+        assert_eq!(
+            region_after_label(
+                Some("https://BEDROCK-RUNTIME.US-EAST-1.amazonaws.com"),
+                &["bedrock-runtime"]
+            ),
+            Some("us-east-1".to_owned())
+        );
     }
 }

@@ -337,16 +337,18 @@ impl TokenSource {
                 .bytes()
                 .await
                 .map_err(|e| map_transport(provider, &e))?;
-            let parsed: TokenResponse = serde_json::from_slice(&bytes).map_err(|_| {
-                // Malformed token payload: the upstream's fault, so 502-class.
-                ProviderError::Upstream {
+            // A malformed token payload, or one whose `access_token` is
+            // empty (a blank Bearer would be sent and cached as if valid):
+            // the upstream's fault, so 502-class.
+            serde_json::from_slice::<TokenResponse>(&bytes)
+                .ok()
+                .filter(|parsed| !parsed.access_token.trim().is_empty())
+                .ok_or_else(|| ProviderError::Upstream {
                     provider: provider.to_owned(),
                     status: 502,
                     retryable: false,
                     retry_after: None,
-                }
-            })?;
-            Ok(parsed)
+                })
         };
 
         let parsed = with_cancel(cancel, call).await?;
@@ -510,6 +512,35 @@ mod tests {
             assert_eq!(source.token(&cancel).await.expect("token"), "ya29.x");
         }
         assert_eq!(mock.received_requests().await.expect("recorded").len(), 1);
+    }
+
+    /// A 200 whose `access_token` is empty is a malformed answer (the
+    /// synthetic non-retryable 502), never a blank Bearer that is cached.
+    #[tokio::test]
+    async fn an_empty_access_token_is_a_malformed_answer() {
+        for token in ["", "  "] {
+            let (mock, source) = mock_token_endpoint(
+                serde_json::json!({ "access_token": token, "expires_in": 3600 }),
+            )
+            .await;
+            let cancel = CancellationToken::new();
+            for _ in 0..2 {
+                let err = source.token(&cancel).await.expect_err("empty token");
+                assert!(
+                    matches!(
+                        err,
+                        ProviderError::Upstream {
+                            status: 502,
+                            retryable: false,
+                            ..
+                        }
+                    ),
+                    "{err:?}"
+                );
+            }
+            // Not cached: each call asks again.
+            assert_eq!(mock.received_requests().await.expect("recorded").len(), 2);
+        }
     }
 
     /// Once the refresh deadline passes, the next call mints a new token.

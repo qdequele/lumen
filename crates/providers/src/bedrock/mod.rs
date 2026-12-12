@@ -542,7 +542,28 @@ fn serialize_body(req: &ChatRequest, provider: &str) -> Result<Vec<u8>, Provider
 /// image is refused (`UnsupportedInput`, naming its media type, never its
 /// data) rather than dropped, so the model never answers without the image
 /// it was asked about.
+///
+/// An image is also refused, whatever its format, on a message whose images
+/// the translation would drop: a `system` or `developer` message (Converse's
+/// `system` blocks are text), a `tool` result and an assistant message with
+/// `tool_calls` (both carry text only here).
 fn check_images(req: &ChatRequest, provider: &str) -> Result<(), ProviderError> {
+    for m in &req.messages {
+        let Some(MessageContent::Parts(parts)) = &m.content else {
+            continue;
+        };
+        if !parts.iter().any(|p| p.image_url.is_some()) {
+            continue;
+        }
+        if let Some(kind) = text_only_message(m) {
+            return Err(ProviderError::UnsupportedInput {
+                provider: provider.to_owned(),
+                reason: format!(
+                    "an image in {kind} (Converse takes images in user and assistant messages only)"
+                ),
+            });
+        }
+    }
     let images = req.messages.iter().filter_map(|m| match &m.content {
         Some(MessageContent::Parts(parts)) => {
             Some(parts.iter().filter_map(|p| p.image_url.as_ref()))
@@ -566,6 +587,25 @@ fn check_images(req: &ChatRequest, provider: &str) -> Result<(), ProviderError> 
         });
     }
     Ok(())
+}
+
+/// Which kind of message [`translate_request`] carries as text only (its
+/// images would be dropped), named for an error; `None` for a message whose
+/// images it sends.
+fn text_only_message(m: &ChatMessage) -> Option<&'static str> {
+    if m.is_system_role() {
+        Some("a system message")
+    } else if m.role == "tool" {
+        Some("a tool message")
+    } else if m.role == "assistant"
+        && m.extra
+            .get("tool_calls")
+            .is_some_and(serde_json::Value::is_array)
+    {
+        Some("an assistant message with tool calls")
+    } else {
+        None
+    }
 }
 
 /// A client's media type fit to name in an error: a short token of letters,
@@ -1404,6 +1444,34 @@ mod tests {
         let body = serialize_body(&image("data:image/jpeg;base64,AAAA"), "bedrock").unwrap();
         let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(out["messages"][0]["content"][1]["image"]["format"], "jpeg");
+
+        // Even a PNG is refused where the translation would drop it: on a
+        // system, developer or tool message, or an assistant tool call.
+        for (role, tool_calls) in [
+            ("system", false),
+            ("developer", false),
+            ("tool", false),
+            ("assistant", true),
+        ] {
+            let mut req = image("data:image/png;base64,AAAA");
+            req.messages[0].role = role.to_owned();
+            if tool_calls {
+                req.messages[0]
+                    .extra
+                    .insert("tool_calls".to_owned(), json!([]));
+            }
+            let err = serialize_body(&req, "bedrock").unwrap_err();
+            match &err {
+                ProviderError::UnsupportedInput { reason, .. } => {
+                    assert!(reason.contains("user and assistant"), "{role}: {reason}");
+                }
+                other => panic!("{role}: {other:?}"),
+            }
+        }
+        // A plain assistant message keeps its image.
+        let mut req = image("data:image/png;base64,AAAA");
+        req.messages[0].role = "assistant".to_owned();
+        assert!(serialize_body(&req, "bedrock").is_ok());
     }
 
     #[test]
@@ -1562,8 +1630,22 @@ mod tests {
         assert_eq!(creds.access_key_id, "AKIAENVTEST");
         assert_eq!(creds.secret_access_key, "override-secret");
 
+        // An empty value counts as absent, never as a credential: an empty
+        // override falls back to the env secret, an empty session token is
+        // none, and an empty key id or secret means no credentials.
+        std::env::set_var("AWS_SESSION_TOKEN", "");
+        let creds = Credentials::from_env(Some(String::new())).expect("env secret");
+        assert_eq!(creds.secret_access_key, "env-secret");
+        assert!(creds.session_token.is_none());
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", " ");
+        assert!(Credentials::from_env(None).is_none());
+        std::env::set_var("AWS_SECRET_ACCESS_KEY", "env-secret");
+        std::env::set_var("AWS_ACCESS_KEY_ID", "");
+        assert!(Credentials::from_env(None).is_none());
+
         std::env::remove_var("AWS_ACCESS_KEY_ID");
         std::env::remove_var("AWS_SECRET_ACCESS_KEY");
+        std::env::remove_var("AWS_SESSION_TOKEN");
     }
 
     #[test]

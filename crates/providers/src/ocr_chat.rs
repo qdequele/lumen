@@ -493,21 +493,21 @@ mod tests {
         assert_eq!(strip_fence("  plain  ", false), "plain");
     }
 
-    fn reply(choices: serde_json::Value) -> ChatResponse {
+    fn reply(choices: &serde_json::Value) -> ChatResponse {
         serde_json::from_value(serde_json::json!({
             "id": "c", "object": "chat.completion", "created": 1, "model": "m",
-            "choices": choices
+            "choices": choices.clone()
         }))
         .unwrap()
     }
 
     #[test]
     fn a_reply_with_no_choice_is_a_shape_error_not_a_billed_page() {
-        let err = page_from_reply(reply(serde_json::json!([])), Some(3), "p").unwrap_err();
+        let err = page_from_reply(reply(&serde_json::json!([])), Some(3), "p").unwrap_err();
         assert!(matches!(err, ProviderError::Translation(_)), "{err:?}");
         // A choice that stopped normally with no text is a blank page.
         let blank = page_from_reply(
-            reply(serde_json::json!([{
+            reply(&serde_json::json!([{
                 "index": 0,
                 "message": { "role": "assistant", "content": null },
                 "finish_reason": "stop"
