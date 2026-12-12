@@ -14,7 +14,8 @@ use figment::{
     Figment,
 };
 use lumen_auth::events::SettingsOrigin;
-use lumen_core::{Capability, ReleaseDate};
+use lumen_core::{Capability, OcrPrompt, ReleaseDate};
+use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS};
 use lumen_providers::{ModelSpec, ProviderKind, ProviderSpec};
 use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
@@ -789,6 +790,18 @@ pub struct ModelConfig {
     /// page. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_page: Option<f64>,
+    /// The prompt a chat-backed OCR model sends with each page image (ADR
+    /// 027, D6): an `ocr` model on a kind served through its chat route
+    /// (every kind with chat but `mistral`). Unset: a built-in prompt asking
+    /// for a faithful GitHub-Flavored Markdown transcription. At most 32 KiB,
+    /// not blank. Operator config, like a virtual model's preset prompt:
+    /// never logged, never in `Debug`, never echoed in an error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_prompt: Option<OcrPrompt>,
+    /// The output-token cap of a chat-backed OCR call (ADR 027, D7), at
+    /// least 1. Unset: 8192. A page cut at it is marked `truncated`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_max_tokens: Option<u32>,
     /// Legacy per-model fallback chain. Removed by ADR 014; still parsed
     /// only so validation can point at `lumen config migrate`, and so the
     /// migrator can read old documents.
@@ -832,6 +845,8 @@ impl ModelConfig {
             cost_per_image: None,
             cost_per_minute: None,
             cost_per_page: None,
+            ocr_prompt: None,
+            ocr_max_tokens: None,
             fallbacks: Vec::new(),
             rerank: None,
             release_date: None,
@@ -893,6 +908,18 @@ impl std::fmt::Debug for RerankCriteriaConfig {
 }
 
 impl ModelConfig {
+    /// The chat-backed OCR settings the registry gets (ADR 027, D6, D7):
+    /// `None` for a model that does not serve `ocr` or sets neither field
+    /// (the registry then uses the defaults).
+    #[must_use]
+    pub fn chat_ocr_config(&self) -> Option<ChatOcrConfig> {
+        let configured = self.ocr_prompt.is_some() || self.ocr_max_tokens.is_some();
+        (configured && self.capabilities.contains(&Capability::Ocr)).then(|| ChatOcrConfig {
+            prompt: self.ocr_prompt.clone(),
+            max_tokens: self.ocr_max_tokens.unwrap_or(DEFAULT_OCR_MAX_TOKENS),
+        })
+    }
+
     /// The upstream model id to send to the provider (falls back to `id`).
     /// Ignores the `provider/` prefix: see [`Self::upstream_for`].
     #[must_use]
@@ -961,6 +988,45 @@ impl From<LogFormatConfig> for LogFormat {
             LogFormatConfig::Json => LogFormat::Json,
         }
     }
+}
+
+/// `ocr_prompt` and `ocr_max_tokens` (ADR 027, D6, D7): only on a model
+/// serving `ocr` on a kind served through its chat route (not `mistral`,
+/// whose OCR is native), the prompt not blank and at most 32 KiB, the cap
+/// at least 1. No message quotes the prompt.
+fn validate_ocr_fields(
+    provider: &ProviderConfig,
+    model: &ModelConfig,
+    err: &impl Fn(String) -> ConfigError,
+) -> Result<(), ConfigError> {
+    let field = match (&model.ocr_prompt, model.ocr_max_tokens) {
+        (Some(_), _) => "ocr_prompt",
+        (None, Some(_)) => "ocr_max_tokens",
+        (None, None) => return Ok(()),
+    };
+    if !model.capabilities.contains(&Capability::Ocr) {
+        return Err(err(format!(
+            "model '{}': {field} is for a model serving the 'ocr' capability",
+            model.id
+        )));
+    }
+    if provider.kind == ProviderKind::Mistral {
+        return Err(err(format!(
+            "model '{}': {field} is for a chat-backed OCR model; kind 'mistral' serves OCR \
+             natively and sends no prompt",
+            model.id
+        )));
+    }
+    if let Some(problem) = model.ocr_prompt.as_ref().and_then(OcrPrompt::problem) {
+        return Err(err(format!("model '{}': {problem}", model.id)));
+    }
+    if model.ocr_max_tokens == Some(0) {
+        return Err(err(format!(
+            "model '{}': ocr_max_tokens must be at least 1",
+            model.id
+        )));
+    }
+    Ok(())
 }
 
 /// Per-provider knob validation: timeout and retry overrides must not be 0, and
@@ -2003,6 +2069,7 @@ impl Config {
                         )));
                     }
                 }
+                validate_ocr_fields(provider, model, &err)?;
                 self.reject_legacy_fields(provider, model, &err)?;
                 if let Some(problem) = foundation_id_problem(&provider.name, &model.id) {
                     return Err(err(format!(
@@ -2230,7 +2297,7 @@ impl Config {
                         capabilities: m.capabilities.clone(),
                         modalities: m.modalities.clone(),
                         release_date: m.release_date,
-                        ocr_chat: None,
+                        ocr_chat: m.chat_ocr_config(),
                     })
                     .collect(),
             })

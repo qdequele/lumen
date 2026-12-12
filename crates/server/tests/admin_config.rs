@@ -1153,6 +1153,62 @@ async fn put_provider_can_disable_and_re_enable_a_model() {
     }
 }
 
+/// ADR 027 (D6, D7): `ocr_prompt` and `ocr_max_tokens` go through the admin
+/// provider routes like any model field, validated by the shared pipeline.
+/// The stored prompt is returned to the master key as written (as a virtual
+/// model's preset prompt is), and a refusal never quotes it.
+#[tokio::test]
+async fn put_provider_validates_and_round_trips_the_chat_backed_ocr_fields() {
+    const PROMPT: &str = "SENTINEL-OCR-PROMPT: transcribe the page.";
+    let h = spawn_admin(registry()).await;
+    let provider =
+        |model: Value| serde_json::json!({"name": "second", "kind": "openai", "models": [model]});
+
+    let refused = [
+        serde_json::json!({"id": "second/ocr", "capabilities": ["ocr"], "ocr_prompt": "   "}),
+        serde_json::json!({"id": "second/ocr", "capabilities": ["ocr"], "ocr_prompt": format!("SENTINEL-OCR-PROMPT{}", "x".repeat(32 * 1024))}),
+        serde_json::json!({"id": "second/ocr", "capabilities": ["ocr"], "ocr_max_tokens": 0}),
+        serde_json::json!({"id": "second/chat", "capabilities": ["chat"], "ocr_prompt": PROMPT}),
+    ];
+    for model in refused {
+        let hash = h.current_hash().await;
+        let response = h
+            .put_json(
+                "/admin/config/providers/second",
+                &provider(model.clone()),
+                &hash,
+            )
+            .await;
+        assert_eq!(response.status(), 400, "{model}");
+        let body: Value = response.json().await.expect("json");
+        assert_eq!(body["error"]["code"], "LM-1001", "{body}");
+        let message = body["error"]["message"].as_str().expect("message");
+        assert!(message.contains("ocr_"), "{message}");
+        assert!(!message.contains("SENTINEL"), "{message}");
+    }
+
+    let hash = h.current_hash().await;
+    let model = serde_json::json!({
+        "id": "second/ocr",
+        "capabilities": ["chat", "ocr"],
+        "modalities": ["text", "image"],
+        "ocr_prompt": PROMPT,
+        "ocr_max_tokens": 4096
+    });
+    let response = h
+        .put_json("/admin/config/providers/second", &provider(model), &hash)
+        .await;
+    assert_eq!(response.status(), 204);
+    let doc: Value = h
+        .get("/admin/config/providers/second")
+        .await
+        .json()
+        .await
+        .expect("json");
+    assert_eq!(doc["models"][0]["ocr_prompt"], PROMPT, "{doc}");
+    assert_eq!(doc["models"][0]["ocr_max_tokens"], 4096, "{doc}");
+}
+
 /// (b) A stale `If-Match` on a provider `PUT` is `412` `LM-1004`; a missing
 /// one is `400` `LM-1001` - the same distinction the whole-document `PUT`
 /// makes.

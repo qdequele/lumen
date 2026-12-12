@@ -1,6 +1,7 @@
-//! Log hygiene for `POST /v1/ocr` (ADR 027, D13 and D15): an upstream
+//! Log hygiene for `POST /v1/ocr` (ADR 027, D6, D13 and D15): an upstream
 //! error message that quotes the document's signed URL or its `data:` URI
-//! is logged cut before it, and nothing of the document reaches the client.
+//! is logged cut before it, nothing of the document reaches the client, and
+//! a chat-backed model's `ocr_prompt` and returned text are never logged.
 //!
 //! Log capture uses a thread-local subscriber, and tracing caches per
 //! callsite whether anyone listens: two tests of one binary logging at once
@@ -81,6 +82,82 @@ async fn mount(upstream: &MockServer, route: &str, status: u16, body: Value) {
 #[tokio::test(flavor = "current_thread")]
 async fn ocr_logs_never_carry_the_document_its_url_or_its_text() {
     an_upstream_400_quoting_the_document_url_or_data_uri_never_logs_it().await;
+    a_chat_backed_model_never_logs_its_prompt_the_image_or_the_text().await;
+}
+
+const OCR_PROMPT: &str = "SENTINEL-OCR-PROMPT read the page";
+const PAGE_TEXT: &str = "SENTINEL-PAGE-TEXT 4c1d";
+
+fn chat_config(upstream: &str) -> String {
+    format!(
+        r#"
+        [[providers]]
+        name = "vllm"
+        kind = "openai"
+        base_url = "{upstream}/v1"
+        api_key_env = "LUMEN_TEST_OCR_LOGS_KEY_UNUSED"
+        [[providers.models]]
+        id = "vllm/ocr"
+        upstream_id = "olmocr"
+        capabilities = ["chat", "ocr"]
+        ocr_prompt = "{OCR_PROMPT}"
+        "#
+    )
+}
+
+/// A chat-backed model (D6): a served page and an upstream 400 quoting the
+/// image's `data:` URI. Neither the prompt, the image, the text nor the key
+/// reaches the logs; the 400's own message does, cut before the URI.
+async fn a_chat_backed_model_never_logs_its_prompt_the_image_or_the_text() {
+    let (buffer, _guard) = capture_logs();
+    let data_prefix = &PNG_DATA_URI[..60];
+
+    let served = MockServer::start().await;
+    mount(
+        &served,
+        "/v1/chat/completions",
+        200,
+        json!({
+            "id": "c", "object": "chat.completion", "created": 1, "model": "olmocr",
+            "choices": [{ "index": 0, "message": { "role": "assistant", "content": PAGE_TEXT }, "finish_reason": "stop" }],
+            "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
+        }),
+    )
+    .await;
+    let base = boot(&chat_config(&served.uri())).await;
+    let resp = post(&base, &json!({ "model": "vllm/ocr", "document": image() })).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["pages"][0]["markdown"], PAGE_TEXT);
+
+    let refused = MockServer::start().await;
+    mount(
+        &refused,
+        "/v1/chat/completions",
+        400,
+        json!({ "error": { "message": format!("Invalid image in message: {data_prefix}"), "type": "invalid_request_error" } }),
+    )
+    .await;
+    let base = boot(&chat_config(&refused.uri())).await;
+    let resp = post(&base, &json!({ "model": "vllm/ocr", "document": image() })).await;
+    assert_eq!(resp.status(), 400);
+    let text = resp.text().await.expect("body");
+    assert!(text.contains("LM-1001"), "{text}");
+    assert!(!text.contains("iVBORw0KGgo"), "{text}");
+    assert!(!text.contains("SENTINEL"), "{text}");
+
+    let logs = String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8");
+    assert!(
+        logs.contains("Invalid image in message"),
+        "the upstream message is still logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("SENTINEL"),
+        "prompt or page text logged:\n{logs}"
+    );
+    assert!(!logs.contains("iVBORw0KGgo"), "image logged:\n{logs}");
+    assert!(!logs.contains("data:image/png"), "data URI logged:\n{logs}");
+    assert!(!logs.contains(PROVIDER_KEY), "provider key logged:\n{logs}");
 }
 
 #[derive(Clone)]
