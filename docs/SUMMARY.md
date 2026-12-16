@@ -98,6 +98,7 @@
 - [024 - Image generation capability](adr/024-image-generation-capability.md)
 - [025 - Image edits](adr/025-image-edits.md)
 - [026 - Speech to text capability](adr/026-speech-to-text-capability.md)
+- [028 - Project groups](adr/028-project-groups.md)
 
 # Project
 
