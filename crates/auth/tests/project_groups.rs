@@ -156,6 +156,67 @@ async fn project_ref_is_refused_anywhere_but_under_a_lease() {
 }
 
 #[tokio::test]
+async fn a_project_has_one_live_project_group_per_account_across_leases() {
+    // `account_ref` is not unique across top-level groups: two of them may
+    // carry the same account. A project group is still unique per
+    // (account, project), or a project scope would span both and
+    // `find_project_group` would silently pick one.
+    let store = KeyStore::in_memory().await.expect("store");
+    let first = lease(&store).await;
+    let second = lease(&store).await;
+    let kept = project(&store, &first, P1).await;
+    for parent in [&first, &second] {
+        let twice = store
+            .create_group(NewGroup {
+                parent_id: Some(parent.clone()),
+                project_ref: Some(P1.to_ascii_uppercase()),
+                ..group("again")
+            })
+            .await;
+        assert!(
+            matches!(twice, Err(AuthError::SubGroupRule(_))),
+            "{twice:?}"
+        );
+    }
+    // Another project of the account under the second lease is fine, and so
+    // is the same project in another account.
+    project(&store, &second, P2).await;
+    let other_account = store
+        .create_group(NewGroup {
+            account_ref: Some("0192f3c1-7c2e-7b1a-9f00-000000000000".to_owned()),
+            ..group("other lease")
+        })
+        .await
+        .expect("other lease")
+        .id;
+    project(&store, &other_account, P1).await;
+    // A pool carries the project_ref too, but it is not a project group: it
+    // does not count against the project.
+    child(&store, &kept).await.expect("pool");
+    assert_eq!(
+        store
+            .find_project_group(ACCOUNT, P1)
+            .await
+            .unwrap()
+            .map(|g| g.id),
+        Some(kept.clone())
+    );
+    // Once deleted, the project may get a new one under the other lease.
+    let pools = store
+        .list_groups_filtered(&GroupListFilter {
+            parent_id: Some(kept.clone()),
+            ..GroupListFilter::default()
+        })
+        .await
+        .unwrap();
+    for pool in pools {
+        store.delete_group(&pool.id).await.expect("delete pool");
+    }
+    store.delete_group(&kept).await.expect("delete");
+    project(&store, &second, P1).await;
+}
+
+#[tokio::test]
 async fn a_pool_cannot_have_children_and_project_ref_never_changes() {
     let store = KeyStore::in_memory().await.expect("store");
     let lease = lease(&store).await;

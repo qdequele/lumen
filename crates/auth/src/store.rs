@@ -1829,11 +1829,16 @@ impl KeyStore {
                                  '{parent_id}' has none"
                             )));
                         };
+                        // Unique per (account, project), not per parent:
+                        // two top-level groups may share an `account_ref`.
+                        // Same shape as `find_project_group`.
                         let taken = sqlx::query(
-                            "SELECT 1 FROM budget_groups \
-                             WHERE parent_id = ? AND project_ref = ? AND deleted_at IS NULL",
+                            "SELECT 1 FROM budget_groups g \
+                               JOIN budget_groups p ON p.id = g.parent_id \
+                             WHERE g.account_ref = ? AND g.project_ref = ? \
+                               AND g.deleted_at IS NULL AND p.parent_id IS NULL",
                         )
-                        .bind(parent_id)
+                        .bind(&account)
                         .bind(&project)
                         .fetch_optional(&mut *tx)
                         .await?
