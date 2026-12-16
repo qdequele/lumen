@@ -433,7 +433,7 @@ pub async fn list_keys(
         include_deleted: params.include_deleted,
         external_ref: params.external_ref,
         scope_account_ref: scope.account().map(str::to_owned),
-        scope_project_ref: None,
+        scope_project_ref: scope.project().map(str::to_owned),
     };
     let Some(page) = page else {
         let keys = auth
@@ -606,6 +606,28 @@ pub async fn create_group(
     let mut params = json_body(&state, payload)?;
     params.validate().map_err(GatewayError::InvalidRequest)?;
     let auth = runtime(&state)?;
+    // Under a project scope (ADR 028) a group is always a pool of the
+    // project: never a top-level group, never a project group.
+    if let (Some(account), Some(project)) = (scope.account(), scope.project()) {
+        if params.project_ref.is_some() || params.account_ref.is_some() {
+            return Err(GatewayError::InvalidRequest(
+                "`project_ref` and `account_ref` cannot be set on a call scoped by X-Lumen-Project-Ref"
+                    .to_owned(),
+            )
+            .into());
+        }
+        if params.parent_id.is_none() {
+            let project_group = auth
+                .store
+                .find_project_group(account, project)
+                .await
+                .map_err(|e| internal(&e))?
+                .ok_or_else(|| {
+                    GatewayError::NotFound(format!("no project group for project '{project}'"))
+                })?;
+            params.parent_id = Some(project_group.id);
+        }
+    }
     // A sub-group (ADR 020) takes its parent's account: on a scoped call the
     // parent must be the account's (a foreign one is the unknown-id 404),
     // and the store copies its `account_ref`.
@@ -652,6 +674,10 @@ pub struct ListGroupsParams {
     /// Only the sub-groups of this group (ADR 020).
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Only the groups of this project: its project group and pools (ADR
+    /// 028).
+    #[serde(default)]
+    pub project_ref: Option<String>,
     /// Page size, 1 to 1000 (ADR 023). Absent with no `cursor`: the whole
     /// listing.
     #[serde(default)]
@@ -679,8 +705,10 @@ pub async fn list_groups(
             .account_ref
             .map(lumen_auth::billing::canonical_account_ref),
         parent_id: params.parent_id,
-        project_ref: None,
-        scope_project_ref: None,
+        project_ref: params
+            .project_ref
+            .map(lumen_auth::billing::canonical_account_ref),
+        scope_project_ref: scope.project().map(str::to_owned),
         // Applied on top of the query filter, so `?account_ref=<other>` on
         // a scoped call narrows to nothing rather than widening the scope.
         scope_account_ref: scope.account().map(str::to_owned),
@@ -754,7 +782,7 @@ pub async fn patch_group(
     patch.validate().map_err(GatewayError::InvalidRequest)?;
     let shared = runtime_arc(&state)?;
     let auth = shared.as_ref();
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     if scope.account().is_some() && patch.account_ref.is_some() {
         return Err(GatewayError::InvalidRequest(
             "`account_ref` cannot change on a scoped call".to_owned(),
@@ -803,7 +831,7 @@ pub async fn delete_group(
     scope: AccountScope,
 ) -> Result<StatusCode, ApiError> {
     let auth = runtime(&state)?;
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     let _sync = auth.keys.sync_guard().await;
     let outcome = auth
         .store
@@ -926,7 +954,7 @@ pub async fn grant_group(
 ) -> Result<Json<GroupRecord>, ApiError> {
     let amount = validated_grant_amount(&state, payload)?;
     let auth = runtime(&state)?;
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     let _sync = auth.keys.sync_guard().await;
     let record = auth
         .store
@@ -1406,7 +1434,7 @@ pub async fn usage_report(
         // AND-ed with every query filter, so naming another account's key
         // or group on a scoped call matches nothing.
         account_ref: scope.account().map(str::to_owned),
-        project_ref: None,
+        project_ref: scope.project().map(str::to_owned),
         since,
         until,
         // One extra row detects truncation without a second COUNT query.
@@ -1521,7 +1549,7 @@ pub async fn usage_export(
             params.cursor,
             i64::from(limit),
             scope.account(),
-            None,
+            scope.project(),
         )
         .await
         .map_err(|e| internal(&e))?;
