@@ -695,6 +695,9 @@ pub async fn list_groups(
     params: Result<Query<ListGroupsParams>, QueryRejection>,
 ) -> Result<(HeaderMap, Json<Vec<GroupRecord>>), ApiError> {
     let Query(params) = params.map_err(|e| GatewayError::InvalidRequest(e.body_text()))?;
+    if let Some(project) = params.project_ref.as_deref() {
+        lumen_auth::store::validate_project_ref(project).map_err(GatewayError::InvalidRequest)?;
+    }
     let page = page_request(params.limit, params.cursor.as_deref())?;
     let auth = runtime(&state)?;
     // Filtered in SQL (bound parameters), not over every row in memory.

@@ -122,13 +122,22 @@ async fn project_ref_is_refused_anywhere_but_under_a_lease() {
         ..group("top")
     };
     assert!(top.validate().is_err());
-    // A slash would make the in-memory scope ambiguous.
-    let slash = NewGroup {
+    // A project ref is a UUID: anything else no project-scoped call (whose
+    // header must be a UUID) could ever reach.
+    for bad in ["a/b", "web", "", "11111111-2222-4333-8444-55555555555"] {
+        let not_uuid = NewGroup {
+            parent_id: Some(lease.clone()),
+            project_ref: Some(bad.to_owned()),
+            ..group("bad")
+        };
+        assert!(not_uuid.validate().is_err(), "{bad:?}");
+    }
+    let upper = NewGroup {
         parent_id: Some(lease.clone()),
-        project_ref: Some("a/b".to_owned()),
-        ..group("slash")
+        project_ref: Some(P2.to_ascii_uppercase()),
+        ..group("upper")
     };
-    assert!(slash.validate().is_err());
+    assert!(upper.validate().is_ok(), "any case of a UUID");
     // A second live project group for the same project.
     let twice = store
         .create_group(NewGroup {

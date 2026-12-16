@@ -414,6 +414,61 @@ async fn a_project_scoped_create_is_always_a_pool() {
 }
 
 #[tokio::test]
+async fn a_project_ref_must_be_a_uuid_wherever_it_enters() {
+    let (base, _) = spawn().await;
+    let s = seed(&base).await;
+    // In the body of a project group create: a ref no project-scoped call
+    // (whose header must be a UUID) could ever reach.
+    for bad in ["web", "a/b", "11111111-2222-4333-8444-55555555555"] {
+        let (status, error) = call(
+            &base,
+            Method::POST,
+            "/admin/groups",
+            As::Account,
+            Some(json!({"name": "p", "parent_id": s.lease, "project_ref": bad})),
+        )
+        .await;
+        assert_eq!(status, 400, "{bad}: {error}");
+        assert_eq!(error["error"]["code"], "LM-1001", "{bad}");
+    }
+    // In the listing filter.
+    let (status, error) = call(
+        &base,
+        Method::GET,
+        "/admin/groups?project_ref=web",
+        As::Account,
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{error}");
+    assert_eq!(error["error"]["code"], "LM-1001");
+    // Any case of a UUID is the same project, stored and matched lowercase.
+    let (status, groups) = call(
+        &base,
+        Method::GET,
+        &format!("/admin/groups?project_ref={}", P2.to_ascii_uppercase()),
+        As::Account,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{groups}");
+    assert_eq!(
+        ids(&groups),
+        sorted(vec![s.project_group[1].clone(), s.pool[1].clone()])
+    );
+    let (status, group) = call(
+        &base,
+        Method::POST,
+        "/admin/groups",
+        As::Account,
+        Some(json!({"name": "p3", "parent_id": s.lease, "project_ref": P3.to_ascii_uppercase()})),
+    )
+    .await;
+    assert_eq!(status, 201, "{group}");
+    assert_eq!(group["project_ref"], P3);
+}
+
+#[tokio::test]
 async fn usage_report_and_export_are_scoped_to_the_project() {
     let (base, runtime) = spawn().await;
     let s = seed(&base).await;

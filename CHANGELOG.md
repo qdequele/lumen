@@ -10,9 +10,9 @@ All notable changes to LUMEN are documented here. The format is based on
 
 - **Project groups** ([ADR 028](docs/adr/028-project-groups.md)): budget
   groups nest three levels deep, so a Lab team's lease can hold one
-  **project group** per project (`project_ref`, set at creation on a direct
-  child of a top-level group with an `account_ref`, one per project, never
-  changed) with the project's **pools** under it. Pools inherit the
+  **project group** per project (`project_ref`, a UUID stored lowercase,
+  set at creation on a direct child of a top-level group with an
+  `account_ref`, one per project, never changed) with the project's **pools** under it. Pools inherit the
   `account_ref` and the `project_ref`. A key in a pool is admitted against
   its own budget, the pool, the project group and the lease; a refusal at
   any level unwinds every reservation, and the middle level refuses with
@@ -27,7 +27,8 @@ All notable changes to LUMEN are documented here. The format is based on
   unknown-id 404; a group created without `parent_id` lands under the
   project group; the project group itself is read-only to its project
   (`403 LM-4005` on its `PATCH`, `DELETE` and grant). Alone, or not a UUID,
-  it is `400 LM-1001`. `GET /admin/groups` takes `?project_ref=`.
+  it is `400 LM-1001`. `GET /admin/groups` takes `?project_ref=` (a UUID,
+  else `400 LM-1001`).
 - A project's keys use the **team provider keys** of their project group,
   never the lease's, and their project's **own virtual models**, never the
   account-wide ones. Lab budget alerts cover project groups and pools.

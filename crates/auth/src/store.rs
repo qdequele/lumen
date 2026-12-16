@@ -397,20 +397,20 @@ fn validate_limits(
     Ok(())
 }
 
-/// Longest accepted `project_ref`, in characters (the `account_ref` bound
-/// of the admin API).
-pub const MAX_PROJECT_REF_LEN: usize = 128;
-
-/// A `project_ref` is 1 to [`MAX_PROJECT_REF_LEN`] characters with no
-/// slash: the in-memory virtual-model scope is `<account>/<project>`.
-fn validate_project_ref(project: &str) -> Result<(), String> {
-    let chars = project.chars().count();
-    if chars == 0 || chars > MAX_PROJECT_REF_LEN || project.contains('/') {
-        return Err(format!(
-            "`project_ref` must be 1 to {MAX_PROJECT_REF_LEN} characters, without '/'"
-        ));
+/// A `project_ref` is a UUID (ADR 028), in any case; it is stored
+/// lowercase. Anything else could never be reached: the
+/// `X-Lumen-Project-Ref` header of a project-scoped call must be a UUID.
+/// A UUID has no `/` either, so the in-memory virtual-model scope
+/// `<account>/<project>` stays unambiguous.
+///
+/// # Errors
+/// A message naming the field.
+pub fn validate_project_ref(project: &str) -> Result<(), String> {
+    if crate::billing::is_uuid(project) {
+        Ok(())
+    } else {
+        Err("`project_ref` must be a UUID".to_owned())
     }
-    Ok(())
 }
 
 /// A label must carry at least one non-whitespace character.

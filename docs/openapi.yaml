@@ -785,7 +785,7 @@ components:
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: string, minLength: 1, maxLength: 128, description: "Forced to the header's account on a scoped call (any other value is 400 `LM-1001`); a UUID while [usage_events] is on. Not allowed with `parent_id`: a sub-group takes its parent's (400 `LM-1001`)." }
         parent_id: { type: string, description: "Create a sub-group of this live group (ADR 020). The parent must be top-level or a direct child of a top-level group (three levels at most, ADR 028), else 400 `LM-1001`. On a scoped call the parent must be the account's, and the project's under `X-Lumen-Project-Ref` (otherwise 404 `LM-1003`); an unknown parent is 400 `LM-1001`. Never changes after creation." }
-        project_ref: { type: string, minLength: 1, maxLength: 128, description: "Make this group the project group of a Lab project (ADR 028): requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project, no `/`. Stored lowercase when a UUID. Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
+        project_ref: { type: string, format: uuid, description: "Make this group the project group of a Lab project (ADR 028): a UUID (any case, stored lowercase; anything else is 400 `LM-1001`), and requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project. Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
     GroupPatch:
       type: object
       description: Absent fields are unchanged; `account_ref` accepts `null` to clear (flushes first while billing is on) and cannot change on a scoped call. Sub-group rules (ADR 020), each 400 `LM-1001`; `parent_id` cannot change, a sub-group cannot set `account_ref` or `bandwidth_micro_usd_per_gb` (they are its parent's); a group with live sub-groups cannot change `account_ref`; `project_ref` never changes (ADR 028).
@@ -1538,8 +1538,8 @@ paths:
           description: Only the sub-groups of this group (ADR 020).
         - name: project_ref
           in: query
-          schema: { type: string }
-          description: Only the groups of this project, its project group and pools (ADR 028); under `X-Lumen-Project-Ref` it narrows within the project, never widens it.
+          schema: { type: string, format: uuid }
+          description: Only the groups of this project, its project group and pools (ADR 028). A UUID in any case (anything else is 400 `LM-1001`); under `X-Lumen-Project-Ref` it narrows within the project, never widens it.
         - $ref: "#/components/parameters/PageLimit"
         - $ref: "#/components/parameters/PageCursor"
       responses:

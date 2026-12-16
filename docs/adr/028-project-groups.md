@@ -37,7 +37,10 @@ lab-<account>          top level: the team's lease          account_ref = team u
   root, middle, leaf. Without a middle level nothing changes (root and
   sub-group, ADR 020).
 - `budget_groups` gains `project_ref TEXT NULL` (migration 0023, indexed).
-  A UUID is stored in canonical lowercase, like `account_ref`.
+  A `project_ref` must be a UUID wherever it enters (a group creation body,
+  the `?project_ref=` listing filter, the header), else `400 LM-1001`: any
+  other value could never be reached by a project-scoped call. It is stored
+  and matched in canonical lowercase, like `account_ref`.
 - A **project group** is a group with `project_ref` that is a direct child
   of a top-level group with an `account_ref`. Creating a group with
   `project_ref` anywhere else is `400 LM-1001`. A live project group is
