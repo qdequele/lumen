@@ -54,7 +54,7 @@ components:
       in: header
       required: false
       schema: { type: string, format: uuid }
-      description: Narrow an account-scoped call to one Lab project (ADR 028). Valid only with `X-Lumen-Account-Ref` (alone, or not exactly one UUID, it is 400 `LM-1001`; on a platform-only route, 403 `LM-4005`). Keys, groups and usage are those of the project's group (`project_ref`) and its pools; another project's ids and the account's lease are 404 `LM-1003`. A group created without `parent_id` is a pool of the project group (404 `LM-1003` when the project has none); `project_ref` and `account_ref` in its body are 400 `LM-1001`. `PATCH`, `DELETE` and grant on the project group itself are 403 `LM-4005` (its cap is the account's). The `/admin/config/virtual_models` routes read and write the project's own document, with its own `hash`.
+      description: Narrow an account-scoped call to one Lab project (ADR 028). Valid only with `X-Lumen-Account-Ref` (alone, or not exactly one UUID, it is 400 `LM-1001`; on a platform-only route, 403 `LM-4005`). Keys, groups and usage are those of the project's group (`project_ref`) and its pools; another project's ids and the account's lease are 404 `LM-1003`. A group created without `parent_id` is a pool of the project group (404 `LM-1003` when the project has none); `project_ref` and `account_ref` in its body are 400 `LM-1001`. `PATCH`, `DELETE` and grant on the project group itself are 403 `LM-4005` (its cap is the account's). The `/admin/config/virtual_models` routes read and write the project's own document, with its own `hash`; they are 404 `LM-1003` while the project has no live project group, and deleting the project group drops the document.
     IfMatch:
       name: If-Match
       in: header

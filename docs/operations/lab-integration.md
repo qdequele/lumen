@@ -254,7 +254,7 @@ one UUID, it is `400 LM-1001`; on a platform-only route it is
 | `PATCH`, `DELETE`, `POST .../grant` on the project group itself | `403 LM-4005`: its cap and existence are the account's. `GET` and its BYOK routes are allowed. |
 | `POST /admin/groups` | A pool: under the project group when `parent_id` is absent, see above. |
 | `POST /admin/keys` | `group_id` is still required: the project group or one of its pools. |
-| `/admin/config/virtual_models*` | The project's own document. |
+| `/admin/config/virtual_models*` | The project's own document, `404 LM-1003` while the project has no live project group. Deleting the project group drops it. |
 
 Without the project header, the account scope is unchanged: it sees every
 group of the account, projects included. `GET /admin/groups?project_ref=`

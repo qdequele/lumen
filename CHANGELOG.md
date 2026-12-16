@@ -31,7 +31,8 @@ All notable changes to LUMEN are documented here. The format is based on
   else `400 LM-1001`).
 - A project's keys use the **team provider keys** of their project group,
   never the lease's, and their project's **own virtual models**, never the
-  account-wide ones. Lab budget alerts cover project groups and pools.
+  account-wide ones. A project's virtual models need its live project group
+  (`404 LM-1003` otherwise) and are dropped with it. Lab budget alerts cover project groups and pools.
 - `usage.recorded` events can name the project in a top-level `project_id`,
   off until the Lab's events schema lists it (the vendored copy does not
   yet).

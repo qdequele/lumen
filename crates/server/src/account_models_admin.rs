@@ -51,12 +51,34 @@ impl Owner<'_> {
     }
 }
 
+/// A project's document exists only while the project has a live project
+/// group (ADR 028): without one, its virtual-model routes answer the same
+/// 404 `LM-1003` as a project-scoped group create does. The account-wide
+/// document needs nothing.
+async fn require_project_group(state: &AppState, owner: Owner<'_>) -> Result<(), ApiError> {
+    if owner.project.is_empty() {
+        return Ok(());
+    }
+    runtime(state)?
+        .store
+        .find_project_group(owner.account, owner.project)
+        .await
+        .map_err(|e| internal(&e))?
+        .map(|_| ())
+        .ok_or_else(|| {
+            GatewayError::NotFound(format!("no project group for project '{}'", owner.project))
+                .into()
+        })
+}
+
 /// The owner's stored configs and hash (`[]` and the empty hash when it
-/// never wrote any). Reads the store: admin path only.
+/// never wrote any). Reads the store: admin path only. A project with no
+/// live project group is 404 `LM-1003`.
 async fn load(
     state: &AppState,
     owner: Owner<'_>,
 ) -> Result<(Vec<VirtualModelConfig>, String), ApiError> {
+    require_project_group(state, owner).await?;
     let row = runtime(state)?
         .store
         .load_account_virtual_models(owner.account, owner.project)
@@ -191,6 +213,7 @@ pub async fn put(
     if_match: &str,
     vm: VirtualModelConfig,
 ) -> Result<StatusCode, ApiError> {
+    require_project_group(state, owner).await?;
     if state.resilience.is_platform_id(&vm.id) {
         return Err(invalid(
             &vm.id,

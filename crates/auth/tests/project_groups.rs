@@ -336,3 +336,50 @@ async fn virtual_model_documents_are_per_project() {
     let rows = store.account_virtual_models_since(0).await.unwrap();
     assert_eq!(rows.len(), 2);
 }
+
+#[tokio::test]
+async fn deleting_a_project_group_empties_its_virtual_models_only() {
+    let store = KeyStore::in_memory().await.expect("store");
+    let lease = lease(&store).await;
+    let p1 = project(&store, &lease, P1).await;
+    project(&store, &lease, P2).await;
+    let pool = child(&store, &p1).await.expect("pool").id;
+    for project in ["", P1, P2] {
+        store
+            .save_account_virtual_models(ACCOUNT, project, "[1]", "h1", EMPTY, EMPTY)
+            .await
+            .unwrap();
+    }
+    let before = store.account_virtual_models_generation().await.unwrap();
+    // A pool carries the project_ref but is not the project group.
+    store.delete_group(&pool).await.expect("delete pool");
+    assert_eq!(
+        store.account_virtual_models_generation().await.unwrap(),
+        before
+    );
+    store.delete_group(&p1).await.expect("delete");
+    let emptied = store
+        .load_account_virtual_models(ACCOUNT, P1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(emptied.document, lumen_auth::store::EMPTY_VIRTUAL_MODELS);
+    assert_eq!(
+        emptied.hash,
+        blake3::hash(b"[]").to_hex().to_string(),
+        "the version of a project that never wrote"
+    );
+    // A new generation, so the refresher of every process sees it.
+    assert!(emptied.generation > before);
+    let since = store.account_virtual_models_since(before).await.unwrap();
+    assert_eq!(since.len(), 1);
+    // The account-wide document and the other project are untouched.
+    for project in ["", P2] {
+        let row = store
+            .load_account_virtual_models(ACCOUNT, project)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.document, "[1]", "{project:?}");
+    }
+}

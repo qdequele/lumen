@@ -397,6 +397,11 @@ fn validate_limits(
     Ok(())
 }
 
+/// The virtual-model document of an owner with no models: the text the
+/// server's `document_text(&[])` writes, whose hash is the version of an
+/// owner that never wrote one (ADR 022).
+pub const EMPTY_VIRTUAL_MODELS: &str = "[]";
+
 /// A `project_ref` is a UUID (ADR 028), in any case; it is stored
 /// lowercase. Anything else could never be reached: the
 /// `X-Lumen-Project-Ref` header of a project-scoped call must be a UUID.
@@ -2195,11 +2200,59 @@ impl KeyStore {
             .bind(id)
             .execute(&mut *tx)
             .await?;
+        Self::drop_project_virtual_models(&mut tx, id).await?;
         tx.commit().await?;
         match self.fetch_group(id).await? {
             Some(record) => Ok(DeleteGroupOutcome::Deleted(record)),
             None => Ok(DeleteGroupOutcome::NotFound),
         }
+    }
+
+    /// When `id` is a project group (ADR 028), drop its project's virtual
+    /// models with it, so a project group recreated for the same project
+    /// starts empty. The row is not removed but emptied: the empty document
+    /// with the hash of a project that never wrote one, under a new
+    /// generation, so every process sharing the database drops the models
+    /// at its next refresh (a removed row would never reach them).
+    async fn drop_project_virtual_models(
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<(), AuthError> {
+        let project: Option<(String, String)> = sqlx::query_as(
+            "SELECT g.account_ref, g.project_ref \
+             FROM budget_groups g JOIN budget_groups p ON p.id = g.parent_id \
+             WHERE g.id = ? AND g.account_ref IS NOT NULL AND g.project_ref IS NOT NULL \
+               AND p.parent_id IS NULL",
+        )
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let Some((account, project)) = project else {
+            return Ok(());
+        };
+        let generation: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(generation), 0) + 1 FROM account_virtual_models",
+        )
+        .fetch_one(&mut *conn)
+        .await?;
+        sqlx::query(
+            "UPDATE account_virtual_models \
+             SET document = ?, hash = ?, generation = ?, updated_at = ? \
+             WHERE account_ref = ? AND project_ref = ?",
+        )
+        .bind(EMPTY_VIRTUAL_MODELS)
+        .bind(
+            blake3::hash(EMPTY_VIRTUAL_MODELS.as_bytes())
+                .to_hex()
+                .to_string(),
+        )
+        .bind(generation)
+        .bind(now_unix())
+        .bind(&account)
+        .bind(&project)
+        .execute(&mut *conn)
+        .await?;
+        Ok(())
     }
 
     /// Fetch one group by id, tombstoned or not (internal re-read after a

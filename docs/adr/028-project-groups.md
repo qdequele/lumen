@@ -102,6 +102,15 @@ compiled table lives in the same map under `<account>/<project>`; the
 composite is computed once per group, so the request path adds no
 allocation.
 
+A project's document lives with its project group. Without a live project
+group, the project-scoped virtual-model routes answer `404 LM-1003`, reads
+and writes alike, as a project-scoped group create does. Deleting the
+project group drops the document: the row is emptied (the empty document
+and the hash of a project that never wrote one) under a new generation, so
+this process and every other one sharing the database drop the models (a
+removed row would never reach the refresher of another process). A project
+group recreated for the same project starts empty.
+
 ### 5. Admin scoping by project
 
 New header `X-Lumen-Project-Ref`, valid only with `X-Lumen-Account-Ref`

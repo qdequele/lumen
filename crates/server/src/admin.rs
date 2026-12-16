@@ -842,7 +842,33 @@ pub async fn delete_group(
         .await
         .map_err(|e| internal(&e))?;
     match outcome {
-        DeleteGroupOutcome::Deleted(_) => {
+        DeleteGroupOutcome::Deleted(record) => {
+            // A project group's virtual models went with it (ADR 028): the
+            // store emptied the document; install that here now, other
+            // processes take it at their next refresh.
+            if let (Some(account), Some(project)) = (&record.account_ref, &record.project_ref) {
+                match auth
+                    .store
+                    .load_account_virtual_models(account, project)
+                    .await
+                {
+                    Ok(row) => {
+                        let parsed: Vec<_> = row
+                            .into_iter()
+                            .filter_map(crate::account_models::parse_row)
+                            .collect();
+                        if !parsed.is_empty() {
+                            state.resilience.install_accounts(parsed, false);
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        group_id = %id,
+                        %error,
+                        "failed to reload the project's virtual models after deleting its group; \
+                         the refresher will"
+                    ),
+                }
+            }
             // Evict from the live table and flush the final pool spend now:
             // once the entry is gone the periodic flusher never sees this id
             // again (mirrors `delete_key`).

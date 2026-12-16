@@ -49,7 +49,7 @@ pub fn document_hash(text: &str) -> String {
 /// The version of an account that never wrote a document.
 #[must_use]
 pub fn empty_hash() -> String {
-    document_hash("[]")
+    document_hash(lumen_auth::store::EMPTY_VIRTUAL_MODELS)
 }
 
 /// One account's virtual models: the stored configs and their compiled table.

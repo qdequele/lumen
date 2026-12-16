@@ -969,3 +969,177 @@ async fn a_project_has_its_own_virtual_models() {
     assert_eq!(rows.len(), 2);
     assert!(rows.iter().any(|r| r.project_ref == P1));
 }
+
+/// ADR 028: a project's virtual models live and die with its project group.
+/// Without a live project group the project-scoped routes answer the
+/// unknown-id 404, and deleting the project group drops its document in
+/// this process and in every other one sharing the database, so a project
+/// group recreated for the same project starts empty.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one linear scenario: setup, delete, recreate
+async fn a_project_group_takes_its_virtual_models_with_it() {
+    const P1: &str = "11111111-2222-4333-8444-555555555555";
+    const P2: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    let h = spawn().await;
+    let _ = h.key_of(A).await;
+    let (_, groups) = h
+        .admin(Method::GET, "/admin/groups", Some(A), None, None)
+        .await;
+    let lease = groups[0]["id"].as_str().unwrap().to_owned();
+    let scope = format!("{A}/{P1}");
+
+    let project_call =
+        |method: Method, path: &str, project: &str, if_match: Option<&str>, body: Option<Value>| {
+            let mut req = h
+                .client
+                .request(method, format!("{}{path}", h.base))
+                .bearer_auth(MASTER)
+                .header(HEADER, A)
+                .header("X-Lumen-Project-Ref", project);
+            if let Some(if_match) = if_match {
+                req = req.header("If-Match", if_match);
+            }
+            if let Some(body) = body {
+                req = req.json(&body);
+            }
+            async move {
+                let resp = req.send().await.unwrap();
+                let status = resp.status().as_u16();
+                (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+            }
+        };
+    let create_project_group = |project: &'static str| {
+        let lease = lease.clone();
+        let h = &h;
+        async move {
+            let (status, group) = h
+                .admin(
+                    Method::POST,
+                    "/admin/groups",
+                    Some(A),
+                    None,
+                    Some(json!({ "name": "p", "parent_id": lease, "project_ref": project })),
+                )
+                .await;
+            assert_eq!(status, 201, "{group}");
+            group["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let never_written = lumen_server::account_models::empty_hash();
+
+    // No project group yet: every project-scoped virtual-model route is the
+    // unknown-id 404, reads and writes alike.
+    let vm = single("team/fast", "p/chat-b");
+    for (method, path, if_match, body) in [
+        (Method::GET, "/admin/config/virtual_models", None, None),
+        (
+            Method::GET,
+            "/admin/config/virtual_models/team%2Ffast",
+            None,
+            None,
+        ),
+        (
+            Method::GET,
+            "/admin/config/virtual_models/team%2Ffast/plan",
+            None,
+            None,
+        ),
+        (
+            Method::PUT,
+            "/admin/config/virtual_models/team%2Ffast",
+            Some(never_written.as_str()),
+            Some(vm.clone()),
+        ),
+        (
+            Method::DELETE,
+            "/admin/config/virtual_models/team%2Ffast",
+            Some(never_written.as_str()),
+            None,
+        ),
+    ] {
+        let (status, body) = project_call(method.clone(), path, P1, if_match, body).await;
+        assert_eq!(status, 404, "{method} {path}: {body}");
+        assert_eq!(body["error"]["code"], "LM-1003", "{method} {path}");
+    }
+    assert_eq!(
+        h.store.account_virtual_models_since(0).await.unwrap().len(),
+        0,
+        "nothing was written"
+    );
+
+    // With a project group the project writes its own model.
+    let group = create_project_group(P1).await;
+    let (status, body) = project_call(
+        Method::PUT,
+        "/admin/config/virtual_models/team%2Ffast",
+        P1,
+        Some(&never_written),
+        Some(vm.clone()),
+    )
+    .await;
+    assert_eq!(status, 204, "{body}");
+    assert!(h.resilience.account_models(&scope).is_some());
+
+    // A second process has loaded it.
+    let other = ResilienceRuntime::defaults();
+    lumen_server::account_models::refresh(&h.store, &other).await;
+    assert_eq!(other.account_models(&scope).unwrap().configs.len(), 1);
+
+    // Deleting the project group drops the document, here...
+    let (status, body) = h
+        .admin(
+            Method::DELETE,
+            &format!("/admin/groups/{group}"),
+            Some(A),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+    assert!(h
+        .resilience
+        .account_models(&scope)
+        .is_none_or(|m| m.configs.is_empty()));
+    // ...and in the other process at its next refresh.
+    lumen_server::account_models::refresh(&h.store, &other).await;
+    assert!(other
+        .account_models(&scope)
+        .is_none_or(|m| m.configs.is_empty()));
+    let (status, _) =
+        project_call(Method::GET, "/admin/config/virtual_models", P1, None, None).await;
+    assert_eq!(status, 404);
+
+    // A project group recreated for the same project starts empty, with the
+    // version of a project that never wrote, and its keys see nothing.
+    let group = create_project_group(P1).await;
+    let (status, list) =
+        project_call(Method::GET, "/admin/config/virtual_models", P1, None, None).await;
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(ids(&list), Vec::<String>::new());
+    assert_eq!(list["hash"], json!(never_written));
+    let (status, key) = h
+        .admin(
+            Method::POST,
+            "/admin/keys",
+            Some(A),
+            None,
+            Some(json!({ "name": "k", "group_id": group })),
+        )
+        .await;
+    assert_eq!(status, 201, "{key}");
+    let (status, _, _, body) = h.chat(key["key"].as_str().unwrap(), "team/fast").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "LM-2001");
+
+    // Another project of the account is untouched by all this.
+    create_project_group(P2).await;
+    let (status, _) = project_call(
+        Method::PUT,
+        "/admin/config/virtual_models/team%2Ffast",
+        P2,
+        Some(&never_written),
+        Some(vm),
+    )
+    .await;
+    assert_eq!(status, 204);
+}
