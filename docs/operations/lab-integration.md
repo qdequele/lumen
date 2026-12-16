@@ -36,6 +36,10 @@ in [ADR 015](../adr/015-lab-integration.md) and its 2026-10-09 amendment.
   credits. The lease's `spent_micro` includes every sub-group's spend: the
   lease sync needs no change. The Lab keeps the lease itself platform-only
   and lets teams manage only its sub-groups.
+- **Projects** ([ADR 028](../adr/028-project-groups.md)) add one level: a
+  **project group** is a sub-group of the lease that carries a
+  `project_ref` (the Lab project's UUID), and the project's **pools** are
+  its sub-groups. See "Projects" below.
 
 The Lab's loop, using routes that already exist:
 
@@ -188,6 +192,74 @@ while a ref that is not a UUID is kept exactly as written. With that header:
   are unchanged. The scope check and the write are separate store calls;
   only an unscoped master-key call running at the same moment can race them.
 
+## Projects
+
+A team's lease can hold one project group per Lab project, each with its
+own pools ([ADR 028](../adr/028-project-groups.md)):
+
+```text
+lab-<account>          lease: account_ref, the team's credits
+  project group        parent_id = lease, project_ref = <project uuid>, optional cap
+    pool               parent_id = project group (inherits account_ref and project_ref)
+      keys
+```
+
+- **Depth.** Three levels at most: a group may have a parent that has a
+  parent only when that last one is top-level. A fourth level is
+  `400 LM-1001`.
+- **Creating a project group.** With the account scope only
+  (`X-Lumen-Account-Ref`), `POST /admin/groups` with
+  `{"name": ..., "parent_id": "<lease id>", "project_ref": "<project uuid>",
+  "budget_max": <optional cap in USD>}`. The parent must be a top-level group
+  with an `account_ref`; one live project group per project (a second one is
+  `400 LM-1001`; deleting it frees the project). `project_ref` is stored in
+  canonical lowercase, is returned by the group routes, and never changes.
+- **Setting the project's cap.** `PATCH /admin/groups/{project group id}`
+  with `budget_max` (or `POST .../grant`), with the account scope only. A
+  project group with no `budget_max` is bounded by the lease alone.
+- **Pools** take the project group's `account_ref` and `project_ref`. With
+  the project scope, `POST /admin/groups` without `parent_id` creates the
+  pool under the project's project group (`404 LM-1003` when the project has
+  none yet); `project_ref` and `account_ref` in the body are `400 LM-1001`.
+- **Admission.** A key in a pool is checked against its own budget, the
+  pool, the project group and the lease, in that order, each a lock-free
+  reservation; a refusal at any level gives back every reservation, so a
+  refused request consumes nothing. The message names the level
+  (`LM-4001`, "key's group", "key's project group", "key's parent group").
+  A pool whose project group is missing, or a chain deeper than three
+  levels, fails closed with `500 LM-5001`.
+- **Bandwidth** is charged at the lease's rate to every level.
+- **Team provider keys (BYOK)** of a project's keys come from its project
+  group, never from the lease: `/admin/groups/{project group id}/byok/...`
+  works with the account or the project scope; a pool has no team key routes
+  (`404 LM-1003`). Keys outside any project keep using the lease's.
+- **Virtual models.** A project has its own document (ADR 022's routes with
+  the project scope). A project's keys resolve the project's document only,
+  never the account-wide one; the account's other keys never see a
+  project's models. Each document has its own hash, limits and `If-Match`.
+- **Usage.** `usage_log.group_id` stays the key's own group; the project
+  scope filters usage by the groups of the project.
+
+### The project scope
+
+`X-Lumen-Project-Ref: <project uuid>`, sent next to `X-Lumen-Account-Ref`,
+narrows every account-scoped route to one project. Alone, or not exactly
+one UUID, it is `400 LM-1001`; on a platform-only route it is
+`403 LM-4005`.
+
+| Routes | Behaviour under the project scope |
+|---|---|
+| `GET /admin/keys`, `GET /admin/groups`, `GET /admin/usage`, `GET /admin/usage/export` | Only the project group, its pools and their keys and usage. A query filter (`?project_ref=`, `?account_ref=`, `?group_id=`) narrows, never widens. |
+| Reads and writes on a key or group of another project, or on the lease | `404 LM-1003`, as for another account. |
+| `PATCH`, `DELETE`, `POST .../grant` on the project group itself | `403 LM-4005`: its cap and existence are the account's. `GET` and its BYOK routes are allowed. |
+| `POST /admin/groups` | A pool: under the project group when `parent_id` is absent, see above. |
+| `POST /admin/keys` | `group_id` is still required: the project group or one of its pools. |
+| `/admin/config/virtual_models*` | The project's own document. |
+
+Without the project header, the account scope is unchanged: it sees every
+group of the account, projects included. `GET /admin/groups?project_ref=`
+filters an account listing by project.
+
 ## The lease sync
 
 The Lab keeps each account's lease in step with its credits (contract v2,
@@ -306,6 +378,12 @@ cost, in the Lab-owned v2 shape (`contracts/vendor/lab/lab-events.schema.json`):
 - The instance is not in the body: the Lab takes it from the authenticated
   `X-Lab-Instance-Id` header. The lease snapshot (`group`), `source`,
   `key_id` and `window` that ADR 015 carried in `data` are gone.
+- **`project_id`** ([ADR 028](../adr/028-project-groups.md)): the
+  `project_ref` of the key's group, at the top level of the envelope, for a
+  key in a project. Not sent yet: the vendored envelope forbids unknown
+  properties and does not list it. It turns on when a re-vendored schema
+  lists `project_id` (a test ties the switch to the vendored file).
+  `account_id` stays the lease's account.
 - The schema's `usageData` forbids additional properties, so nothing else
   is sent. The schema is the Lab's, vendored byte for byte and never edited
   here; the serializer is tested against the vendored copy. The CI job
@@ -324,7 +402,9 @@ amendment 2026-11-20). They follow the same Lab-owned schema.
 group (the lease, `lab-<account id>`) carries an `account_ref` that is a UUID.
 `account_id` is that account. The lease itself is never a budget subject: the
 Lab tracks the team's credits, and a `LM-4001` refusal by the lease (scope
-`parent_group`) is not an alert.
+`parent_group`) is not an alert. Project groups and pools ([ADR
+028](../adr/028-project-groups.md)) are budget subjects like any sub-group
+(scope `group`).
 
 | Type | When | `data` |
 |---|---|---|
@@ -560,6 +640,12 @@ LUMEN carries no Lab code. The Lab side of platform contract v2 is:
    event would stall billing for every event behind it.
 5. Set `X-Lumen-Account-Ref` (the canonical lowercase account UUID) on every
    proxied `/admin/*` call and never expose the platform-only routes to
-   users.
-6. Run `SyncLumenLeasesJob` against `GET /admin/groups/{id}` and
+   users. For a call made inside a project, add `X-Lumen-Project-Ref`; create
+   project groups and set their caps with the account scope only (see
+   "Projects").
+6. To receive `project_id` on `usage.recorded`: add an optional top-level
+   `project_id` (a UUID string) to the envelope's `properties` in
+   `contracts/lab-events.schema.json`, then re-vendor it here. The gateway
+   sends nothing new until then.
+7. Run `SyncLumenLeasesJob` against `GET /admin/groups/{id}` and
    `PATCH /admin/groups/{id}` (or `grant`), see "The lease sync".

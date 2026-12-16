@@ -20,7 +20,12 @@ info:
     the `/admin/config/virtual_models` routes read and write that account's
     own virtual models (ADR 022), and the other platform-only routes
     (provider keys and checks, webhooks, config, this document,
-    `/health/providers`, `/metrics`) answer 403 `LM-4005`.
+    `/health/providers`, `/metrics`) answer 403 `LM-4005`. Adding
+    `X-Lumen-Project-Ref: <project uuid>` narrows the same routes to one
+    project of the account (ADR 028): its project group and pools, their
+    keys, usage, team provider keys and the project's own virtual models.
+    Groups nest at most three levels deep: a lease, a project group
+    (`project_ref`), its pools.
     Source of truth: this
     file, pinned to the router by a test in `crates/server/src/app.rs`.
   license:
@@ -44,6 +49,12 @@ components:
       required: false
       schema: { type: string, format: uuid }
       description: Scope this call to one Lab account (platform contract v2 section 8.3). On the key, group and usage routes only that account's rows are visible and writable, and a value that is not exactly one UUID (or the header sent twice) is 400 `LM-1001`. On the `/admin/config/virtual_models` routes the call reads and writes that account's own virtual models, with their own `hash` (ADR 022). On the platform-only routes (provider keys and checks, webhooks, config, `/openapi.json`, `/health/providers`, `/metrics`) the header, whatever its value, is refused with 403 `LM-4005`.
+    ProjectRef:
+      name: X-Lumen-Project-Ref
+      in: header
+      required: false
+      schema: { type: string, format: uuid }
+      description: Narrow an account-scoped call to one Lab project (ADR 028). Valid only with `X-Lumen-Account-Ref` (alone, or not exactly one UUID, it is 400 `LM-1001`; on a platform-only route, 403 `LM-4005`). Keys, groups and usage are those of the project's group (`project_ref`) and its pools; another project's ids and the account's lease are 404 `LM-1003`. A group created without `parent_id` is a pool of the project group (404 `LM-1003` when the project has none); `project_ref` and `account_ref` in its body are 400 `LM-1001`. `PATCH`, `DELETE` and grant on the project group itself are 403 `LM-4005` (its cap is the account's). The `/admin/config/virtual_models` routes read and write the project's own document, with its own `hash`.
     IfMatch:
       name: If-Match
       in: header
@@ -669,10 +680,11 @@ components:
         external_ref: { type: [string, "null"], minLength: 1, maxLength: 128 }
     Group:
       type: object
-      required: [id, name, budget_max, budget_spent, created_at, deleted_at, account_ref, bandwidth_micro_usd_per_gb, parent_id]
+      required: [id, name, budget_max, budget_spent, created_at, deleted_at, account_ref, bandwidth_micro_usd_per_gb, parent_id, project_ref]
       properties:
         id: { type: string }
-        parent_id: { type: [string, "null"], description: "The top-level group this sub-group draws from (ADR 020); null for a top-level group. A key in a sub-group must fit its own budget, the sub-group's and the parent's (`LM-4001` names which). A sub-group bills to its parent's `account_ref`, is charged bandwidth at the parent's rate and uses the parent's team provider keys." }
+        parent_id: { type: [string, "null"], description: "The group this sub-group draws from (ADR 020); null for a top-level group. Groups nest at most three levels deep (ADR 028): a parent may itself have a parent only when that one is top-level. A key must fit its own budget and every group above it (`LM-4001` names which). A sub-group bills to its top-level group's `account_ref` and is charged bandwidth at that group's rate. Team provider keys come from the project group for a group with a `project_ref`, else from the top-level group." }
+        project_ref: { type: [string, "null"], description: "The Lab project (ADR 028): set on a project group (a direct child of a top-level group with an `account_ref`, one live per project) and copied onto its pools; null otherwise. Canonical lowercase; never changes." }
         name: { type: string }
         budget_max: { type: [number, "null"], description: "USD; null when unlimited." }
         bandwidth_micro_usd_per_gb: { type: integer, minimum: 0, description: "Bandwidth charged against this group's budget, in micro-USD per 10^9 bytes (request plus response). 0 disables the charge. A group at or past its cap refuses every request with `LM-4001`, even one that costs nothing in tokens." }
@@ -772,10 +784,11 @@ components:
         name: { type: string, minLength: 1 }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: string, minLength: 1, maxLength: 128, description: "Forced to the header's account on a scoped call (any other value is 400 `LM-1001`); a UUID while [usage_events] is on. Not allowed with `parent_id`: a sub-group takes its parent's (400 `LM-1001`)." }
-        parent_id: { type: string, description: "Create a sub-group of this live top-level group (ADR 020). On a scoped call the parent must be the account's (another account's is 404 `LM-1003`); an unknown parent or a parent that is itself a sub-group is 400 `LM-1001`. Never changes after creation." }
+        parent_id: { type: string, description: "Create a sub-group of this live group (ADR 020). The parent must be top-level or a direct child of a top-level group (three levels at most, ADR 028), else 400 `LM-1001`. On a scoped call the parent must be the account's, and the project's under `X-Lumen-Project-Ref` (otherwise 404 `LM-1003`); an unknown parent is 400 `LM-1001`. Never changes after creation." }
+        project_ref: { type: string, minLength: 1, maxLength: 128, description: "Make this group the project group of a Lab project (ADR 028): requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project, no `/`. Stored lowercase when a UUID. Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
     GroupPatch:
       type: object
-      description: Absent fields are unchanged; `account_ref` accepts `null` to clear (flushes first while billing is on) and cannot change on a scoped call. Sub-group rules (ADR 020), each 400 `LM-1001`; `parent_id` cannot change, a sub-group cannot set `account_ref` or `bandwidth_micro_usd_per_gb` (they are its parent's); a group with live sub-groups cannot change `account_ref`.
+      description: Absent fields are unchanged; `account_ref` accepts `null` to clear (flushes first while billing is on) and cannot change on a scoped call. Sub-group rules (ADR 020), each 400 `LM-1001`; `parent_id` cannot change, a sub-group cannot set `account_ref` or `bandwidth_micro_usd_per_gb` (they are its parent's); a group with live sub-groups cannot change `account_ref`; `project_ref` never changes (ADR 028).
       properties:
         name: { type: string, minLength: 1 }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
@@ -1406,6 +1419,7 @@ paths:
   /admin/keys:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: List virtual keys
       operationId: listKeys
@@ -1444,6 +1458,7 @@ paths:
   /admin/keys/{id}:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/KeyId"
     patch:
       summary: Update a key
@@ -1472,6 +1487,7 @@ paths:
   /admin/keys/{id}/rotate:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/KeyId"
     post:
       summary: Rotate a key's secret
@@ -1486,6 +1502,7 @@ paths:
   /admin/keys/{id}/grant:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/KeyId"
     post:
       summary: Raise a key's budget cap
@@ -1504,6 +1521,7 @@ paths:
   /admin/groups:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: List budget groups
       operationId: listGroups
@@ -1518,6 +1536,10 @@ paths:
           in: query
           schema: { type: string }
           description: Only the sub-groups of this group (ADR 020).
+        - name: project_ref
+          in: query
+          schema: { type: string }
+          description: Only the groups of this project, its project group and pools (ADR 028); under `X-Lumen-Project-Ref` it narrows within the project, never widens it.
         - $ref: "#/components/parameters/PageLimit"
         - $ref: "#/components/parameters/PageCursor"
       responses:
@@ -1545,6 +1567,7 @@ paths:
   /admin/groups/{id}:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
     get:
       summary: One group with its live pool figures (what the Lab's lease sync reads)
@@ -1583,6 +1606,7 @@ paths:
   /admin/groups/{id}/grant:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
     post:
       summary: Top a group's shared budget up (the Lab's lease top-up)
@@ -1601,6 +1625,7 @@ paths:
   /admin/groups/{id}/byok:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
     get:
       summary: List the providers of the config with the group's team keys
@@ -1621,6 +1646,7 @@ paths:
   /admin/groups/{id}/byok/{provider}:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
       - { name: provider, in: path, required: true, schema: { type: string } }
     put:
@@ -1644,6 +1670,7 @@ paths:
   /admin/groups/{id}/byok/{provider}/keys:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
       - { name: provider, in: path, required: true, schema: { type: string } }
     post:
@@ -1670,6 +1697,7 @@ paths:
   /admin/groups/{id}/byok/{provider}/keys/{key_id}:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/GroupId"
       - { name: provider, in: path, required: true, schema: { type: string } }
       - { name: key_id, in: path, required: true, schema: { type: string } }
@@ -1685,6 +1713,7 @@ paths:
   /admin/usage:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: Aggregated usage from `usage_log` (best effort, not the bill)
       description: Unknown query parameters are 400 `LM-1001`.
@@ -1708,6 +1737,7 @@ paths:
   /admin/usage/export:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: Raw usage rows, paginated by id
       description: Unknown query parameters are 400 `LM-1001`.
@@ -1983,6 +2013,7 @@ paths:
   /admin/config/virtual_models:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: Virtual models in the current document
       description: "Without `X-Lumen-Account-Ref`, the platform document's (ADR 014); with it, that account's own (ADR 022), with that account's `hash`."
@@ -1996,6 +2027,7 @@ paths:
   /admin/config/virtual_models/{id}:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/VirtualModelId"
     get:
       summary: One virtual model
@@ -2043,6 +2075,7 @@ paths:
   /admin/config/virtual_models/{id}/plan:
     parameters:
       - $ref: "#/components/parameters/AccountRef"
+      - $ref: "#/components/parameters/ProjectRef"
       - $ref: "#/components/parameters/VirtualModelId"
     get:
       summary: The resolved routing tree of one virtual model

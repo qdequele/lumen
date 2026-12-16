@@ -6,6 +6,42 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Project groups** ([ADR 028](docs/adr/028-project-groups.md)): budget
+  groups nest three levels deep, so a Lab team's lease can hold one
+  **project group** per project (`project_ref`, set at creation on a direct
+  child of a top-level group with an `account_ref`, one per project, never
+  changed) with the project's **pools** under it. Pools inherit the
+  `account_ref` and the `project_ref`. A key in a pool is admitted against
+  its own budget, the pool, the project group and the lease; a refusal at
+  any level unwinds every reservation, and the middle level refuses with
+  `LM-4001` "budget exceeded for this key's project group". Settle, refunds
+  and bandwidth (at the lease's rate) reach every level. A pool whose
+  project group is missing, or a deeper chain, fails closed (`LM-5001`).
+  Admission of a key three levels deep costs about 40 ns (admit plus
+  settle) against 29 ns two levels deep, which is unchanged.
+- **`X-Lumen-Project-Ref`**: next to `X-Lumen-Account-Ref`, it scopes the
+  admin surface to one project (keys, groups, usage report and export,
+  team provider keys, virtual models). Another project's ids are the
+  unknown-id 404; a group created without `parent_id` lands under the
+  project group; the project group itself is read-only to its project
+  (`403 LM-4005` on its `PATCH`, `DELETE` and grant). Alone, or not a UUID,
+  it is `400 LM-1001`. `GET /admin/groups` takes `?project_ref=`.
+- A project's keys use the **team provider keys** of their project group,
+  never the lease's, and their project's **own virtual models**, never the
+  account-wide ones. Lab budget alerts cover project groups and pools.
+- `usage.recorded` events can name the project in a top-level `project_id`,
+  off until the Lab's events schema lists it (the vendored copy does not
+  yet).
+
+### Changed
+
+- **Migration 0023** adds `budget_groups.project_ref` and rebuilds
+  `account_virtual_models` with the primary key `(account_ref,
+  project_ref)`; existing documents become the account-wide ones
+  (`project_ref` empty). Forward-only, no operator step.
+
 ## [0.15.0] - 2026-12-12
 
 ### Added

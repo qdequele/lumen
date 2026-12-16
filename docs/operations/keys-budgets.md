@@ -226,13 +226,23 @@ bounded by its parent.
 
 The rules:
 
-- **One level deep.** The parent must be a live top-level group.
+- **Three levels at most** ([ADR 028](../adr/028-project-groups.md)). The
+  parent must be a live top-level group, or a live direct child of one; a
+  group under a sub-group of a sub-group is 400. A key three levels down
+  must fit its own budget and all three groups; a refusal by the middle one
+  says "budget exceeded for this key's project group".
+- **Projects.** A sub-group of a top-level group that has an `account_ref`
+  can carry a `project_ref`: it is then the project group of that project
+  (one per project), and its own sub-groups inherit the `project_ref`. A
+  project's keys use the project group's team provider keys, not the
+  top-level group's. See [Lab integration](lab-integration.md#projects).
 - **The parent never changes.** `parent_id` on a `PATCH` is 400. To move
   pools, create a new sub-group and move the keys.
-- **Billing is the parent's.** A sub-group takes the parent's `account_ref`
-  (it cannot set one), is charged bandwidth at the parent's rate (it cannot
-  set one either) and uses the parent's team provider keys (its own team
-  key routes are 404). A parent with live sub-groups cannot change its
+- **Billing is the top-level group's.** A sub-group takes its parent's
+  `account_ref` (it cannot set one), is charged bandwidth at the top-level
+  group's rate (it cannot set one either) and uses the top-level group's
+  team provider keys, or its project group's in a project (its own team key
+  routes are 404, except a project group's). A parent with live sub-groups cannot change its
   `account_ref`.
 - **Delete sub-groups first.** A parent with live sub-groups cannot be
   deleted.
