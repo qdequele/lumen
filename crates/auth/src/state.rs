@@ -1065,23 +1065,18 @@ impl Reservation {
         // configured; when it is, a crossing is a compare plus a non-blocking
         // `try_send` - never a network call and never a database write on the
         // request path.
+        //
+        // Lab alerts (ADR 015 amendment 2026-11-20) are the same compare on
+        // their own state, queued in memory for the next flush: every group
+        // with a parent (ADR 028), never the top-level lease, whose
+        // `with_lab` is a no-op. One walk of the chain serves both.
         self.entry
             .with_signals(|signals, state, subject| state.on_settle(signals, subject));
-        if let Some(group) = &self.group {
-            group.with_signals(|signals, state, subject| state.on_settle(signals, subject));
-            for ancestor in group.ancestors() {
-                ancestor.with_signals(|signals, state, subject| state.on_settle(signals, subject));
-            }
-        }
-        // Lab alerts (ADR 015 amendment 2026-11-20): the same compare on its
-        // own state, queued in memory for the next flush. Every group with a
-        // parent (ADR 028); never the top-level lease, whose `with_lab` is a
-        // no-op.
         self.entry.lab_on_settle();
         if let Some(group) = &self.group {
-            group.lab_on_settle();
-            for ancestor in group.ancestors() {
-                ancestor.lab_on_settle();
+            for level in std::iter::once(group).chain(group.ancestors()) {
+                level.with_signals(|signals, state, subject| state.on_settle(signals, subject));
+                level.lab_on_settle();
             }
         }
     }
