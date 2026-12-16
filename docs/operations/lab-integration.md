@@ -380,10 +380,10 @@ cost, in the Lab-owned v2 shape (`contracts/vendor/lab/lab-events.schema.json`):
   `key_id` and `window` that ADR 015 carried in `data` are gone.
 - **`project_id`** ([ADR 028](../adr/028-project-groups.md)): the
   `project_ref` of the key's group, at the top level of the envelope, for a
-  key in a project. Not sent yet: the vendored envelope forbids unknown
-  properties and does not list it. It turns on when a re-vendored schema
-  lists `project_id` (a test ties the switch to the vendored file).
-  `account_id` stays the lease's account.
+  key in a project group or one of its pools; omitted for any other key.
+  `account_id` stays the lease's account either way. The Lab's schema lists
+  it (the envelope needs `project_id` or `account_id`; LUMEN always sends
+  `account_id`), and a test fails if a re-vendored copy stops listing it.
 - The schema's `usageData` forbids additional properties, so nothing else
   is sent. The schema is the Lab's, vendored byte for byte and never edited
   here; the serializer is tested against the vendored copy. The CI job
@@ -401,10 +401,13 @@ amendment 2026-11-20). They follow the same Lab-owned schema.
 **Who is reported.** Only keys and groups of a Lab team: their top-level
 group (the lease, `lab-<account id>`) carries an `account_ref` that is a UUID.
 `account_id` is that account. The lease itself is never a budget subject: the
-Lab tracks the team's credits, and a `LM-4001` refusal by the lease (scope
+Lab tracks the team's balance, and a `LM-4001` refusal by the lease (scope
 `parent_group`) is not an alert. Project groups and pools ([ADR
 028](../adr/028-project-groups.md)) are budget subjects like any sub-group
-(scope `group`).
+(scope `group`). A budget alert about a project group, a pool, or a key in
+either also carries the project's UUID in a top-level `project_id`, next to
+`account_id`; `key.expiring` and `provider_key.status_changed` name the team
+only.
 
 | Type | When | `data` |
 |---|---|---|
@@ -643,9 +646,8 @@ LUMEN carries no Lab code. The Lab side of platform contract v2 is:
    users. For a call made inside a project, add `X-Lumen-Project-Ref`; create
    project groups and set their caps with the account scope only (see
    "Projects").
-6. To receive `project_id` on `usage.recorded`: add an optional top-level
-   `project_id` (a UUID string) to the envelope's `properties` in
-   `contracts/lab-events.schema.json`, then re-vendor it here. The gateway
-   sends nothing new until then.
+6. Accept a top-level `project_id` (a UUID) on `usage.recorded`,
+   `budget.threshold` and `budget.exhausted`: the gateway sends it for a key,
+   project group or pool of a project, always next to `account_id`.
 7. Run `SyncLumenLeasesJob` against `GET /admin/groups/{id}` and
    `PATCH /admin/groups/{id}` (or `grant`), see "The lease sync".

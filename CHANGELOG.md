@@ -33,9 +33,10 @@ All notable changes to LUMEN are documented here. The format is based on
   never the lease's, and their project's **own virtual models**, never the
   account-wide ones. A project's virtual models need its live project group
   (`404 LM-1003` otherwise) and are dropped with it. Lab budget alerts cover project groups and pools.
-- `usage.recorded` events can name the project in a top-level `project_id`,
-  off until the Lab's events schema lists it (the vendored copy does not
-  yet).
+- `usage.recorded`, `budget.threshold` and `budget.exhausted` events name
+  the project in a top-level `project_id` for a key, project group or pool
+  of a project; `account_id` stays the lease's account. The vendored Lab
+  events schema follows the Lab's, which lists `project_id`.
 
 ### Changed
 

@@ -143,16 +143,18 @@ usual `404 LM-1003`.
 
 Budget alerts (ADR 015 amendment 2026-11-20) are emitted for keys and for
 every group that has a parent: project groups and pools. The top-level lease
-still never emits one: the Lab tracks credits. A refusal at the project
-group raises its `budget.exhausted`.
+still never emits one: the Lab tracks the team's balance. A refusal at the
+project group raises its `budget.exhausted`. A budget alert about a project
+group, a pool, or a key in either names the project in a top-level
+`project_id`, next to the lease's `account_id`, as billing events do.
 
 ### 7. Billing events
 
 `account_id` stays the top-level group's `account_ref`. A key whose group
 carries a `project_ref` adds `project_id` to its `usage.recorded` event. The
-Lab-owned event schema forbids unknown properties, so the field is emitted
-only once the vendored schema declares it: a test fails when the two
-disagree, so re-vendoring the Lab's schema is what turns it on.
+Lab-owned event schema forbids unknown properties; it declares `project_id`
+(the envelope needs it or `account_id`), and a test fails if a re-vendored
+copy stops declaring it.
 `usage_log.group_id` keeps recording the key's own group.
 
 ## Invariants
@@ -175,8 +177,8 @@ disagree, so re-vendoring the Lab's schema is what turns it on.
   documents keep `project_ref = ''`.
 - One new message scope under the existing `LM-4001`; no new error code.
 - The Lab must send `X-Lumen-Project-Ref` on every project-scoped call, create
-  one project group per project, and add `project_id` to its event schema
-  before Lumen emits it.
+  one project group per project, and accept `project_id` in its event
+  schema (it does).
 
 ## Alternatives considered
 

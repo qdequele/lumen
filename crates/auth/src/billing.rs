@@ -17,14 +17,6 @@ pub const EVENT_TYPE: &str = "usage.recorded";
 /// key over the billed window (spec section 4.3).
 pub const OPERATION: &str = "gateway";
 
-/// Whether `usage.recorded` events name the key's project in a top-level
-/// `project_id` (ADR 028). Off while the vendored Lab schema does not list
-/// that property: its envelope forbids unknown ones, so the Lab would refuse
-/// every event. A test ties this switch to the vendored file, so
-/// re-vendoring a schema that lists `project_id` fails until it is turned
-/// on.
-pub const EMIT_PROJECT_ID: bool = false;
-
 /// The live billing policy: present only when `[usage_events]` is configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BillingPolicy {
@@ -96,8 +88,9 @@ pub struct UsageEvent {
     pub api_key_id: Option<String>,
     /// Always [`PRODUCT`].
     pub product: &'static str,
-    /// The Lab project of the key's group (ADR 028); omitted outside a
-    /// project and while [`EMIT_PROJECT_ID`] is off.
+    /// The Lab project of the key's group (ADR 028): set for a key in a
+    /// project group or one of its pools, omitted outside a project.
+    /// `account_id` stays the lease's account either way.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// LUMEN-specific payload.
@@ -125,11 +118,6 @@ impl UsageEvent {
     /// stored with the event, so retries reuse it.
     #[must_use]
     pub fn from_delta(id: String, delta: &UsageDelta) -> Self {
-        Self::build(id, delta, EMIT_PROJECT_ID)
-    }
-
-    /// [`from_delta`](Self::from_delta) with the `project_id` switch given.
-    fn build(id: String, delta: &UsageDelta, emit_project_id: bool) -> Self {
         Self {
             id,
             kind: EVENT_TYPE,
@@ -137,7 +125,7 @@ impl UsageEvent {
             account_id: delta.account_ref.clone(),
             api_key_id: delta.external_ref.clone(),
             product: PRODUCT,
-            project_id: delta.project_ref.clone().filter(|_| emit_project_id),
+            project_id: delta.project_ref.clone(),
             data: UsageEventData {
                 operation: OPERATION,
                 units: delta.units,
@@ -399,18 +387,18 @@ mod tests {
     }
 
     #[test]
-    fn project_id_is_emitted_exactly_when_the_vendored_schema_lists_it() {
-        // ADR 028: the Lab owns the envelope. Re-vendoring a schema that
-        // lists `project_id` makes this fail until the switch is turned on.
+    fn the_vendored_schema_takes_a_project_id() {
+        // ADR 028: the Lab owns the envelope, which forbids unknown
+        // properties. Re-vendoring a schema without `project_id` fails here.
         let listed = vendored_schema()["properties"]
             .as_object()
             .unwrap()
             .contains_key("project_id");
-        assert_eq!(listed, EMIT_PROJECT_ID);
+        assert!(listed, "the Lab would refuse every project key event");
     }
 
     #[test]
-    fn a_project_key_event_validates_and_names_the_project_when_on() {
+    fn a_project_key_event_validates_and_names_the_project() {
         let mut d = delta();
         d.project_ref = Some(PROJECT.to_owned());
         let schema = vendored_schema();
@@ -418,19 +406,19 @@ mod tests {
             .should_validate_formats(true)
             .build(&schema)
             .unwrap();
-        // What the gateway sends today validates against the Lab's schema.
         let v = serde_json::to_value(UsageEvent::from_delta(uuid_v7(5), &d)).unwrap();
         let errors: Vec<String> = validator.iter_errors(&v).map(|e| e.to_string()).collect();
         assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(v.get("project_id").is_some(), EMIT_PROJECT_ID);
-
-        // Switched on: a top-level `project_id`, the account unchanged.
-        let on = serde_json::to_value(UsageEvent::build(uuid_v7(5), &d, true)).unwrap();
-        assert_eq!(on["project_id"], PROJECT);
-        assert_eq!(on["account_id"], d.account_ref);
-        assert!(on["data"].get("project_id").is_none());
+        // A top-level `project_id`, the account unchanged (the lease's).
+        assert_eq!(v["project_id"], PROJECT);
+        assert_eq!(v["account_id"], d.account_ref);
+        assert!(v["data"].get("project_id").is_none());
         // A key outside any project never carries it.
-        let off = serde_json::to_value(UsageEvent::build(uuid_v7(5), &delta(), true)).unwrap();
+        let off = serde_json::to_value(UsageEvent::from_delta(uuid_v7(5), &delta())).unwrap();
         assert!(off.get("project_id").is_none());
+        // The schema checks it: a project id must be a UUID.
+        let mut bad = v;
+        bad["project_id"] = serde_json::json!("web");
+        assert!(validator.iter_errors(&bad).next().is_some());
     }
 }

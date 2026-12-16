@@ -383,3 +383,72 @@ async fn a_persisted_exhaustion_is_not_reported_again_after_a_restart() {
     assert!(entry.admit(NOW, 1, 10).is_err());
     assert_eq!(taken(&restarted), []);
 }
+
+#[test]
+fn project_budget_alerts_name_the_project_and_the_team() {
+    const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+    let project_group = GroupRecord {
+        project_ref: Some(PROJECT.to_owned()),
+        ..group("project", Some(2.0), Some("lease"))
+    };
+    let pool = |cap: f64| GroupRecord {
+        project_ref: Some(PROJECT.to_owned()),
+        ..group("pool", Some(cap), Some("project"))
+    };
+    let state = AuthState::load(
+        vec![
+            group("lease", Some(1_000.0), None),
+            project_group,
+            pool(1.0),
+        ],
+        vec![(hash_key("sk"), key("pool", Some(1.5), 0.0))],
+    );
+    lab_mode(&state, &[]);
+
+    // 0.9: the key at 60 %, the pool at 90 %, the project group at 45 %.
+    spend(&state, 0.9);
+    let mut alerts = taken(&state);
+    // 0.2 more, the pool raised: the project group passes 50 %.
+    state.apply_group(&pool(100.0));
+    spend(&state, 0.2);
+    alerts.extend(taken(&state));
+
+    let mut subjects: Vec<(String, Option<u8>)> = alerts
+        .iter()
+        .map(|a| match &a.data {
+            AlertData::Budget(b) => (b.subject_id.clone(), b.threshold),
+            other => panic!("not a budget alert: {other:?}"),
+        })
+        .collect();
+    subjects.sort();
+    assert_eq!(
+        subjects,
+        [
+            ("k".to_owned(), Some(50)),
+            ("pool".to_owned(), Some(50)),
+            ("pool".to_owned(), Some(80)),
+            ("project".to_owned(), Some(50)),
+        ]
+    );
+    for alert in &alerts {
+        assert_eq!(alert.team.project_id.as_deref(), Some(PROJECT));
+        let body: serde_json::Value = serde_json::from_str(&alert.body().unwrap()).unwrap();
+        assert_eq!(body["project_id"], PROJECT);
+        assert_eq!(body["account_id"], ACCOUNT, "the lease's account");
+    }
+}
+
+#[test]
+fn a_team_level_budget_alert_names_no_project() {
+    let state = AuthState::load(
+        vec![group("lease", Some(1_000.0), None)],
+        vec![(hash_key("sk"), key("lease", Some(10.0), 0.0))],
+    );
+    lab_mode(&state, &[]);
+    spend(&state, 6.0);
+    let alerts = taken(&state);
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].team.project_id, None);
+    let body: serde_json::Value = serde_json::from_str(&alerts[0].body().unwrap()).unwrap();
+    assert!(body.get("project_id").is_none());
+}

@@ -285,13 +285,15 @@ impl GroupEntry {
         f(alerts, &self.lab_state, &subject);
     }
 
-    /// The Lab team of a sub-group: its top-level lease's account.
+    /// The Lab team of a sub-group: its top-level lease's account, and its
+    /// project when it is a project group or one of its pools (ADR 028).
     fn lab_team(&self) -> Option<Team> {
         let root = self.ancestors().last()?;
         let account = root.account_ref.load();
         Some(Team {
             account_id: lab_account(account.as_deref().map(String::as_str))?,
             api_key_id: None,
+            project_id: self.project_ref.clone(),
         })
     }
 
@@ -756,12 +758,15 @@ impl KeyEntry {
     }
 
     /// The Lab team of this key: the account of its group's top-level group
-    /// (the lease), when that is a Lab account.
+    /// (the lease), when that is a Lab account, and the project of its group
+    /// when the key is in a project group or one of its pools (ADR 028).
     fn lab_team(&self) -> Option<Team> {
-        let account = self.account_ref()?;
+        let group = self.group.load_full()?;
+        let account = group.billing_root().account_ref.load_full()?;
         Some(Team {
             account_id: lab_account(Some(account.as_str()))?,
             api_key_id: self.external_ref.load_full().map(|r| r.as_str().to_owned()),
+            project_id: group.project_ref.clone(),
         })
     }
 

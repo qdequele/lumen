@@ -6,7 +6,9 @@
 //! `provider_key.status_changed`. Only subjects that belong to a Lab team are
 //! reported: a key or group whose top-level group (the team's lease,
 //! `lab-<account id>`) carries a UUID `account_ref`. The lease itself is never
-//! a budget subject: the Lab tracks credits.
+//! a budget subject: the Lab tracks the team's balance. An alert about a
+//! project group or one of its pools, or a key in one (ADR 028), also names
+//! the project in a top-level `project_id`.
 //!
 //! Detection happens where the decision is made, in memory: budget alerts on
 //! the settle and the refusal (the same edge-trigger state machine as the
@@ -169,6 +171,9 @@ pub struct Team {
     pub account_id: String,
     /// The Lab key id (`external_ref`) of a key subject, if any.
     pub api_key_id: Option<String>,
+    /// The Lab project (`project_ref`, ADR 028) of a subject in a project
+    /// group or one of its pools; `None` for a team-level subject.
+    pub project_id: Option<String>,
 }
 
 /// One detected alert, waiting for the next flush.
@@ -198,6 +203,8 @@ struct Envelope<'a> {
     account_id: &'a str,
     api_key_id: Option<&'a str>,
     product: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<&'a str>,
     data: &'a AlertData,
 }
 
@@ -303,6 +310,7 @@ impl LabAlert {
             team: Team {
                 account_id,
                 api_key_id: None,
+                project_id: None,
             },
             data: AlertData::ProviderKey(data),
             state: None,
@@ -321,6 +329,7 @@ impl LabAlert {
             account_id: &self.team.account_id,
             api_key_id: self.team.api_key_id.as_deref(),
             product: PRODUCT,
+            project_id: self.team.project_id.as_deref(),
             data: &self.data,
         })
     }
@@ -446,10 +455,20 @@ mod tests {
             .unwrap()
     }
 
+    const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+
     fn team(api_key_id: Option<&str>) -> Team {
         Team {
             account_id: ACCOUNT.to_owned(),
             api_key_id: api_key_id.map(str::to_owned),
+            project_id: None,
+        }
+    }
+
+    fn project_team(api_key_id: Option<&str>) -> Team {
+        Team {
+            project_id: Some(PROJECT.to_owned()),
+            ..team(api_key_id)
         }
     }
 
@@ -484,6 +503,19 @@ mod tests {
             ),
             LabAlert::budget_exhausted(
                 team(None),
+                &subject(EventScope::Group),
+                state(EventScope::Group),
+                1_000,
+            ),
+            LabAlert::budget_threshold(
+                project_team(Some("lab-key-1")),
+                &subject(EventScope::Key),
+                50,
+                state(EventScope::Key),
+                1_000,
+            ),
+            LabAlert::budget_exhausted(
+                project_team(None),
                 &subject(EventScope::Group),
                 state(EventScope::Group),
                 1_000,
@@ -560,9 +592,29 @@ mod tests {
         assert!(validator.iter_errors(&extra).next().is_some());
 
         let mut bad_reason: serde_json::Value =
-            serde_json::from_str(&alerts[4].body().unwrap()).unwrap();
+            serde_json::from_str(&alerts[6].body().unwrap()).unwrap();
         bad_reason["data"]["reason"] = serde_json::json!("Provider Auth");
         assert!(validator.iter_errors(&bad_reason).next().is_some());
+    }
+
+    #[test]
+    fn a_project_subject_names_its_project_and_its_team() {
+        let validator = validator();
+        let alerts = samples();
+        for alert in &alerts[2..4] {
+            let v: serde_json::Value = serde_json::from_str(&alert.body().unwrap()).unwrap();
+            assert_eq!(v["project_id"], PROJECT);
+            assert_eq!(v["account_id"], ACCOUNT, "the lease's account, always");
+            assert!(v["data"].get("project_id").is_none());
+        }
+        // A team-level subject never carries one.
+        let team_level: serde_json::Value =
+            serde_json::from_str(&alerts[0].body().unwrap()).unwrap();
+        assert!(team_level.get("project_id").is_none());
+        // The schema checks it: a project id must be a UUID.
+        let mut bad: serde_json::Value = serde_json::from_str(&alerts[2].body().unwrap()).unwrap();
+        bad["project_id"] = serde_json::json!("web");
+        assert!(validator.iter_errors(&bad).next().is_some());
     }
 
     #[test]
