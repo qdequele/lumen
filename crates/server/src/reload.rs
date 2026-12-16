@@ -1201,6 +1201,7 @@ mod tests {
                 budget_max: None,
                 account_ref: None,
                 parent_id: None,
+                project_ref: None,
             })
             .await
             .expect("group");

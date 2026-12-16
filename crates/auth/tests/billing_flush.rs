@@ -21,6 +21,7 @@ fn group(account_ref: Option<&str>) -> GroupRecord {
         account_ref: account_ref.map(str::to_owned),
         bandwidth_micro_usd_per_gb: 0,
         parent_id: None,
+        project_ref: None,
     }
 }
 

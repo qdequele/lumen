@@ -28,6 +28,7 @@ fn group(id: &str, budget_max: Option<f64>, parent: Option<&str>) -> GroupRecord
         account_ref: Some(ACCOUNT.to_owned()),
         bandwidth_micro_usd_per_gb: 0,
         parent_id: parent.map(str::to_owned),
+        project_ref: None,
     }
 }
 

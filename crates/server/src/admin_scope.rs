@@ -254,6 +254,7 @@ mod tests {
             account_ref: account_ref.map(str::to_owned),
             bandwidth_micro_usd_per_gb: 0,
             parent_id: None,
+            project_ref: None,
         };
         let scoped = AccountScope(Some(A.to_owned()));
         assert!(scoped.allows_group(&group(Some(A))));

@@ -761,6 +761,7 @@ async fn create_live_group(h: &Harness, budget_max: Option<f64>) -> String {
             budget_max,
             account_ref: None,
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("create group");

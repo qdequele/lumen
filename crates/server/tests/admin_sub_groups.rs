@@ -171,13 +171,24 @@ async fn sub_group_rules_are_400() {
     )
     .await;
     let sub_id = sub["id"].as_str().unwrap().to_owned();
+    // A third level is allowed (ADR 028), a fourth is not.
+    let (status, pool) = call(
+        &base,
+        Method::POST,
+        "/admin/groups",
+        None,
+        Some(json!({"name": "pool", "parent_id": sub_id})),
+    )
+    .await;
+    assert_eq!(status, 201, "{pool}");
+    let pool_id = pool["id"].as_str().unwrap().to_owned();
 
     let cases = [
-        // One level deep.
+        // Three levels deep at most.
         (
             Method::POST,
             "/admin/groups".to_owned(),
-            json!({"name": "deep", "parent_id": sub_id}),
+            json!({"name": "deep", "parent_id": pool_id}),
         ),
         // The account is the parent's.
         (
@@ -226,15 +237,17 @@ async fn sub_group_rules_are_400() {
     .await;
     assert_eq!(status, 400, "{answer}");
     assert!(message(&answer).contains("sub-group"), "{answer}");
-    let (status, _) = call(
-        &base,
-        Method::DELETE,
-        &format!("/admin/groups/{sub_id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, 204);
+    for id in [&pool_id, &sub_id] {
+        let (status, _) = call(
+            &base,
+            Method::DELETE,
+            &format!("/admin/groups/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, 204);
+    }
     let (status, _) = call(
         &base,
         Method::DELETE,

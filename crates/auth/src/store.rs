@@ -144,6 +144,11 @@ pub struct GroupRecord {
     /// `account_ref` is its parent's, and its bandwidth is charged at the
     /// parent's rate.
     pub parent_id: Option<String>,
+    /// The control-plane project this group belongs to (ADR 028): set on a
+    /// project group (a direct child of a top-level group with an
+    /// `account_ref`) and copied onto its pools. `None` outside a project.
+    /// Set at creation and never changed.
+    pub project_ref: Option<String>,
 }
 
 impl GroupRecord {
@@ -164,8 +169,13 @@ pub struct NewGroup {
     /// Opaque control-plane account reference (ADR 015). Refused on a
     /// sub-group, which takes its parent's.
     pub account_ref: Option<String>,
-    /// Create a sub-group of this top-level group (ADR 020).
+    /// Create a sub-group of this group (ADR 020, ADR 028): a top-level
+    /// group, or a group whose own parent is top-level.
     pub parent_id: Option<String>,
+    /// Make this a project group (ADR 028): only on a direct child of a
+    /// top-level group that has an `account_ref`. A pool inherits its
+    /// project group's, and refuses one of its own.
+    pub project_ref: Option<String>,
 }
 
 /// A partial group update: `None` fields are left unchanged.
@@ -186,6 +196,10 @@ pub struct GroupPatch {
     #[allow(clippy::option_option)]
     #[serde(default, deserialize_with = "double_option")]
     pub parent_id: Option<Option<String>>,
+    /// Read only to refuse it: a group's project never changes (ADR 028).
+    #[allow(clippy::option_option)]
+    #[serde(default, deserialize_with = "double_option")]
+    pub project_ref: Option<Option<String>>,
 }
 
 /// The outcome of a [`KeyStore::delete_group`] call. A group with live
@@ -210,6 +224,8 @@ pub enum DeleteGroupOutcome {
 pub struct AccountModelsRow {
     /// The account (canonical lowercase UUID).
     pub account_ref: String,
+    /// The project (ADR 028); empty for the account-wide document.
+    pub project_ref: String,
     /// The JSON array of virtual-model objects.
     pub document: String,
     /// BLAKE3 hex of `document`: the account's `If-Match` version.
@@ -218,10 +234,33 @@ pub struct AccountModelsRow {
     pub generation: i64,
 }
 
+impl AccountModelsRow {
+    /// The key of this document's compiled table in memory:
+    /// [`virtual_models_scope`].
+    #[must_use]
+    pub fn scope_key(&self) -> String {
+        virtual_models_scope(&self.account_ref, &self.project_ref)
+    }
+}
+
+/// The in-memory key of the virtual models of `account` (ADR 022), or of
+/// one of its projects (ADR 028): the account alone for the account-wide
+/// document (`project` empty), else `<account>/<project>`. A `project_ref`
+/// never contains `/`, so two scopes never share a key.
+#[must_use]
+pub fn virtual_models_scope(account: &str, project: &str) -> String {
+    if project.is_empty() {
+        account.to_owned()
+    } else {
+        format!("{account}/{project}")
+    }
+}
+
 impl std::fmt::Debug for AccountModelsRow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AccountModelsRow")
             .field("account_ref", &self.account_ref)
+            .field("project_ref", &self.project_ref)
             .field("hash", &self.hash)
             .field("generation", &self.generation)
             .finish_non_exhaustive()
@@ -358,6 +397,22 @@ fn validate_limits(
     Ok(())
 }
 
+/// Longest accepted `project_ref`, in characters (the `account_ref` bound
+/// of the admin API).
+pub const MAX_PROJECT_REF_LEN: usize = 128;
+
+/// A `project_ref` is 1 to [`MAX_PROJECT_REF_LEN`] characters with no
+/// slash: the in-memory virtual-model scope is `<account>/<project>`.
+fn validate_project_ref(project: &str) -> Result<(), String> {
+    let chars = project.chars().count();
+    if chars == 0 || chars > MAX_PROJECT_REF_LEN || project.contains('/') {
+        return Err(format!(
+            "`project_ref` must be 1 to {MAX_PROJECT_REF_LEN} characters, without '/'"
+        ));
+    }
+    Ok(())
+}
+
 /// A label must carry at least one non-whitespace character.
 fn validate_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
@@ -413,6 +468,16 @@ impl NewGroup {
                 "`account_ref` cannot be set on a sub-group: it is the parent's".to_owned(),
             );
         }
+        if self.project_ref.is_some() && self.parent_id.is_none() {
+            return Err(
+                "`project_ref` needs `parent_id`: a project group is a direct child of a \
+                 top-level group"
+                    .to_owned(),
+            );
+        }
+        if let Some(project) = &self.project_ref {
+            validate_project_ref(project)?;
+        }
         validate_limits(self.budget_max, None, None, None)
     }
 }
@@ -431,6 +496,9 @@ impl GroupPatch {
         }
         if self.parent_id.is_some() {
             return Err("`parent_id` cannot change after a group is created".to_owned());
+        }
+        if self.project_ref.is_some() {
+            return Err("`project_ref` cannot change after a group is created".to_owned());
         }
         validate_limits(self.budget_max, None, None, None)
     }
@@ -518,6 +586,9 @@ pub struct UsageFilter {
     /// Only rows of groups with this `account_ref` (platform contract v2
     /// section 8.3); rows with no group never match.
     pub account_ref: Option<String>,
+    /// Only rows of groups with this `project_ref` (ADR 028); rows with no
+    /// group never match.
+    pub project_ref: Option<String>,
     /// Window start, unix seconds (inclusive).
     pub since: i64,
     /// Window end, unix seconds (inclusive).
@@ -771,7 +842,7 @@ macro_rules! key_columns {
 macro_rules! group_columns {
     () => {
         "id, name, budget_max, budget_spent, created_at, deleted_at, account_ref, \
-         bandwidth_micro_usd_per_gb, parent_id"
+         bandwidth_micro_usd_per_gb, parent_id, project_ref"
     };
 }
 
@@ -789,13 +860,16 @@ pub struct KeyListFilter {
     /// tombstoned group still counts, so the tombstones of its keys stay
     /// visible to their account.
     pub scope_account_ref: Option<String>,
+    /// Only keys whose group belongs to this project (the admin project
+    /// scope, ADR 028). Applied on top of `scope_account_ref`.
+    pub scope_project_ref: Option<String>,
 }
 
 impl KeyListFilter {
     /// The query for this filter. Values are never part of the text: each
     /// `Some` field contributes one `?`, bound by
-    /// [`KeyStore::list_keys_filtered`] in field order (`external_ref`, then
-    /// `scope_account_ref`). Public so a test can check the plan of the SQL
+    /// [`KeyStore::list_keys_filtered`] in field order (`external_ref`,
+    /// `scope_account_ref`, then `scope_project_ref`). Public so a test can check the plan of the SQL
     /// that actually runs.
     #[must_use]
     pub fn sql(&self) -> String {
@@ -822,6 +896,9 @@ impl KeyListFilter {
         if self.scope_account_ref.is_some() {
             conditions.push("group_id IN (SELECT id FROM budget_groups WHERE account_ref = ?)");
         }
+        if self.scope_project_ref.is_some() {
+            conditions.push("group_id IN (SELECT id FROM budget_groups WHERE project_ref = ?)");
+        }
         conditions
     }
 }
@@ -839,11 +916,33 @@ pub struct GroupListFilter {
     /// Only groups of this account (the admin account scope). Applied on top
     /// of `account_ref`: asking for another account narrows to nothing.
     pub scope_account_ref: Option<String>,
+    /// Only groups of this project (ADR 028), as a query filter.
+    pub project_ref: Option<String>,
+    /// Only groups of this project (the admin project scope, ADR 028).
+    /// Applied on top of `project_ref`, like `scope_account_ref`.
+    pub scope_project_ref: Option<String>,
 }
 
 impl GroupListFilter {
+    /// The values bound to [`sql`](Self::sql)'s placeholders, in order:
+    /// `account_ref`, `parent_id`, `scope_account_ref`, `project_ref`,
+    /// `scope_project_ref` (the `Some` ones only).
+    fn bound(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.account_ref,
+            &self.parent_id,
+            &self.scope_account_ref,
+            &self.project_ref,
+            &self.scope_project_ref,
+        ]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+    }
+
     /// The query for this filter; see [`KeyListFilter::sql`]. Bind order:
-    /// `account_ref`, `parent_id`, `scope_account_ref`.
+    /// `account_ref`, `parent_id`, `scope_account_ref`, `project_ref`,
+    /// `scope_project_ref`.
     #[must_use]
     pub fn sql(&self) -> String {
         list_sql(group_columns!(), "budget_groups", &self.conditions())
@@ -868,6 +967,12 @@ impl GroupListFilter {
         }
         if self.scope_account_ref.is_some() {
             conditions.push("account_ref = ?");
+        }
+        if self.project_ref.is_some() {
+            conditions.push("project_ref = ?");
+        }
+        if self.scope_project_ref.is_some() {
+            conditions.push("project_ref = ?");
         }
         conditions
     }
@@ -1134,9 +1239,13 @@ impl KeyStore {
     ) -> Result<Vec<VirtualKeyRecord>, AuthError> {
         // Built from fixed fragments only; every value is bound below.
         let mut query = sqlx::query_as::<_, VirtualKeyRecord>(sqlx::AssertSqlSafe(filter.sql()));
-        for value in [&filter.external_ref, &filter.scope_account_ref]
-            .into_iter()
-            .flatten()
+        for value in [
+            &filter.external_ref,
+            &filter.scope_account_ref,
+            &filter.scope_project_ref,
+        ]
+        .into_iter()
+        .flatten()
         {
             query = query.bind(value.as_str());
         }
@@ -1158,9 +1267,13 @@ impl KeyStore {
         // Built from fixed fragments only; every value is bound below.
         let sql = filter.page_sql(page.after.is_some());
         let mut query = sqlx::query_as::<_, VirtualKeyRecord>(sqlx::AssertSqlSafe(sql));
-        for value in [&filter.external_ref, &filter.scope_account_ref]
-            .into_iter()
-            .flatten()
+        for value in [
+            &filter.external_ref,
+            &filter.scope_account_ref,
+            &filter.scope_project_ref,
+        ]
+        .into_iter()
+        .flatten()
         {
             query = query.bind(value.as_str());
         }
@@ -1658,36 +1771,81 @@ impl KeyStore {
     /// Create a budget group. Groups have no secret: the record is the whole
     /// story.
     ///
-    /// With `parent_id` the group is a sub-group (ADR 020): the parent must
-    /// be a live top-level group ([`AuthError::UnknownGroup`] otherwise, or
-    /// [`AuthError::SubGroupRule`] when it is itself a sub-group), and the
-    /// sub-group takes the parent's `account_ref`. The parent is read and
-    /// the row written in one IMMEDIATE transaction: the read cannot race a
-    /// concurrent delete of the parent, and the write lock is taken up front
-    /// (see [`insert_config_version`](Self::insert_config_version) for why a
+    /// With `parent_id` the group is a sub-group (ADR 020, ADR 028). The
+    /// parent must be live ([`AuthError::UnknownGroup`] otherwise) and either
+    /// top-level or the child of a top-level group: chains are at most three
+    /// groups deep ([`AuthError::SubGroupRule`]). The sub-group copies the
+    /// parent's `account_ref` and `project_ref`.
+    ///
+    /// With `project_ref` it is a project group (ADR 028): the parent must be
+    /// a top-level group with an `account_ref`, and the account has no other
+    /// live project group for that project ([`AuthError::SubGroupRule`]).
+    ///
+    /// The parent is read and the row written in one IMMEDIATE transaction:
+    /// the read cannot race a concurrent delete of the parent, and the write
+    /// lock is taken up front (see
+    /// [`insert_config_version`](Self::insert_config_version) for why a
     /// deferred read-then-write fails under the flushers).
     pub async fn create_group(&self, params: NewGroup) -> Result<GroupRecord, AuthError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let account_ref = match params.parent_id.as_deref() {
-            None => params
-                .account_ref
-                .map(crate::billing::canonical_account_ref),
+        let (account_ref, project_ref) = match params.parent_id.as_deref() {
+            None => (
+                params
+                    .account_ref
+                    .map(crate::billing::canonical_account_ref),
+                None,
+            ),
             Some(parent_id) => {
-                let parent = sqlx::query_as::<_, GroupRecord>(concat!(
-                    "SELECT ",
-                    group_columns!(),
-                    " FROM budget_groups WHERE id = ? AND deleted_at IS NULL"
-                ))
-                .bind(parent_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| AuthError::UnknownGroup(parent_id.to_owned()))?;
-                if parent.is_sub_group() {
-                    return Err(AuthError::SubGroupRule(format!(
-                        "group '{parent_id}' is a sub-group: sub-groups nest one level deep"
-                    )));
+                let parent = Self::live_group(&mut tx, parent_id)
+                    .await?
+                    .ok_or_else(|| AuthError::UnknownGroup(parent_id.to_owned()))?;
+                if let Some(grandparent_id) = parent.parent_id.as_deref() {
+                    let grandparent_has_parent: Option<Option<String>> =
+                        sqlx::query_scalar("SELECT parent_id FROM budget_groups WHERE id = ?")
+                            .bind(grandparent_id)
+                            .fetch_optional(&mut *tx)
+                            .await?;
+                    if grandparent_has_parent.flatten().is_some() {
+                        return Err(AuthError::SubGroupRule(format!(
+                            "group '{parent_id}' is already two levels deep: groups nest at \
+                             most three levels (a top-level group, a sub-group, a pool)"
+                        )));
+                    }
                 }
-                parent.account_ref
+                match params.project_ref {
+                    None => (parent.account_ref, parent.project_ref),
+                    Some(project) => {
+                        let project = crate::billing::canonical_account_ref(project);
+                        if parent.is_sub_group() {
+                            return Err(AuthError::SubGroupRule(format!(
+                                "`project_ref` is only allowed on a direct child of a top-level \
+                                 group; group '{parent_id}' is a sub-group (its pools inherit \
+                                 its project)"
+                            )));
+                        }
+                        let Some(account) = parent.account_ref else {
+                            return Err(AuthError::SubGroupRule(format!(
+                                "a project group needs a parent with an `account_ref`; group \
+                                 '{parent_id}' has none"
+                            )));
+                        };
+                        let taken = sqlx::query(
+                            "SELECT 1 FROM budget_groups \
+                             WHERE parent_id = ? AND project_ref = ? AND deleted_at IS NULL",
+                        )
+                        .bind(parent_id)
+                        .bind(&project)
+                        .fetch_optional(&mut *tx)
+                        .await?
+                        .is_some();
+                        if taken {
+                            return Err(AuthError::SubGroupRule(format!(
+                                "project '{project}' already has a live project group"
+                            )));
+                        }
+                        (Some(account), Some(project))
+                    }
+                }
             }
         };
         let record = GroupRecord {
@@ -1700,11 +1858,13 @@ impl KeyStore {
             account_ref,
             bandwidth_micro_usd_per_gb: 0,
             parent_id: params.parent_id,
+            project_ref,
         };
         sqlx::query(
             "INSERT INTO budget_groups \
-               (id, name, budget_max, budget_spent, created_at, account_ref, parent_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+               (id, name, budget_max, budget_spent, created_at, account_ref, parent_id, \
+                project_ref) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&record.id)
         .bind(&record.name)
@@ -1713,10 +1873,71 @@ impl KeyStore {
         .bind(record.created_at)
         .bind(&record.account_ref)
         .bind(&record.parent_id)
+        .bind(&record.project_ref)
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
         Ok(record)
+    }
+
+    /// One live group, read on `conn`.
+    async fn live_group(
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<GroupRecord>, AuthError> {
+        Ok(sqlx::query_as::<_, GroupRecord>(concat!(
+            "SELECT ",
+            group_columns!(),
+            " FROM budget_groups WHERE id = ? AND deleted_at IS NULL"
+        ))
+        .bind(id)
+        .fetch_optional(conn)
+        .await?)
+    }
+
+    /// The live project group of `project` in `account` (ADR 028): the
+    /// group with that `project_ref` whose parent is top-level. `None` when
+    /// the project has none.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Db`] if the query fails.
+    pub async fn find_project_group(
+        &self,
+        account: &str,
+        project: &str,
+    ) -> Result<Option<GroupRecord>, AuthError> {
+        Ok(sqlx::query_as::<_, GroupRecord>(
+            "SELECT g.id, g.name, g.budget_max, g.budget_spent, g.created_at, g.deleted_at, \
+                    g.account_ref, g.bandwidth_micro_usd_per_gb, g.parent_id, g.project_ref \
+             FROM budget_groups g JOIN budget_groups p ON p.id = g.parent_id \
+             WHERE g.account_ref = ? AND g.project_ref = ? AND g.deleted_at IS NULL \
+               AND p.parent_id IS NULL \
+             ORDER BY g.created_at, g.id LIMIT 1",
+        )
+        .bind(account)
+        .bind(project)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Whether `group` is a project group (ADR 028): it carries a
+    /// `project_ref` and its parent is top-level. A pool carries its
+    /// project's `project_ref` too, but its parent is the project group.
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Db`] if the query fails.
+    pub async fn is_project_group(&self, group: &GroupRecord) -> Result<bool, AuthError> {
+        let (Some(_), Some(parent_id)) = (&group.project_ref, &group.parent_id) else {
+            return Ok(false);
+        };
+        let parent_of_parent: Option<Option<String>> =
+            sqlx::query_scalar("SELECT parent_id FROM budget_groups WHERE id = ?")
+                .bind(parent_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(matches!(parent_of_parent, Some(None)))
     }
 
     /// How many live sub-groups `id` has (ADR 020).
@@ -1807,15 +2028,8 @@ impl KeyStore {
     ) -> Result<Vec<GroupRecord>, AuthError> {
         // Built from fixed fragments only; every value is bound below.
         let mut query = sqlx::query_as::<_, GroupRecord>(sqlx::AssertSqlSafe(filter.sql()));
-        for value in [
-            &filter.account_ref,
-            &filter.parent_id,
-            &filter.scope_account_ref,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            query = query.bind(value.as_str());
+        for value in filter.bound() {
+            query = query.bind(value);
         }
         Ok(query.fetch_all(&self.pool).await?)
     }
@@ -1834,15 +2048,8 @@ impl KeyStore {
         // Built from fixed fragments only; every value is bound below.
         let sql = filter.page_sql(page.after.is_some());
         let mut query = sqlx::query_as::<_, GroupRecord>(sqlx::AssertSqlSafe(sql));
-        for value in [
-            &filter.account_ref,
-            &filter.parent_id,
-            &filter.scope_account_ref,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            query = query.bind(value.as_str());
+        for value in filter.bound() {
+            query = query.bind(value);
         }
         if let Some(after) = &page.after {
             query = query.bind(after.created_at).bind(after.id.as_str());
@@ -2205,6 +2412,9 @@ impl KeyStore {
         if filter.account_ref.is_some() {
             sql.push_str(" AND group_id IN (SELECT id FROM budget_groups WHERE account_ref = ?)");
         }
+        if filter.project_ref.is_some() {
+            sql.push_str(" AND group_id IN (SELECT id FROM budget_groups WHERE project_ref = ?)");
+        }
         sql.push_str(" GROUP BY grp ORDER BY cost DESC, grp ASC LIMIT ?");
 
         // AssertSqlSafe: audited above - only fixed fragments (the capability
@@ -2226,9 +2436,13 @@ impl KeyStore {
         for value in capability_values {
             query = query.bind(value);
         }
-        // Same order as the clauses above: the account filter comes last.
+        // Same order as the clauses above: the account and project filters
+        // come last.
         if let Some(account) = &filter.account_ref {
             query = query.bind(account);
+        }
+        if let Some(project) = &filter.project_ref {
+            query = query.bind(project);
         }
         let rows = query.bind(filter.limit).fetch_all(&self.pool).await?;
 
@@ -2279,6 +2493,7 @@ impl KeyStore {
         cursor: Option<i64>,
         limit: i64,
         account_ref: Option<&str>,
+        project_ref: Option<&str>,
     ) -> Result<Vec<UsageRow>, AuthError> {
         let mut sql = String::from(
             "SELECT id, key_id, group_id, model, model_used, route, provider, capability, \
@@ -2291,6 +2506,9 @@ impl KeyStore {
         if account_ref.is_some() {
             sql.push_str(" AND group_id IN (SELECT id FROM budget_groups WHERE account_ref = ?)");
         }
+        if project_ref.is_some() {
+            sql.push_str(" AND group_id IN (SELECT id FROM budget_groups WHERE project_ref = ?)");
+        }
         sql.push_str(" ORDER BY id LIMIT ?");
         // AssertSqlSafe: fixed fragments only; every caller value is a bind.
         let mut query = sqlx::query_as::<_, UsageRow>(sqlx::AssertSqlSafe(sql))
@@ -2300,6 +2518,9 @@ impl KeyStore {
             .bind(cursor.unwrap_or(0));
         if let Some(account) = account_ref {
             query = query.bind(account.to_owned());
+        }
+        if let Some(project) = project_ref {
+            query = query.bind(project.to_owned());
         }
         let rows = query.bind(limit).fetch_all(&self.pool).await?;
         Ok(rows)
@@ -2990,19 +3211,22 @@ impl KeyStore {
 
     // ---- Account virtual models (ADR 022) ------------------------------------
 
-    /// One account's stored document, or `None` when it never wrote one.
+    /// One account's stored document (`project_ref` empty), or one of its
+    /// projects' (ADR 028); `None` when it never wrote one.
     ///
     /// # Errors
     /// A database error.
     pub async fn load_account_virtual_models(
         &self,
         account_ref: &str,
+        project_ref: &str,
     ) -> Result<Option<AccountModelsRow>, AuthError> {
         let row = sqlx::query(
-            "SELECT account_ref, document, hash, generation FROM account_virtual_models \
-             WHERE account_ref = ?",
+            "SELECT account_ref, project_ref, document, hash, generation \
+             FROM account_virtual_models WHERE account_ref = ? AND project_ref = ?",
         )
         .bind(account_ref)
+        .bind(project_ref)
         .fetch_optional(&self.pool)
         .await?;
         row.map(|r| account_models_row(&r)).transpose()
@@ -3019,8 +3243,8 @@ impl KeyStore {
         generation: i64,
     ) -> Result<Vec<AccountModelsRow>, AuthError> {
         let rows = sqlx::query(
-            "SELECT account_ref, document, hash, generation FROM account_virtual_models \
-             WHERE generation > ? ORDER BY generation",
+            "SELECT account_ref, project_ref, document, hash, generation \
+             FROM account_virtual_models WHERE generation > ? ORDER BY generation",
         )
         .bind(generation)
         .fetch_all(&self.pool)
@@ -3052,17 +3276,20 @@ impl KeyStore {
     pub async fn save_account_virtual_models(
         &self,
         account_ref: &str,
+        project_ref: &str,
         document: &str,
         hash: &str,
         expected_hash: &str,
         empty_hash: &str,
     ) -> Result<AccountModelsCas, AuthError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current: Option<String> =
-            sqlx::query_scalar("SELECT hash FROM account_virtual_models WHERE account_ref = ?")
-                .bind(account_ref)
-                .fetch_optional(&mut *tx)
-                .await?;
+        let current: Option<String> = sqlx::query_scalar(
+            "SELECT hash FROM account_virtual_models WHERE account_ref = ? AND project_ref = ?",
+        )
+        .bind(account_ref)
+        .bind(project_ref)
+        .fetch_optional(&mut *tx)
+        .await?;
         let current_hash = current.unwrap_or_else(|| empty_hash.to_owned());
         if current_hash != expected_hash {
             return Ok(AccountModelsCas::Stale { current_hash });
@@ -3073,13 +3300,15 @@ impl KeyStore {
         .fetch_one(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO account_virtual_models (account_ref, document, hash, generation, updated_at) \
-             VALUES (?, ?, ?, ?, ?) \
-             ON CONFLICT (account_ref) DO UPDATE SET document = excluded.document, \
+            "INSERT INTO account_virtual_models \
+               (account_ref, project_ref, document, hash, generation, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (account_ref, project_ref) DO UPDATE SET document = excluded.document, \
              hash = excluded.hash, generation = excluded.generation, \
              updated_at = excluded.updated_at",
         )
         .bind(account_ref)
+        .bind(project_ref)
         .bind(document)
         .bind(hash)
         .bind(generation)
@@ -3275,6 +3504,7 @@ mod input_validation_tests {
             budget_max: Some(-5.0),
             account_ref: None,
             parent_id: None,
+            project_ref: None,
         };
         assert!(group.validate().is_err());
         let patch = GroupPatch {
@@ -3290,6 +3520,7 @@ mod input_validation_tests {
 fn account_models_row(row: &sqlx::sqlite::SqliteRow) -> Result<AccountModelsRow, AuthError> {
     Ok(AccountModelsRow {
         account_ref: row.try_get("account_ref")?,
+        project_ref: row.try_get("project_ref")?,
         document: row.try_get("document")?,
         hash: row.try_get("hash")?,
         generation: row.try_get("generation")?,

@@ -2061,6 +2061,7 @@ mod tests {
             account_ref: None,
             bandwidth_micro_usd_per_gb: rate,
             parent_id: None,
+            project_ref: None,
         };
         let key = VirtualKeyRecord {
             id: "k".to_owned(),

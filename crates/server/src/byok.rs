@@ -1292,6 +1292,7 @@ mod tests {
                 account_ref: Some(account_ref.to_owned()),
                 bandwidth_micro_usd_per_gb: 0,
                 parent_id: None,
+                project_ref: None,
             }],
             vec![(
                 lumen_auth::key::hash_key("sk"),

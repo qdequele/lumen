@@ -43,6 +43,7 @@ fn entry(depth: usize) -> Arc<KeyEntry> {
                     name: format!("level-{level}"),
                     budget_max: Some(1e9),
                     parent_id: group_id.take(),
+                    project_ref: None,
                     ..NewGroup::default()
                 })
                 .await

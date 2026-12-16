@@ -37,7 +37,7 @@ async fn load(
 ) -> Result<(Vec<VirtualModelConfig>, String), ApiError> {
     let row = runtime(state)?
         .store
-        .load_account_virtual_models(account)
+        .load_account_virtual_models(account, "")
         .await
         .map_err(|e| internal(&e))?;
     let Some(row) = row else {
@@ -273,7 +273,7 @@ async fn save(
     let hash = document_hash(&text);
     let outcome = runtime(state)?
         .store
-        .save_account_virtual_models(account, &text, &hash, if_match, &empty_hash())
+        .save_account_virtual_models(account, "", &text, &hash, if_match, &empty_hash())
         .await
         .map_err(|e| internal(&e))?;
     let generation = match outcome {

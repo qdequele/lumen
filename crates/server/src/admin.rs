@@ -433,6 +433,7 @@ pub async fn list_keys(
         include_deleted: params.include_deleted,
         external_ref: params.external_ref,
         scope_account_ref: scope.account().map(str::to_owned),
+        scope_project_ref: None,
     };
     let Some(page) = page else {
         let keys = auth
@@ -678,6 +679,8 @@ pub async fn list_groups(
             .account_ref
             .map(lumen_auth::billing::canonical_account_ref),
         parent_id: params.parent_id,
+        project_ref: None,
+        scope_project_ref: None,
         // Applied on top of the query filter, so `?account_ref=<other>` on
         // a scoped call narrows to nothing rather than widening the scope.
         scope_account_ref: scope.account().map(str::to_owned),
@@ -1403,6 +1406,7 @@ pub async fn usage_report(
         // AND-ed with every query filter, so naming another account's key
         // or group on a scoped call matches nothing.
         account_ref: scope.account().map(str::to_owned),
+        project_ref: None,
         since,
         until,
         // One extra row detects truncation without a second COUNT query.
@@ -1517,6 +1521,7 @@ pub async fn usage_export(
             params.cursor,
             i64::from(limit),
             scope.account(),
+            None,
         )
         .await
         .map_err(|e| internal(&e))?;

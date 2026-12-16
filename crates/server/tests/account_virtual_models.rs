@@ -815,7 +815,7 @@ async fn an_admin_write_never_hides_an_older_write_from_the_refresher() {
     let hash = lumen_server::account_models::document_hash(text);
     let empty = lumen_server::account_models::empty_hash();
     h.store
-        .save_account_virtual_models(B, text, &hash, &empty, &empty)
+        .save_account_virtual_models(B, "", text, &hash, &empty, &empty)
         .await
         .unwrap();
     let (status, _) = h.put(Some(A), &single("team/a", "p/chat-a")).await;

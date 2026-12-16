@@ -158,6 +158,7 @@ async fn harness_with(a: &MockServer, b: &MockServer, extra_a: &str) -> Harness 
                 budget_max: budget,
                 account_ref: Some(account.to_owned()),
                 parent_id: None,
+                project_ref: None,
             })
             .await
             .expect("group");
@@ -1385,6 +1386,7 @@ async fn a_sub_group_key_uses_its_parents_team_key_and_bills_its_account() {
             budget_max: Some(10.0),
             account_ref: None,
             parent_id: Some(h.group_a.clone()),
+            project_ref: None,
         })
         .await
         .expect("sub-group");

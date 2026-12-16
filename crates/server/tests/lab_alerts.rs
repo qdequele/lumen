@@ -15,6 +15,7 @@ async fn group(store: &KeyStore, account_ref: Option<&str>, parent: Option<&str>
             budget_max: Some(100.0),
             account_ref: account_ref.map(str::to_owned),
             parent_id: parent.map(str::to_owned),
+            project_ref: None,
         })
         .await
         .unwrap()
