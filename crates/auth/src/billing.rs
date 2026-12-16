@@ -56,6 +56,9 @@ pub struct UsageDelta {
     pub key_id: String,
     /// The key's group `account_ref` (the Lab account id).
     pub account_ref: String,
+    /// The `project_ref` of the key's group (ADR 028), when it is in a
+    /// project.
+    pub project_ref: Option<String>,
     /// The key's `external_ref` (the Lab key id), if any.
     pub external_ref: Option<String>,
     /// Spend since the watermark; zero for a window with only bandwidth or
@@ -237,6 +240,7 @@ mod tests {
         UsageDelta {
             key_id: "k1".to_owned(),
             account_ref: "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61".to_owned(),
+            project_ref: None,
             external_ref: Some("lab-key-9".to_owned()),
             cost_micro: 1834,
             units: UsageUnits {

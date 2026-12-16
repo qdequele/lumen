@@ -27,8 +27,12 @@ use lumen_auth::store::{KeyStore, NewGroup, NewKey};
 const NOW: i64 = 1_800_000_000;
 
 /// One key with a budget in a chain of `depth` budgeted groups (0: no
-/// group, 1: a top-level group, 2: a sub-group of one), loaded as boot
-/// does. Budgets are large enough that no iteration count exhausts them.
+/// group, 1: a top-level group, 2: a project group under one, 3: a pool
+/// of that project), loaded as boot does. Budgets are large enough that no
+/// iteration count exhausts them.
+const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+
 fn entry(depth: usize) -> Arc<KeyEntry> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -42,9 +46,11 @@ fn entry(depth: usize) -> Arc<KeyEntry> {
                 .create_group(NewGroup {
                     name: format!("level-{level}"),
                     budget_max: Some(1e9),
+                    // A lease with an account, so level 1 may name a project
+                    // and level 2 is its pool (ADR 028).
+                    account_ref: (level == 0).then(|| ACCOUNT.to_owned()),
+                    project_ref: (level == 1).then(|| PROJECT.to_owned()),
                     parent_id: group_id.take(),
-                    project_ref: None,
-                    ..NewGroup::default()
                 })
                 .await
                 .expect("create group");
@@ -158,6 +164,7 @@ fn benches(c: &mut Criterion) {
         ("admit_settle_key", 0),
         ("admit_settle_key_in_group", 1),
         ("admit_settle_key_in_sub_group", 2),
+        ("admit_settle_key_in_pool", 3),
     ] {
         let key = entry(depth);
         c.bench_function(name, |b| {
