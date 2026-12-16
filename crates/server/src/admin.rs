@@ -2462,14 +2462,24 @@ pub struct VirtualModelsList {
     pub hash: String,
 }
 
+/// The owner of an account-scoped virtual-model call: the account, or its
+/// project under `X-Lumen-Project-Ref` (ADR 028).
+fn owner<'a>(account: &'a str, scope: &'a AccountScope) -> crate::account_models_admin::Owner<'a> {
+    crate::account_models_admin::Owner {
+        account,
+        project: scope.project().unwrap_or_default(),
+    }
+}
+
 /// List every virtual model (ADR 014), or with `X-Lumen-Account-Ref` the
-/// account's own (ADR 022).
+/// account's own (ADR 022), or with `X-Lumen-Project-Ref` the project's
+/// (ADR 028).
 pub async fn list_virtual_models(
     State(state): State<AppState>,
     scope: AccountScope,
 ) -> Result<Json<VirtualModelsList>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::list(&state, account).await;
+        return crate::account_models_admin::list(&state, owner(account, &scope)).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx
@@ -2514,7 +2524,7 @@ pub async fn get_virtual_model(
     Path(id): Path<String>,
 ) -> Result<Json<VirtualModelDocument>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::get(&state, account, &id).await;
+        return crate::account_models_admin::get(&state, owner(account, &scope), &id).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx
@@ -2558,7 +2568,8 @@ pub async fn put_virtual_model(
         if let Some(problem) = crate::config::virtual_id_problem(&vm.id) {
             return Err(GatewayError::InvalidRequest(problem).into());
         }
-        return crate::account_models_admin::put(&state, account, &if_match, vm).await;
+        return crate::account_models_admin::put(&state, owner(account, &scope), &if_match, vm)
+            .await;
     }
     apply_document(&state, &if_match, move |current| {
         // The only input is the client body, so a value TOML cannot spell
@@ -2659,7 +2670,8 @@ pub async fn delete_virtual_model(
 ) -> Result<StatusCode, ApiError> {
     let if_match = require_if_match(&headers)?;
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::delete(&state, account, &if_match, &id).await;
+        return crate::account_models_admin::delete(&state, owner(account, &scope), &if_match, &id)
+            .await;
     }
     apply_document(&state, &if_match, move |current| {
         config_edit::delete_virtual_model(current, &id)
@@ -2696,7 +2708,7 @@ pub async fn get_virtual_model_plan(
     Path(id): Path<String>,
 ) -> Result<Json<VirtualModelPlan>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::plan(&state, account, &id).await;
+        return crate::account_models_admin::plan(&state, owner(account, &scope), &id).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx

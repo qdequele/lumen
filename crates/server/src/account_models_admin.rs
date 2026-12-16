@@ -11,6 +11,10 @@
 //! Every write is a compare-and-swap on the account's own hash, then installs
 //! the new table in this process before answering, so the next request sees
 //! it. Other processes load it through the refresher (ADR 022 section 5).
+//!
+//! With `X-Lumen-Project-Ref` (ADR 028) the same routes serve one project's
+//! own document instead: a separate document, hash and limit, resolved by
+//! the keys of that project only.
 
 use axum::http::StatusCode;
 use axum::Json;
@@ -29,15 +33,33 @@ use crate::admin::{
 use crate::error::ApiError;
 use crate::state::AppState;
 
-/// The account's stored configs and hash (`[]` and the empty hash when it
+/// Whose document a call reads and writes: an account's own (`project`
+/// empty) or one of its projects' (ADR 028).
+#[derive(Debug, Clone, Copy)]
+pub struct Owner<'a> {
+    /// The account (canonical lowercase UUID).
+    pub account: &'a str,
+    /// The project, or empty for the account-wide document.
+    pub project: &'a str,
+}
+
+impl Owner<'_> {
+    /// The in-memory key the compiled table is installed under, the one the
+    /// request path looks up ([`lumen_auth::store::virtual_models_scope`]).
+    fn key(self) -> String {
+        lumen_auth::store::virtual_models_scope(self.account, self.project)
+    }
+}
+
+/// The owner's stored configs and hash (`[]` and the empty hash when it
 /// never wrote any). Reads the store: admin path only.
 async fn load(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
 ) -> Result<(Vec<VirtualModelConfig>, String), ApiError> {
     let row = runtime(state)?
         .store
-        .load_account_virtual_models(account, "")
+        .load_account_virtual_models(owner.account, owner.project)
         .await
         .map_err(|e| internal(&e))?;
     let Some(row) = row else {
@@ -90,8 +112,8 @@ fn blocking(problem: &Problem) -> bool {
 ///
 /// # Errors
 /// `LM-5001` on a store failure.
-pub async fn list(state: &AppState, account: &str) -> Result<Json<VirtualModelsList>, ApiError> {
-    let (configs, hash) = load(state, account).await?;
+pub async fn list(state: &AppState, owner: Owner<'_>) -> Result<Json<VirtualModelsList>, ApiError> {
+    let (configs, hash) = load(state, owner).await?;
     let table = state.resilience.compile_account(&configs);
     Ok(Json(VirtualModelsList {
         virtual_models: configs
@@ -113,10 +135,10 @@ pub async fn list(state: &AppState, account: &str) -> Result<Json<VirtualModelsL
 /// `LM-1003` when the account holds no such id.
 pub async fn get(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
     id: &str,
 ) -> Result<Json<VirtualModelDocument>, ApiError> {
-    let (configs, hash) = load(state, account).await?;
+    let (configs, hash) = load(state, owner).await?;
     let virtual_model = configs
         .into_iter()
         .find(|v| v.id == id)
@@ -136,10 +158,10 @@ pub async fn get(
 /// `LM-1003` when the account holds no such id.
 pub async fn plan(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
     id: &str,
 ) -> Result<Json<VirtualModelPlan>, ApiError> {
-    let (configs, hash) = load(state, account).await?;
+    let (configs, hash) = load(state, owner).await?;
     let config = configs
         .iter()
         .find(|v| v.id == id)
@@ -165,7 +187,7 @@ pub async fn plan(
 /// breaks another model of the account; `LM-1004` for a stale `If-Match`.
 pub async fn put(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
     if_match: &str,
     vm: VirtualModelConfig,
 ) -> Result<StatusCode, ApiError> {
@@ -175,7 +197,7 @@ pub async fn put(
             "collides with a platform model of the same id; pick another id",
         ));
     }
-    let (current, hash) = load(state, account).await?;
+    let (current, hash) = load(state, owner).await?;
     if hash != if_match {
         return Err(stale());
     }
@@ -193,7 +215,7 @@ pub async fn put(
             ),
         ));
     }
-    save(state, account, if_match, &current, next, Some(&id)).await
+    save(state, owner, if_match, &current, next, Some(&id)).await
 }
 
 /// `DELETE /admin/config/virtual_models/{id}` for `account`.
@@ -203,11 +225,11 @@ pub async fn put(
 /// targets it; `LM-1004` for a stale `If-Match`.
 pub async fn delete(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
     if_match: &str,
     id: &str,
 ) -> Result<StatusCode, ApiError> {
-    let (current, hash) = load(state, account).await?;
+    let (current, hash) = load(state, owner).await?;
     if !current.iter().any(|v| v.id == id) {
         return Err(unknown(id));
     }
@@ -224,7 +246,7 @@ pub async fn delete(
             &format!("still targets '{id}'; change it before deleting '{id}'"),
         ));
     }
-    save(state, account, if_match, &current, next, None).await
+    save(state, owner, if_match, &current, next, None).await
 }
 
 /// Check `next` against `current`, store it with a compare-and-swap on
@@ -233,7 +255,7 @@ pub async fn delete(
 /// keep the problems it already had.
 async fn save(
     state: &AppState,
-    account: &str,
+    owner: Owner<'_>,
     if_match: &str,
     current: &[VirtualModelConfig],
     next: Vec<VirtualModelConfig>,
@@ -273,7 +295,14 @@ async fn save(
     let hash = document_hash(&text);
     let outcome = runtime(state)?
         .store
-        .save_account_virtual_models(account, "", &text, &hash, if_match, &empty_hash())
+        .save_account_virtual_models(
+            owner.account,
+            owner.project,
+            &text,
+            &hash,
+            if_match,
+            &empty_hash(),
+        )
         .await
         .map_err(|e| internal(&e))?;
     let generation = match outcome {
@@ -282,6 +311,6 @@ async fn save(
     };
     state
         .resilience
-        .install_accounts(vec![(account.to_owned(), next, hash, generation)], false);
+        .install_accounts(vec![(owner.key(), next, hash, generation)], false);
     Ok(StatusCode::NO_CONTENT)
 }

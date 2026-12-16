@@ -827,3 +827,145 @@ async fn an_admin_write_never_hides_an_older_write_from_the_refresher() {
     assert_eq!(h.resilience.account_models(B).unwrap().hash, hash);
     assert_eq!(h.resilience.account_generation(), 2);
 }
+
+/// ADR 028: a project has its own document, hash and keys. Its keys resolve
+/// the project's models only; the account's keys never see them.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one linear scenario: setup, writes, reads, calls
+async fn a_project_has_its_own_virtual_models() {
+    const P1: &str = "11111111-2222-4333-8444-555555555555";
+    const P2: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    let h = spawn().await;
+    let account_key = h.key_of(A).await;
+    let (_, groups) = h
+        .admin(Method::GET, "/admin/groups", Some(A), None, None)
+        .await;
+    let lease = groups[0]["id"].as_str().unwrap().to_owned();
+
+    // One project group per project (account scope, as the Lab does), and a
+    // key in each.
+    let mut project_keys = Vec::new();
+    for project in [P1, P2] {
+        let (status, group) = h
+            .admin(
+                Method::POST,
+                "/admin/groups",
+                Some(A),
+                None,
+                Some(json!({ "name": "p", "parent_id": lease, "project_ref": project })),
+            )
+            .await;
+        assert_eq!(status, 201, "{group}");
+        let (status, key) = h
+            .admin(
+                Method::POST,
+                "/admin/keys",
+                Some(A),
+                None,
+                Some(json!({ "name": "k", "group_id": group["id"] })),
+            )
+            .await;
+        assert_eq!(status, 201, "{key}");
+        project_keys.push(key["key"].as_str().unwrap().to_owned());
+    }
+
+    let project_call = |method: Method,
+                        path: String,
+                        project: &str,
+                        if_match: Option<String>,
+                        body: Option<Value>| {
+        let mut req = h
+            .client
+            .request(method, format!("{}{path}", h.base))
+            .bearer_auth(MASTER)
+            .header(HEADER, A)
+            .header("X-Lumen-Project-Ref", project);
+        if let Some(if_match) = if_match {
+            req = req.header("If-Match", if_match);
+        }
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        async move {
+            let resp = req.send().await.unwrap();
+            let status = resp.status().as_u16();
+            (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let project_put = |project: &'static str, vm: Value| {
+        let project_call = &project_call;
+        async move {
+            let (_, list) = project_call(
+                Method::GET,
+                "/admin/config/virtual_models".to_owned(),
+                project,
+                None,
+                None,
+            )
+            .await;
+            let hash = list["hash"].as_str().unwrap().to_owned();
+            let id = vm["id"].as_str().unwrap().replace('/', "%2F");
+            project_call(
+                Method::PUT,
+                format!("/admin/config/virtual_models/{id}"),
+                project,
+                Some(hash),
+                Some(vm),
+            )
+            .await
+        }
+    };
+
+    // The account-wide model and P1's model share an id; each is its own.
+    let (status, body) = h.put(Some(A), &single("team/fast", "p/chat-a")).await;
+    assert_eq!(status, 204, "{body}");
+    let account_hash = h.hash(Some(A)).await;
+    let (status, body) = project_put(P1, single("team/fast", "p/chat-b")).await;
+    assert_eq!(status, 204, "{body}");
+    // A project write never makes the account's version stale.
+    assert_eq!(h.hash(Some(A)).await, account_hash);
+
+    assert_eq!(ids(&h.list(Some(A)).await), ["team/fast"]);
+    let (_, p1) = project_call(
+        Method::GET,
+        "/admin/config/virtual_models".to_owned(),
+        P1,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ids(&p1), ["team/fast"]);
+    let (_, p2) = project_call(
+        Method::GET,
+        "/admin/config/virtual_models".to_owned(),
+        P2,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ids(&p2), Vec::<String>::new());
+
+    // Each key resolves its own scope's model.
+    assert_eq!(h.chat(&account_key, "team/fast").await.1, "p/chat-a");
+    assert_eq!(h.chat(&project_keys[0], "team/fast").await.1, "p/chat-b");
+    // A project key does not see the account-wide document.
+    let (status, _, _, body) = h.chat(&project_keys[1], "team/fast").await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["error"]["code"], "LM-2001");
+    // `/v1/models` follows the same scope.
+    assert!(h
+        .models(&project_keys[0])
+        .await
+        .iter()
+        .any(|(id, _)| id == "team/fast"));
+    assert!(!h
+        .models(&project_keys[1])
+        .await
+        .iter()
+        .any(|(id, _)| id == "team/fast"));
+
+    // Two documents are stored: the account's and P1's.
+    let rows = h.store.account_virtual_models_since(0).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|r| r.project_ref == P1));
+}
