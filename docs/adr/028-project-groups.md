@@ -78,6 +78,12 @@ closed with `500 LM-5001`, as in ADR 020 §4. A chain longer than three in
 memory (an out-of-band DB edit, a cycle) is refused the same way: the walk is
 bounded and never loops.
 
+This fail-closed rule covers the ancestor links (a group to its parent, a
+parent to the top-level group). The first link, a key to its own group,
+keeps its earlier behaviour: a key whose `group_id` is not in memory is
+served without pool enforcement, with a warning (ADR 009, Consequences,
+"Known admin-plane race"; ADR 020 §4 contrasts the two).
+
 ### 3. Team provider keys follow the project
 
 BYOK provider keys and settings (`group_provider_keys`,

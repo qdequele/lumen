@@ -239,6 +239,168 @@ fn a_chain_deeper_than_three_levels_fails_closed() {
 }
 
 #[test]
+fn a_cyclic_parent_chain_fails_closed_and_unwinds_everything() {
+    // Only an out-of-band edit can write this: A's parent is B and B's is
+    // A. The boot load links B to A; a reload that finds B live links A to
+    // B, closing the cycle in memory. The walk must stop and refuse.
+    let a = group("a", Some(10.0), Some("b"));
+    let b = group("b", Some(10.0), Some("a"));
+    let state = AuthState::load(
+        vec![a.clone(), b, group("healthy", Some(10.0), None)],
+        vec![(
+            hash_key("sk"),
+            VirtualKeyRecord {
+                budget_max: Some(10.0),
+                rpm_limit: Some(1),
+                tpm_limit: Some(10),
+                ..key("a")
+            },
+        )],
+    );
+    state.upsert_group(&a);
+    let (ga, gb) = (state.group("a").unwrap(), state.group("b").unwrap());
+    assert!(Arc::ptr_eq(ga.parent().unwrap(), &gb));
+    assert!(
+        Arc::ptr_eq(gb.parent().unwrap(), &ga),
+        "the cycle is closed"
+    );
+    // The bounded walk never loops.
+    assert_eq!(ga.ancestors().count(), 2);
+
+    let k = state.authenticate("sk", NOW).expect("key");
+    for _ in 0..3 {
+        assert!(matches!(
+            k.admit(NOW, 10, 100),
+            Err(GatewayError::Internal(_))
+        ));
+        assert_eq!(k.spent_micro(), 0);
+        for id in ["a", "b"] {
+            assert_eq!(spent(&state, id), 0, "{id} kept a reservation");
+        }
+    }
+    // The RPM and TPM windows were unwound too: moved into a healthy group,
+    // the key still has its one request and its ten tokens for this minute.
+    state.apply(&VirtualKeyRecord {
+        budget_max: Some(10.0),
+        rpm_limit: Some(1),
+        tpm_limit: Some(10),
+        ..key("healthy")
+    });
+    let reservation = k.admit(NOW, 10, 100).expect("windows intact");
+    reservation.settle(100, 10);
+    assert_eq!(spent(&state, "healthy"), 100);
+    for id in ["a", "b"] {
+        assert_eq!(spent(&state, id), 0, "{id}");
+    }
+}
+
+#[test]
+fn concurrent_admissions_three_levels_deep_never_exceed_the_lease() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    const LEASE_MICRO: i64 = 10_000;
+    const THREADS: usize = 8;
+    const ROUNDS: usize = 2_000;
+    const OTHER: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    // Two projects of one lease, two pools each, one key per pool: every
+    // admission contends on the lease, half of them on each project group.
+    let project_group = |id: &str, project: &str| GroupRecord {
+        project_ref: Some(project.to_owned()),
+        ..group(id, None, Some("lease"))
+    };
+    let pool = |id: &str, parent: &str, project: &str| GroupRecord {
+        project_ref: Some(project.to_owned()),
+        ..group(id, None, Some(parent))
+    };
+    let groups = vec![
+        group("lease", Some(0.01), None),
+        project_group("p1", PROJECT),
+        project_group("p2", OTHER),
+        pool("p1a", "p1", PROJECT),
+        pool("p1b", "p1", PROJECT),
+        pool("p2a", "p2", OTHER),
+        pool("p2b", "p2", OTHER),
+    ];
+    let pools = ["p1a", "p1b", "p2a", "p2b"];
+    let keys = pools
+        .iter()
+        .map(|pool| {
+            (
+                hash_key(&format!("sk-{pool}")),
+                VirtualKeyRecord {
+                    id: format!("k-{pool}"),
+                    ..key(pool)
+                },
+            )
+        })
+        .collect();
+    let state = Arc::new(AuthState::load(groups, keys));
+    assert_eq!(
+        state.group("lease").unwrap().budget_max_micro(),
+        Some(LEASE_MICRO)
+    );
+    let settled = Arc::new(AtomicI64::new(0));
+
+    let handles: Vec<_> = (0..THREADS)
+        .map(|t| {
+            let state = Arc::clone(&state);
+            let settled = Arc::clone(&settled);
+            std::thread::spawn(move || {
+                let k = state
+                    .authenticate(&format!("sk-{}", pools[t % pools.len()]), NOW)
+                    .expect("key");
+                let lease = state.group("lease").expect("lease");
+                for round in 0..ROUNDS {
+                    // Sizes that do not divide the lease, so refusals happen
+                    // at every fill level.
+                    let reserve = 37 + i64::try_from((t * 13 + round) % 211).unwrap();
+                    match k.admit(NOW, 1, reserve) {
+                        Ok(reservation) => {
+                            assert!(lease.spent_micro() <= LEASE_MICRO, "lease exceeded");
+                            if round % 3 == 0 {
+                                // Settle less than reserved: frees the rest.
+                                let actual = reserve / 2;
+                                reservation.settle(actual, 1);
+                                settled.fetch_add(actual, Ordering::SeqCst);
+                            }
+                            // Otherwise dropped: a cancelled call, refunded.
+                        }
+                        Err(GatewayError::BudgetExceeded { scope }) => {
+                            assert_eq!(scope, BudgetScope::ParentGroup, "only the lease caps");
+                        }
+                        Err(other) => panic!("unexpected refusal: {other:?}"),
+                    }
+                    assert!(lease.spent_micro() <= LEASE_MICRO, "lease exceeded");
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("thread");
+    }
+
+    // Nothing is in flight: every level holds exactly what was settled
+    // through it, and the lease never went past its cap.
+    let total = settled.load(Ordering::SeqCst);
+    assert!(total > 0, "some admissions went through");
+    assert!(total <= LEASE_MICRO);
+    assert_eq!(spent(&state, "lease"), total);
+    assert_eq!(
+        spent(&state, "p1") + spent(&state, "p2"),
+        total,
+        "the project groups add up to the lease"
+    );
+    assert_eq!(
+        spent(&state, "p1"),
+        spent(&state, "p1a") + spent(&state, "p1b")
+    );
+    assert_eq!(
+        spent(&state, "p2"),
+        spent(&state, "p2a") + spent(&state, "p2b")
+    );
+}
+
+#[test]
 fn lab_alerts_cover_the_project_group_and_the_pool_never_the_lease() {
     let state = chain(Some(1_000.0), Some(10.0), Some(12.0));
     state.set_billing(Some(Arc::new(BillingPolicy {
