@@ -36,7 +36,7 @@ in [ADR 015](../adr/015-lab-integration.md) and its 2026-10-09 amendment.
   credits. The lease's `spent_micro` includes every sub-group's spend: the
   lease sync needs no change. The Lab keeps the lease itself platform-only
   and lets teams manage only its sub-groups.
-- **Projects** ([ADR 028](../adr/028-project-groups.md)) add one level: a
+- **Projects** ([ADR 029](../adr/029-project-groups.md)) add one level: a
   **project group** is a sub-group of the lease that carries a
   `project_ref` (the Lab project's UUID), and the project's **pools** are
   its sub-groups. See "Projects" below.
@@ -195,7 +195,7 @@ while a ref that is not a UUID is kept exactly as written. With that header:
 ## Projects
 
 A team's lease can hold one project group per Lab project, each with its
-own pools ([ADR 028](../adr/028-project-groups.md)):
+own pools ([ADR 029](../adr/029-project-groups.md)):
 
 ```text
 lab-<account>          lease: account_ref, the team's credits
@@ -378,7 +378,7 @@ cost, in the Lab-owned v2 shape (`contracts/vendor/lab/lab-events.schema.json`):
 - The instance is not in the body: the Lab takes it from the authenticated
   `X-Lab-Instance-Id` header. The lease snapshot (`group`), `source`,
   `key_id` and `window` that ADR 015 carried in `data` are gone.
-- **`project_id`** ([ADR 028](../adr/028-project-groups.md)): the
+- **`project_id`** ([ADR 029](../adr/029-project-groups.md)): the
   `project_ref` of the key's group, at the top level of the envelope, for a
   key in a project group or one of its pools; omitted for any other key.
   `account_id` stays the lease's account either way. The Lab's schema lists
@@ -403,7 +403,7 @@ group (the lease, `lab-<account id>`) carries an `account_ref` that is a UUID.
 `account_id` is that account. The lease itself is never a budget subject: the
 Lab tracks the team's balance, and a `LM-4001` refusal by the lease (scope
 `parent_group`) is not an alert. Project groups and pools ([ADR
-028](../adr/028-project-groups.md)) are budget subjects like any sub-group
+029](../adr/029-project-groups.md)) are budget subjects like any sub-group
 (scope `group`). A budget alert about a project group, a pool, or a key in
 either also carries the project's UUID in a top-level `project_id`, next to
 `account_id`; `key.expiring` and `provider_key.status_changed` name the team

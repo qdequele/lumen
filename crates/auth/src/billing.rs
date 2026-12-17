@@ -56,7 +56,7 @@ pub struct UsageDelta {
     pub key_id: String,
     /// The key's group `account_ref` (the Lab account id).
     pub account_ref: String,
-    /// The `project_ref` of the key's group (ADR 028), when it is in a
+    /// The `project_ref` of the key's group (ADR 029), when it is in a
     /// project.
     pub project_ref: Option<String>,
     /// The key's `external_ref` (the Lab key id), if any.
@@ -88,7 +88,7 @@ pub struct UsageEvent {
     pub api_key_id: Option<String>,
     /// Always [`PRODUCT`].
     pub product: &'static str,
-    /// The Lab project of the key's group (ADR 028): set for a key in a
+    /// The Lab project of the key's group (ADR 029): set for a key in a
     /// project group or one of its pools, omitted outside a project.
     /// `account_id` stays the lease's account either way.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -388,7 +388,7 @@ mod tests {
 
     #[test]
     fn the_vendored_schema_takes_a_project_id() {
-        // ADR 028: the Lab owns the envelope, which forbids unknown
+        // ADR 029: the Lab owns the envelope, which forbids unknown
         // properties. Re-vendoring a schema without `project_id` fails here.
         let listed = vendored_schema()["properties"]
             .as_object()

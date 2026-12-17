@@ -226,7 +226,7 @@ bounded by its parent.
 
 The rules:
 
-- **Three levels at most** ([ADR 028](../adr/028-project-groups.md)). The
+- **Three levels at most** ([ADR 029](../adr/029-project-groups.md)). The
   parent must be a live top-level group, or a live direct child of one; a
   group under a sub-group of a sub-group is 400. A key three levels down
   must fit its own budget and all three groups; a refusal by the middle one

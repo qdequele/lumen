@@ -56,6 +56,7 @@ pub use bedrock::BedrockProvider;
 pub use cloudflare::CloudflareRerankProvider;
 pub use cohere::CohereProvider;
 pub use decisions::family::FamilyDecisionProvider;
+pub use decisions::google::GoogleDecisionProvider;
 pub use decisions::openai::OpenAiDecisionProvider;
 pub use document_ai::DocumentAiProvider;
 pub use elevenlabs::ElevenLabsProvider;

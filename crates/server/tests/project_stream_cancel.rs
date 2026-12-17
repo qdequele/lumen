@@ -1,4 +1,4 @@
-//! ADR 028: a streaming request by a key in a project's pool that the
+//! ADR 029: a streaming request by a key in a project's pool that the
 //! client cancels mid-stream gives back what it reserved at every level of
 //! the chain (the key, the pool, the project group and the lease). Each
 //! level is left holding exactly what the stream settled, never the

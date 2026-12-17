@@ -40,7 +40,7 @@ use std::time::Duration;
 /// Sentinel meaning "no limit" for the atomic limit fields.
 const UNLIMITED: i64 = i64::MAX;
 
-/// Most ancestors a group can have (ADR 028): a pool's project group and
+/// Most ancestors a group can have (ADR 029): a pool's project group and
 /// the top-level group above it. The store never writes a deeper chain; a
 /// deeper (or cyclic) one in memory is refused at admission, never walked.
 const MAX_ANCESTORS: usize = 2;
@@ -159,10 +159,10 @@ pub struct GroupEntry {
     /// memory yet (an out-of-band DB edit, a reload race); its keys are then
     /// refused, never served unbounded, until a later upsert links it.
     parent: OnceLock<Arc<GroupEntry>>,
-    /// The control-plane project of a project group or a pool (ADR 028).
+    /// The control-plane project of a project group or a pool (ADR 029).
     /// Never changes.
     project_ref: Option<String>,
-    /// The in-memory key of the project's virtual models (ADR 028),
+    /// The in-memory key of the project's virtual models (ADR 029),
     /// `<account>/<project>`, built once so the request path never formats
     /// it. `None` outside a project.
     models_scope: Option<Arc<String>>,
@@ -262,7 +262,7 @@ impl GroupEntry {
 
     /// Run `f` with the Lab alert sink, this pool's Lab state and its
     /// subject; nothing outside Lab mode. Only a group with a parent (a
-    /// sub-group, a project group or a pool, ADR 028) is ever a Lab budget
+    /// sub-group, a project group or a pool, ADR 029) is ever a Lab budget
     /// subject: a top-level group is a team's lease (the Lab tracks credits)
     /// or not a team at all.
     fn with_lab(&self, f: impl FnOnce(&LabAlerts, &SignalState, &Subject<'_>)) {
@@ -286,7 +286,7 @@ impl GroupEntry {
     }
 
     /// The Lab team of a sub-group: its top-level lease's account, and its
-    /// project when it is a project group or one of its pools (ADR 028).
+    /// project when it is a project group or one of its pools (ADR 029).
     fn lab_team(&self) -> Option<Team> {
         let root = self.ancestors().last()?;
         let account = root.account_ref.load();
@@ -356,7 +356,7 @@ impl GroupEntry {
     }
 
     /// Reserve `reserve` micro-USD on every ancestor of this group, nearest
-    /// first (ADR 020, ADR 028). On a refusal, every ancestor reservation
+    /// first (ADR 020, ADR 029). On a refusal, every ancestor reservation
     /// made so far is given back (the caller unwinds the group and the key)
     /// and the error says which level refused: [`BudgetScope::ProjectGroup`]
     /// for a middle group, [`BudgetScope::ParentGroup`] for the top-level
@@ -416,7 +416,7 @@ impl GroupEntry {
         Err(refusal)
     }
 
-    /// The live ancestors of this group, nearest first (ADR 028): its
+    /// The live ancestors of this group, nearest first (ADR 029): its
     /// parent, then the parent's parent. Bounded by [`MAX_ANCESTORS`] and
     /// allocation-free; stops at the first link that is not set.
     pub fn ancestors(&self) -> impl Iterator<Item = &Arc<GroupEntry>> {
@@ -428,13 +428,13 @@ impl GroupEntry {
     }
 
     /// The top-level group billing and the bandwidth rate resolve through
-    /// (ADR 020, ADR 028): the last ancestor, else the group itself.
+    /// (ADR 020, ADR 029): the last ancestor, else the group itself.
     #[must_use]
     pub fn billing_root(self: &Arc<Self>) -> &Arc<Self> {
         self.ancestors().last().unwrap_or(self)
     }
 
-    /// The group team provider keys (BYOK) resolve through (ADR 028): the
+    /// The group team provider keys (BYOK) resolve through (ADR 029): the
     /// project group when this group carries a `project_ref` (itself, or
     /// the parent of a pool), else the top-level group.
     #[must_use]
@@ -449,7 +449,7 @@ impl GroupEntry {
         }
     }
 
-    /// The control-plane project of this group (ADR 028), if any.
+    /// The control-plane project of this group (ADR 029), if any.
     #[must_use]
     pub fn project_ref(&self) -> Option<&str> {
         self.project_ref.as_deref()
@@ -620,7 +620,7 @@ impl KeyEntry {
     }
 
     /// The id of the group this key's team provider keys (BYOK) are looked
-    /// up by (ADR 028): its project group when the key is in a project, else
+    /// up by (ADR 029): its project group when the key is in a project, else
     /// its top-level group.
     #[must_use]
     pub fn provider_group_id(&self) -> Option<String> {
@@ -631,7 +631,7 @@ impl KeyEntry {
     }
 
     /// The in-memory key of the virtual models this key resolves (ADR 022,
-    /// ADR 028): its project's (`<account>/<project>`) when its group carries
+    /// ADR 029): its project's (`<account>/<project>`) when its group carries
     /// a `project_ref`, else its account's. `None` for a key with no group
     /// or no account. Lock-free and allocation-free (an `Arc` clone).
     #[must_use]
@@ -759,7 +759,7 @@ impl KeyEntry {
 
     /// The Lab team of this key: the account of its group's top-level group
     /// (the lease), when that is a Lab account, and the project of its group
-    /// when the key is in a project group or one of its pools (ADR 028).
+    /// when the key is in a project group or one of its pools (ADR 029).
     fn lab_team(&self) -> Option<Team> {
         let group = self.group.load_full()?;
         let account = group.billing_root().account_ref.load_full()?;
@@ -916,7 +916,7 @@ impl KeyEntry {
             }
             group.dirty.store(true, Ordering::SeqCst);
 
-            // The ancestors last, nearest first (ADR 020, ADR 028): the
+            // The ancestors last, nearest first (ADR 020, ADR 029): the
             // top-level group always binds, so a sub-group's or a project's
             // own cap can only narrow what its keys spend.
             let refusal = group.reserve_ancestors(reserve).err();
@@ -1024,7 +1024,7 @@ impl Reservation {
         self.entry.spent_micro.fetch_add(delta, Ordering::SeqCst);
         if let Some(group) = &self.group {
             // The pool sees the same real cost as the key (ADR 009), and so
-            // does every ancestor (ADR 020, ADR 028).
+            // does every ancestor (ADR 020, ADR 029).
             group.spent_micro.fetch_add(delta, Ordering::SeqCst);
             group.dirty.store(true, Ordering::SeqCst);
             for ancestor in group.ancestors() {
@@ -1073,7 +1073,7 @@ impl Reservation {
         //
         // Lab alerts (ADR 015 amendment 2026-11-20) are the same compare on
         // their own state, queued in memory for the next flush: every group
-        // with a parent (ADR 028), never the top-level lease, whose
+        // with a parent (ADR 029), never the top-level lease, whose
         // `with_lab` is a no-op. One walk of the chain serves both.
         self.entry
             .with_signals(|signals, state, subject| state.on_settle(signals, subject));
@@ -1440,7 +1440,7 @@ impl AuthState {
 
     /// [`upsert_group`](Self::upsert_group) for a batch (boot load, hot
     /// reload): shallowest first (top-level groups, then their sub-groups,
-    /// then pools, ADR 028), so every sub-group finds its parent whatever
+    /// then pools, ADR 029), so every sub-group finds its parent whatever
     /// order the records came in.
     pub fn upsert_groups(&self, records: &[GroupRecord]) {
         let parents: HashMap<&str, Option<&str>> = records
@@ -1861,7 +1861,7 @@ impl KeyEntry {
             .fetch_add(clamp(bytes_out), Ordering::Relaxed);
         if let Some(group) = self.group.load_full() {
             // A sub-group is charged at its top-level group's rate (ADR 020,
-            // ADR 028), and the charge lands on every ancestor too.
+            // ADR 029), and the charge lands on every ancestor too.
             let rate = group
                 .billing_root()
                 .bandwidth_micro_per_gb
@@ -1899,7 +1899,7 @@ impl KeyEntry {
             .flatten()
             .and_then(|group| {
                 // A sub-group bills to its top-level group's account (ADR 020),
-                // and names its project when it has one (ADR 028).
+                // and names its project when it has one (ADR 029).
                 let account = group.billing_root().account_ref.load_full()?;
                 Some((account, group.project_ref.clone()))
             });

@@ -606,7 +606,7 @@ pub async fn create_group(
     let mut params = json_body(&state, payload)?;
     params.validate().map_err(GatewayError::InvalidRequest)?;
     let auth = runtime(&state)?;
-    // Under a project scope (ADR 028) a group is always a pool of the
+    // Under a project scope (ADR 029) a group is always a pool of the
     // project: never a top-level group, never a project group.
     if let (Some(account), Some(project)) = (scope.account(), scope.project()) {
         if params.project_ref.is_some() || params.account_ref.is_some() {
@@ -675,7 +675,7 @@ pub struct ListGroupsParams {
     #[serde(default)]
     pub parent_id: Option<String>,
     /// Only the groups of this project: its project group and pools (ADR
-    /// 028).
+    /// 029).
     #[serde(default)]
     pub project_ref: Option<String>,
     /// Page size, 1 to 1000 (ADR 023). Absent with no `cursor`: the whole
@@ -843,7 +843,7 @@ pub async fn delete_group(
         .map_err(|e| internal(&e))?;
     match outcome {
         DeleteGroupOutcome::Deleted(record) => {
-            // A project group's virtual models went with it (ADR 028): the
+            // A project group's virtual models went with it (ADR 029): the
             // store emptied the document; install that here now, other
             // processes take it at their next refresh.
             if let (Some(account), Some(project)) = (&record.account_ref, &record.project_ref) {
@@ -2492,7 +2492,7 @@ pub struct VirtualModelsList {
 }
 
 /// The owner of an account-scoped virtual-model call: the account, or its
-/// project under `X-Lumen-Project-Ref` (ADR 028).
+/// project under `X-Lumen-Project-Ref` (ADR 029).
 fn owner<'a>(account: &'a str, scope: &'a AccountScope) -> crate::account_models_admin::Owner<'a> {
     crate::account_models_admin::Owner {
         account,
@@ -2502,7 +2502,7 @@ fn owner<'a>(account: &'a str, scope: &'a AccountScope) -> crate::account_models
 
 /// List every virtual model (ADR 014), or with `X-Lumen-Account-Ref` the
 /// account's own (ADR 022), or with `X-Lumen-Project-Ref` the project's
-/// (ADR 028).
+/// (ADR 029).
 pub async fn list_virtual_models(
     State(state): State<AppState>,
     scope: AccountScope,

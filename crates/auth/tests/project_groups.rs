@@ -1,4 +1,4 @@
-//! Project groups in the store (ADR 028): where a `project_ref` may be set,
+//! Project groups in the store (ADR 029): where a `project_ref` may be set,
 //! what a pool inherits, uniqueness per project, the lookups the admin
 //! scope uses, and the per-project virtual-model documents.
 

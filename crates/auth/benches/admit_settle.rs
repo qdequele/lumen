@@ -47,7 +47,7 @@ fn entry(depth: usize) -> Arc<KeyEntry> {
                     name: format!("level-{level}"),
                     budget_max: Some(1e9),
                     // A lease with an account, so level 1 may name a project
-                    // and level 2 is its pool (ADR 028).
+                    // and level 2 is its pool (ADR 029).
                     account_ref: (level == 0).then(|| ACCOUNT.to_owned()),
                     project_ref: (level == 1).then(|| PROJECT.to_owned()),
                     parent_id: group_id.take(),

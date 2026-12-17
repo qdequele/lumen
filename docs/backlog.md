@@ -91,6 +91,10 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
 - An integration test against a real local Ollama (`nimble`) in CI, and one
   manual call against a real Cloudflare account at release time.
 - A true per-image tile count for token estimates.
+- Google decisions (ADR 028): audio, video and PDF input blocks (a core
+  input part for them), Google's `resolution` levels beyond `low`/`high`
+  (`medium`, `ultra_high`), and Google's own request format at the edge
+  with a `/v1beta/decisions` alias for google-genai SDK clients.
 
 ## Noted while building ADR 014 (virtual models)
 

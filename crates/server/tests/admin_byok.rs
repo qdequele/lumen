@@ -602,7 +602,7 @@ async fn a_sub_group_has_no_team_key_routes() {
 
 #[tokio::test]
 async fn a_project_group_has_its_own_team_keys_and_its_pools_none() {
-    // ADR 028: a project group holds the team keys of its project; its pools
+    // ADR 029: a project group holds the team keys of its project; its pools
     // have none of their own, and another project's group is unknown.
     const P1: &str = "11111111-2222-4333-8444-555555555555";
     const P2: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";

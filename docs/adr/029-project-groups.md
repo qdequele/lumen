@@ -1,4 +1,4 @@
-# ADR 028 - Project groups: two levels under a lease
+# ADR 029 - Project groups: two levels under a lease
 
 - Status: Accepted
 - Date: 2026-12-16

@@ -1,4 +1,4 @@
-//! ADR 028: admission three levels deep. A key in a pool is admitted
+//! ADR 029: admission three levels deep. A key in a pool is admitted
 //! against its own budget, the pool's, the project group's and the lease's,
 //! in that order; a refusal at any level unwinds every reservation; settle,
 //! refund and bandwidth reach every level; billing names the project; a

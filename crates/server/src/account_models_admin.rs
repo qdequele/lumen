@@ -12,7 +12,7 @@
 //! the new table in this process before answering, so the next request sees
 //! it. Other processes load it through the refresher (ADR 022 section 5).
 //!
-//! With `X-Lumen-Project-Ref` (ADR 028) the same routes serve one project's
+//! With `X-Lumen-Project-Ref` (ADR 029) the same routes serve one project's
 //! own document instead: a separate document, hash and limit, resolved by
 //! the keys of that project only.
 
@@ -34,7 +34,7 @@ use crate::error::ApiError;
 use crate::state::AppState;
 
 /// Whose document a call reads and writes: an account's own (`project`
-/// empty) or one of its projects' (ADR 028).
+/// empty) or one of its projects' (ADR 029).
 #[derive(Debug, Clone, Copy)]
 pub struct Owner<'a> {
     /// The account (canonical lowercase UUID).
@@ -52,7 +52,7 @@ impl Owner<'_> {
 }
 
 /// A project's document exists only while the project has a live project
-/// group (ADR 028): without one, its virtual-model routes answer the same
+/// group (ADR 029): without one, its virtual-model routes answer the same
 /// 404 `LM-1003` as a project-scoped group create does. The account-wide
 /// document needs nothing.
 async fn require_project_group(state: &AppState, owner: Owner<'_>) -> Result<(), ApiError> {

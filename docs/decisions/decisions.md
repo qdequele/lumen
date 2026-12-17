@@ -7,14 +7,16 @@ answer per question: a probability for a yes/no question, a distribution over
 options for a choice, a distribution over ordered levels for a score.
 
 Decision models come from several vendors: TypeSafe (Jev), Perplexity
-(`pplx-decider-*`), OpenAI (`gpt-6-luna`), Cloudflare (Clef), local models
+(`pplx-decider-*`), OpenAI (`gpt-6-luna`), Google (`gemini-decision-1`,
+`gemini-decision-2`), Cloudflare (Clef), local models
 through Ollama (Nimble, Clef, Kev) and any vendor that speaks the TypeSafe
 format (Liquid, Inception, Upstage). LUMEN serves all of them behind one
 capability, `decisions`, so any of them can be a target of the same
 [virtual model](../virtual-models.md) (fallback, split, switch) and a
 [reranker](../reranking/reranking.md#decision-models-as-rerankers-jev-perplexity-openai-ollama-cloudflare).
 The design and its trade-offs are in
-[ADR 017](../adr/017-decisions-capability.md).
+[ADR 017](../adr/017-decisions-capability.md) (Google:
+[ADR 028](../adr/028-google-decisions.md)).
 
 The `model` field is one of *your* configured model ids: the `id` of a
 `[[providers.models]]` block declaring `capabilities = ["decisions"]`, or a
@@ -51,6 +53,7 @@ clients (TypeSafe clients that post to `/v1/systemone` switch the path to
 |---|---|
 | `input`, and `questions` is an array | OpenAI |
 | `state`, and `questions` is an object | TypeSafe (also Perplexity's) |
+| `input`, and `questions` is an object (Google's own format) | `LM-1001`: "Google's decisions format ... is not accepted"; send one of the two formats above, Gemini decision models take both |
 | anything else (both, neither, mismatched shape) | `LM-1001`: "send either OpenAI format (`input`, `questions` array) or TypeSafe format (`state`, `questions` object)" |
 
 Either format can be served by any provider kind: LUMEN translates between
@@ -275,10 +278,11 @@ where each upstream expects them:
 | OpenAI | `input` as user messages with `input_image` parts (`image_url` is a `data:` URL; at most 128 per request) |
 | TypeSafe | inside a `state` array, as `{"type": "image_url", "image_url": {"url": "data:..."}}` parts (Perplexity's convention) |
 
-Upstream, the image lands in one of three places, by provider kind: inside
+Upstream, the image lands in one of four places, by provider kind: inside
 `state` as `image_url` parts (`perplexity`), in a top-level `images` array
-(`ollama` with raw base64, `cloudflare`), or as OpenAI's `input_image`
-(`openai`). A model without `"image"` in its `modalities` never receives an
+(`ollama` with raw base64, `cloudflare`), as OpenAI's `input_image`
+(`openai`), or as an `image` block of Google's `input` (`google`, OpenAI's
+`detail` `low` or `high` becoming its `resolution`). A model without `"image"` in its `modalities` never receives an
 image: it is skipped in a fallback chain, or the request fails with `LM-2003`
 when nothing is left.
 
@@ -348,10 +352,11 @@ If no target is left, the first incompatibility is returned.
 |---|---|---|
 | An image needs `"image"` in the model's `modalities` | all | `LM-2003` |
 | More images than the target allows | Cloudflare (4) | `LM-1001` |
-| A `choice` with 1 option | OpenAI, Ollama | `LM-1001` |
+| A `choice` with 1 option | OpenAI, Ollama, Google | `LM-1001` |
+| A `score` with 1 level | Ollama, Google | `LM-1001` |
 | A `choice` or `score` with more than 26 options or levels | Ollama | `LM-1001` |
-| More questions than the target allows | Perplexity (128), Cloudflare (64) | `LM-1001` |
-| A `noul` without `instructions` | `typesafe` models | `LM-1001` |
+| More questions than the target allows | Perplexity (128), Cloudflare (64), Google (1,000) | `LM-1001` |
+| A `noul` without `instructions` | `typesafe` and `google` models | `LM-1001` |
 | A `choice` with a string and a boolean of the same spelling (`"true"` and `true`) | TypeSafe-family targets | `LM-1001` |
 
 **Refusals.** OpenAI is the only vendor that can answer `{"type": "refusal"}`
@@ -386,11 +391,13 @@ Decision models bill **input tokens only**, so price them with
 | Jev (TypeSafe) | 0.042 |
 | `pplx-decider-*` (Perplexity) | 0.02 |
 | `gpt-6-luna` (OpenAI) | 0.10 |
+| `gemini-decision-1`, `gemini-decision-2` (Google) | 0.10 |
 | Clef (Cloudflare) | 0.24 |
 | Ollama (local) | 0 |
 
 OpenAI's `cached_tokens` and `reasoning_tokens` are passed through, not
-billed. Prices are the published ones as of 2026-10; set them on your models,
+billed. Google's `total_input_tokens` is the input count. Prices are the
+published ones as of 2026-10 (Google's as of 2026-12); set them on your models,
 the gateway does not fill them in.
 
 The counts feed `lumen_tokens_total{capability="decisions",direction="input"|"output",...}`

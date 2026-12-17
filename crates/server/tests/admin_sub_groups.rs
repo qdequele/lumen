@@ -171,7 +171,7 @@ async fn sub_group_rules_are_400() {
     )
     .await;
     let sub_id = sub["id"].as_str().unwrap().to_owned();
-    // A third level is allowed (ADR 028), a fourth is not.
+    // A third level is allowed (ADR 029), a fourth is not.
     let (status, pool) = call(
         &base,
         Method::POST,

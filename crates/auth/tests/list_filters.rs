@@ -263,7 +263,7 @@ async fn the_filtered_listings_search_their_indexes() {
         "groups by parent_id: {detail}"
     );
 
-    // A project scope (ADR 028) reads the project index.
+    // A project scope (ADR 029) reads the project index.
     let by_project = GroupListFilter {
         scope_project_ref: Some("x".to_owned()),
         ..GroupListFilter::default()

@@ -12,7 +12,7 @@
 //! group) answers the exact `404 LM-1003` an unknown id gets, so a scoped
 //! caller cannot tell a foreign id from one that never existed.
 //!
-//! `X-Lumen-Project-Ref: <uuid>` (ADR 028), only valid next to the account
+//! `X-Lumen-Project-Ref: <uuid>` (ADR 029), only valid next to the account
 //! header, narrows the scope further to one project of the account: the
 //! groups whose `project_ref` equals it (the project group and its pools)
 //! and their keys. The project group itself is read-only under a project
@@ -31,7 +31,7 @@ use lumen_core::GatewayError;
 /// The scoping header.
 pub const ACCOUNT_HEADER: &str = "X-Lumen-Account-Ref";
 
-/// The project scoping header (ADR 028), valid only with [`ACCOUNT_HEADER`].
+/// The project scoping header (ADR 029), valid only with [`ACCOUNT_HEADER`].
 pub const PROJECT_HEADER: &str = "X-Lumen-Project-Ref";
 
 /// The account (and project) an admin call is scoped to: both `None`
@@ -96,7 +96,7 @@ impl AccountScope {
         self.account.as_deref()
     }
 
-    /// The scoped project (ADR 028), if any.
+    /// The scoped project (ADR 029), if any.
     #[must_use]
     pub fn project(&self) -> Option<&str> {
         self.project.as_deref()
@@ -132,7 +132,7 @@ impl AccountScope {
 
     /// [`require_group`](Self::require_group) for the team provider key
     /// routes: team keys belong to a top-level group (ADR 020) or a project
-    /// group (ADR 028), so a sub-group or a pool is the same 404 as an
+    /// group (ADR 029), so a sub-group or a pool is the same 404 as an
     /// unknown id, scoped or not.
     ///
     /// # Errors
@@ -158,7 +158,7 @@ impl AccountScope {
     /// [`guard_group`](Self::guard_group) for the writes that change a
     /// group's own budget or existence (PATCH, DELETE, grant): under a
     /// project scope the project group itself is read-only, 403 `LM-4005`
-    /// (ADR 028). The same as `guard_group` otherwise.
+    /// (ADR 029). The same as `guard_group` otherwise.
     ///
     /// # Errors
     /// `LM-1003`, `LM-4005`, or `LM-5001` on a store failure.

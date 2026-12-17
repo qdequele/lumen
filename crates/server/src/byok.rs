@@ -554,7 +554,7 @@ impl RequestKeys {
     #[must_use]
     pub fn new(pools: &Arc<TeamPools>, key: Option<&AuthedKey>) -> Self {
         // A sub-group's keys use the team keys of its top-level group (ADR
-        // 020); a project's keys, those of its project group (ADR 028).
+        // 020); a project's keys, those of its project group (ADR 029).
         let group = key.and_then(|AuthedKey(entry)| entry.provider_group_id());
         let platform = pools.platform.load_full();
         let pools = group.as_deref().and_then(|group| pools.group(group));

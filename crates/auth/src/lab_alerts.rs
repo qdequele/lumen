@@ -7,7 +7,7 @@
 //! reported: a key or group whose top-level group (the team's lease,
 //! `lab-<account id>`) carries a UUID `account_ref`. The lease itself is never
 //! a budget subject: the Lab tracks the team's balance. An alert about a
-//! project group or one of its pools, or a key in one (ADR 028), also names
+//! project group or one of its pools, or a key in one (ADR 029), also names
 //! the project in a top-level `project_id`.
 //!
 //! Detection happens where the decision is made, in memory: budget alerts on
@@ -171,7 +171,7 @@ pub struct Team {
     pub account_id: String,
     /// The Lab key id (`external_ref`) of a key subject, if any.
     pub api_key_id: Option<String>,
-    /// The Lab project (`project_ref`, ADR 028) of a subject in a project
+    /// The Lab project (`project_ref`, ADR 029) of a subject in a project
     /// group or one of its pools; `None` for a team-level subject.
     pub project_id: Option<String>,
 }

@@ -742,7 +742,7 @@ async fn a_sub_group_takes_its_parents_account_and_round_trips_parent_id() {
 
 #[tokio::test]
 async fn groups_nest_at_most_three_levels_deep() {
-    // ADR 028: a parent may have a parent only when that one is top-level.
+    // ADR 029: a parent may have a parent only when that one is top-level.
     let store = KeyStore::in_memory().await.expect("open store");
     let team = store.create_group(new_group("team")).await.expect("team");
     let sub = store

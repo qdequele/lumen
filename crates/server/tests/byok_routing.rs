@@ -1463,7 +1463,7 @@ async fn cold_start_retry_on_the_provider_policy_bills_once() {
 
 #[tokio::test]
 async fn a_projects_keys_use_its_project_group_team_keys_only() {
-    // ADR 028: a key in a project (its project group or one of its pools)
+    // ADR 029: a key in a project (its project group or one of its pools)
     // uses the project group's team keys, never the lease's; the lease's
     // own keys never use the project's.
     const PROJECT: &str = "11111111-2222-4333-8444-555555555555";

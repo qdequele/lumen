@@ -828,7 +828,7 @@ async fn an_admin_write_never_hides_an_older_write_from_the_refresher() {
     assert_eq!(h.resilience.account_generation(), 2);
 }
 
-/// ADR 028: a project has its own document, hash and keys. Its keys resolve
+/// ADR 029: a project has its own document, hash and keys. Its keys resolve
 /// the project's models only; the account's keys never see them.
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // one linear scenario: setup, writes, reads, calls
@@ -970,7 +970,7 @@ async fn a_project_has_its_own_virtual_models() {
     assert!(rows.iter().any(|r| r.project_ref == P1));
 }
 
-/// ADR 028: a project's virtual models live and die with its project group.
+/// ADR 029: a project's virtual models live and die with its project group.
 /// Without a live project group the project-scoped routes answer the
 /// unknown-id 404, and deleting the project group drops its document in
 /// this process and in every other one sharing the database, so a project

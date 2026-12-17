@@ -1,4 +1,4 @@
--- Project groups (ADR 028): a group may carry the control-plane project it
+-- Project groups (ADR 029): a group may carry the control-plane project it
 -- belongs to. Set on a project group (a direct child of a top-level group
 -- with an account_ref) and copied onto its pools. NULL = no project. Set at
 -- creation, never changed.

@@ -144,7 +144,7 @@ pub struct GroupRecord {
     /// `account_ref` is its parent's, and its bandwidth is charged at the
     /// parent's rate.
     pub parent_id: Option<String>,
-    /// The control-plane project this group belongs to (ADR 028): set on a
+    /// The control-plane project this group belongs to (ADR 029): set on a
     /// project group (a direct child of a top-level group with an
     /// `account_ref`) and copied onto its pools. `None` outside a project.
     /// Set at creation and never changed.
@@ -169,10 +169,10 @@ pub struct NewGroup {
     /// Opaque control-plane account reference (ADR 015). Refused on a
     /// sub-group, which takes its parent's.
     pub account_ref: Option<String>,
-    /// Create a sub-group of this group (ADR 020, ADR 028): a top-level
+    /// Create a sub-group of this group (ADR 020, ADR 029): a top-level
     /// group, or a group whose own parent is top-level.
     pub parent_id: Option<String>,
-    /// Make this a project group (ADR 028): only on a direct child of a
+    /// Make this a project group (ADR 029): only on a direct child of a
     /// top-level group that has an `account_ref`. A pool inherits its
     /// project group's, and refuses one of its own.
     pub project_ref: Option<String>,
@@ -196,7 +196,7 @@ pub struct GroupPatch {
     #[allow(clippy::option_option)]
     #[serde(default, deserialize_with = "double_option")]
     pub parent_id: Option<Option<String>>,
-    /// Read only to refuse it: a group's project never changes (ADR 028).
+    /// Read only to refuse it: a group's project never changes (ADR 029).
     #[allow(clippy::option_option)]
     #[serde(default, deserialize_with = "double_option")]
     pub project_ref: Option<Option<String>>,
@@ -224,7 +224,7 @@ pub enum DeleteGroupOutcome {
 pub struct AccountModelsRow {
     /// The account (canonical lowercase UUID).
     pub account_ref: String,
-    /// The project (ADR 028); empty for the account-wide document.
+    /// The project (ADR 029); empty for the account-wide document.
     pub project_ref: String,
     /// The JSON array of virtual-model objects.
     pub document: String,
@@ -244,7 +244,7 @@ impl AccountModelsRow {
 }
 
 /// The in-memory key of the virtual models of `account` (ADR 022), or of
-/// one of its projects (ADR 028): the account alone for the account-wide
+/// one of its projects (ADR 029): the account alone for the account-wide
 /// document (`project` empty), else `<account>/<project>`. A `project_ref`
 /// never contains `/`, so two scopes never share a key.
 #[must_use]
@@ -402,7 +402,7 @@ fn validate_limits(
 /// owner that never wrote one (ADR 022).
 pub const EMPTY_VIRTUAL_MODELS: &str = "[]";
 
-/// A `project_ref` is a UUID (ADR 028), in any case; it is stored
+/// A `project_ref` is a UUID (ADR 029), in any case; it is stored
 /// lowercase. Anything else could never be reached: the
 /// `X-Lumen-Project-Ref` header of a project-scoped call must be a UUID.
 /// A UUID has no `/` either, so the in-memory virtual-model scope
@@ -591,7 +591,7 @@ pub struct UsageFilter {
     /// Only rows of groups with this `account_ref` (platform contract v2
     /// section 8.3); rows with no group never match.
     pub account_ref: Option<String>,
-    /// Only rows of groups with this `project_ref` (ADR 028); rows with no
+    /// Only rows of groups with this `project_ref` (ADR 029); rows with no
     /// group never match.
     pub project_ref: Option<String>,
     /// Window start, unix seconds (inclusive).
@@ -866,7 +866,7 @@ pub struct KeyListFilter {
     /// visible to their account.
     pub scope_account_ref: Option<String>,
     /// Only keys whose group belongs to this project (the admin project
-    /// scope, ADR 028). Applied on top of `scope_account_ref`.
+    /// scope, ADR 029). Applied on top of `scope_account_ref`.
     pub scope_project_ref: Option<String>,
 }
 
@@ -921,9 +921,9 @@ pub struct GroupListFilter {
     /// Only groups of this account (the admin account scope). Applied on top
     /// of `account_ref`: asking for another account narrows to nothing.
     pub scope_account_ref: Option<String>,
-    /// Only groups of this project (ADR 028), as a query filter.
+    /// Only groups of this project (ADR 029), as a query filter.
     pub project_ref: Option<String>,
-    /// Only groups of this project (the admin project scope, ADR 028).
+    /// Only groups of this project (the admin project scope, ADR 029).
     /// Applied on top of `project_ref`, like `scope_account_ref`.
     pub scope_project_ref: Option<String>,
 }
@@ -1776,13 +1776,13 @@ impl KeyStore {
     /// Create a budget group. Groups have no secret: the record is the whole
     /// story.
     ///
-    /// With `parent_id` the group is a sub-group (ADR 020, ADR 028). The
+    /// With `parent_id` the group is a sub-group (ADR 020, ADR 029). The
     /// parent must be live ([`AuthError::UnknownGroup`] otherwise) and either
     /// top-level or the child of a top-level group: chains are at most three
     /// groups deep ([`AuthError::SubGroupRule`]). The sub-group copies the
     /// parent's `account_ref` and `project_ref`.
     ///
-    /// With `project_ref` it is a project group (ADR 028): the parent must be
+    /// With `project_ref` it is a project group (ADR 029): the parent must be
     /// a top-level group with an `account_ref`, and the account has no other
     /// live project group for that project ([`AuthError::SubGroupRule`]).
     ///
@@ -1905,7 +1905,7 @@ impl KeyStore {
         .await?)
     }
 
-    /// The live project group of `project` in `account` (ADR 028): the
+    /// The live project group of `project` in `account` (ADR 029): the
     /// group with that `project_ref` whose parent is top-level. `None` when
     /// the project has none.
     ///
@@ -1931,7 +1931,7 @@ impl KeyStore {
         .await?)
     }
 
-    /// Whether `group` is a project group (ADR 028): it carries a
+    /// Whether `group` is a project group (ADR 029): it carries a
     /// `project_ref` and its parent is top-level. A pool carries its
     /// project's `project_ref` too, but its parent is the project group.
     ///
@@ -2208,7 +2208,7 @@ impl KeyStore {
         }
     }
 
-    /// When `id` is a project group (ADR 028), drop its project's virtual
+    /// When `id` is a project group (ADR 029), drop its project's virtual
     /// models with it, so a project group recreated for the same project
     /// starts empty. The row is not removed but emptied: the empty document
     /// with the hash of a project that never wrote one, under a new
@@ -3270,7 +3270,7 @@ impl KeyStore {
     // ---- Account virtual models (ADR 022) ------------------------------------
 
     /// One account's stored document (`project_ref` empty), or one of its
-    /// projects' (ADR 028); `None` when it never wrote one.
+    /// projects' (ADR 029); `None` when it never wrote one.
     ///
     /// # Errors
     /// A database error.

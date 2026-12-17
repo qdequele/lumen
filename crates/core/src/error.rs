@@ -272,11 +272,11 @@ pub enum BudgetScope {
     Key,
     /// The budget group (shared parent pool) the key belongs to.
     Group,
-    /// The top-level pool above the key's group (ADR 020, ADR 028); on the
+    /// The top-level pool above the key's group (ADR 020, ADR 029); on the
     /// hosted gateway, the team's credit lease.
     ParentGroup,
     /// The middle pool between the key's group and the top-level one (ADR
-    /// 028): on the hosted gateway, the project group of a key in one of its
+    /// 029): on the hosted gateway, the project group of a key in one of its
     /// pools.
     ProjectGroup,
 }

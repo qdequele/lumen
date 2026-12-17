@@ -8,7 +8,7 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Added
 
-- **Project groups** ([ADR 028](docs/adr/028-project-groups.md)): budget
+- **Project groups** ([ADR 029](docs/adr/029-project-groups.md)): budget
   groups nest three levels deep, so a Lab team's lease can hold one
   **project group** per project (`project_ref`, a UUID stored lowercase,
   set at creation on a direct child of a top-level group with an
@@ -37,6 +37,25 @@ All notable changes to LUMEN are documented here. The format is based on
   the project in a top-level `project_id` for a key, project group or pool
   of a project; `account_id` stays the lease's account. The vendored Lab
   events schema follows the Lab's, which lists `project_id`.
+- **Google Gemini decision models** (ADR 028): the `google` kind serves
+  `decisions`, so `gemini-decision-1` and `gemini-decision-2` can be
+  configured with `capabilities = ["decisions"]` and served by
+  `POST /v1/decisions` (and as rerank `remap` targets and virtual model
+  targets), on `POST {base_url}/v1beta/decisions` with the provider's
+  `x-goog-api-key`. Clients keep sending the OpenAI or TypeSafe format; each
+  question goes to Google under a positional id with its text fields as
+  strings, images as `input` blocks, and answers come back under the
+  client's ids. Usage is Google's `total_input_tokens` (estimated and flagged
+  when missing). Limits: 1,000 questions, `choice` and `score` 2 to 255,
+  `instructions` required. Price both at `cost_per_1m_input = 0.10`. A
+  blocked input (Google's 4xx with `error.code` `safety`,
+  `prohibited_content`, `blocklist`, `image_safety` or `content_blocked`) is
+  a content-filter refusal, `400 LM-2013`, which
+  `fallback_on = ["content_filter"]` fails over on. An image that is not a
+  `data:<mime>;base64,` URL is `400 LM-1001` before any call (a remote
+  `http(s)` one stays `LM-2004` at the edge). Google's error messages are
+  never logged (they can quote a question), only the status and its
+  `error.code`.
 
 ### Changed
 
@@ -44,6 +63,9 @@ All notable changes to LUMEN are documented here. The format is based on
   `account_virtual_models` with the primary key `(account_ref,
   project_ref)`; existing documents become the account-wide ones
   (`project_ref` empty). Forward-only, no operator step.
+- **A body in Google's decisions format** (`input` with a `questions`
+  object) gets an `LM-1001` that names Google's format and says to send the
+  OpenAI or TypeSafe format, instead of the generic format message.
 
 ## [0.15.0] - 2026-12-12
 

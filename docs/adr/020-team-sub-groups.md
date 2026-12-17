@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-11-06
 - Builds on: ADR 009, ADR 015, ADR 018
-- Amended by: ADR 028 (depth, team provider keys)
+- Amended by: ADR 029 (depth, team provider keys)
 
 ## Context
 

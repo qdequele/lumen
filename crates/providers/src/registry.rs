@@ -26,6 +26,7 @@ use crate::bedrock::{self, BedrockProvider};
 use crate::cloudflare::CloudflareRerankProvider;
 use crate::cohere::CohereProvider;
 use crate::decisions::family::FamilyDecisionProvider;
+use crate::decisions::google::GoogleDecisionProvider;
 use crate::decisions::openai::OpenAiDecisionProvider;
 use crate::document_ai::{self, DocumentAiProvider};
 use crate::elevenlabs::ElevenLabsProvider;
@@ -1691,11 +1692,18 @@ fn build_providers(
             // API, same instance and key (ADR 024, 2026-12-02 amendment).
             let image: Arc<dyn ImageProvider> = provider.clone();
             let embed: Arc<dyn EmbeddingProvider> = provider;
+            // Gemini decision models (`gemini-decision-*`, ADR 028), same key.
+            let decisions: Arc<dyn DecisionProvider> = Arc::new(GoogleDecisionProvider::new(
+                client.clone(),
+                spec.name.clone(),
+                spec.base_url.clone(),
+                spec.api_key.clone(),
+            ));
             Ok(BuiltProviders {
                 chat: Some(chat),
                 embed: Some(embed),
                 rerank: None,
-                decisions: None,
+                decisions: Some(decisions),
                 image: Some(image),
                 transcribe: None,
                 ocr: None,

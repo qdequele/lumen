@@ -52,7 +52,7 @@ impl Write for BufGuard {
     }
 }
 
-fn config(typesafe: &str, luna: &str, decider: &str) -> Config {
+fn config(typesafe: &str, luna: &str, decider: &str, gemini: &str) -> Config {
     let toml = format!(
         r#"
         [[providers]]
@@ -86,6 +86,17 @@ fn config(typesafe: &str, luna: &str, decider: &str) -> Config {
         upstream_id = "decider-1"
         capabilities = ["decisions"]
 
+        [[providers]]
+        name = "google"
+        kind = "google"
+        base_url = "{gemini}"
+        api_key_env = "LUMEN_TEST_PRIVACY_KEY_UNUSED"
+        [[providers.models]]
+        id = "google/gemini-decision-2"
+        upstream_id = "gemini-decision-2"
+        capabilities = ["decisions"]
+        modalities = ["text", "image"]
+
         [[virtual_models]]
         id = "lumen/luna-first"
         capability = "decisions"
@@ -107,6 +118,29 @@ async fn post(base: &str, route: &str, body: &str) -> reqwest::Response {
         .send()
         .await
         .expect("send")
+}
+
+/// Google (ADR 028): answers a first call, then blocks the input.
+async fn gemini_upstream() -> MockServer {
+    let gemini = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            r#"{"answers":{"q0":{"type":"noul","noul":0.4,"confidence":0.6}},"usage":{"total_input_tokens":7,"total_output_tokens":0,"total_tokens":7}}"#,
+            "application/json",
+        ))
+        .up_to_n_times(1)
+        .mount(&gemini)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(400).set_body_raw(
+            r#"{"error":{"code":"safety","message":"Request blocked: question SECRET-QUESTION about SECRET-INPUT"}}"#,
+            "application/json",
+        ))
+        .mount(&gemini)
+        .await;
+    gemini
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -149,7 +183,9 @@ async fn decisions_content_never_reaches_the_logs() {
         .mount(&decider)
         .await;
 
-    let config = config(&typesafe.uri(), &luna.uri(), &decider.uri());
+    let gemini = gemini_upstream().await;
+
+    let config = config(&typesafe.uri(), &luna.uri(), &decider.uri(), &gemini.uri());
     let mut specs = config.provider_specs();
     for spec in &mut specs {
         spec.api_key = Some(KEY.to_owned());
@@ -170,12 +206,17 @@ async fn decisions_content_never_reaches_the_logs() {
     // A choice of one option: OpenAI is skipped, Perplexity answers.
     let skipped = r#"{"model":"luna-first","state":"SECRET-INPUT","questions":{"c":{"type":"choice","instructions":"SECRET-QUESTION","criteria":{"only":null}}}}"#;
 
+    let gemini_body = r#"{"model":"google/gemini-decision-2","input":[{"role":"user","content":[{"type":"input_text","text":"SECRET-INPUT"},{"type":"input_image","image_url":"data:image/png;base64,AA"}]}],"questions":[{"type":"predicate","instructions":"SECRET-QUESTION"}]}"#;
+
     let cases = [
         ("/v1/decisions", typesafe_ok, 200),
         ("/v1/decisions", openai_ok, 200),
         ("/v1/decisions", openai_invalid, 400),
         ("/v1/decisions", typesafe_invalid, 400),
         ("/v1/decisions", skipped, 200),
+        ("/v1/decisions", gemini_body, 200),
+        // Google's safety block: a content-filter refusal (LM-2013).
+        ("/v1/decisions", gemini_body, 400),
     ];
     for (route, body, status) in cases {
         let resp = post(&base, route, body).await;

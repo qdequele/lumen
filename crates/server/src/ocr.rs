@@ -76,7 +76,7 @@ async fn run(
 ) -> Result<Response, ApiError> {
     // A deprecated bare id resolves to its `provider/model` id. An account
     // key also resolves its account's own virtual models (ADR 022), a
-    // project key its project's (ADR 028).
+    // project key its project's (ADR 029).
     let account = key.as_deref().and_then(|k| k.0.virtual_models_scope());
     let account = account.as_deref().map(String::as_str);
     let client_model = state.resilience.canonical_model_for(account, &req.model);
