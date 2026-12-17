@@ -56,6 +56,9 @@ pub struct UsageDelta {
     pub key_id: String,
     /// The key's group `account_ref` (the Lab account id).
     pub account_ref: String,
+    /// The `project_ref` of the key's group (ADR 029), when it is in a
+    /// project.
+    pub project_ref: Option<String>,
     /// The key's `external_ref` (the Lab key id), if any.
     pub external_ref: Option<String>,
     /// Spend since the watermark; zero for a window with only bandwidth or
@@ -85,6 +88,11 @@ pub struct UsageEvent {
     pub api_key_id: Option<String>,
     /// Always [`PRODUCT`].
     pub product: &'static str,
+    /// The Lab project of the key's group (ADR 029): set for a key in a
+    /// project group or one of its pools, omitted outside a project.
+    /// `account_id` stays the lease's account either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     /// LUMEN-specific payload.
     pub data: UsageEventData,
 }
@@ -117,6 +125,7 @@ impl UsageEvent {
             account_id: delta.account_ref.clone(),
             api_key_id: delta.external_ref.clone(),
             product: PRODUCT,
+            project_id: delta.project_ref.clone(),
             data: UsageEventData {
                 operation: OPERATION,
                 units: delta.units,
@@ -237,6 +246,7 @@ mod tests {
         UsageDelta {
             key_id: "k1".to_owned(),
             account_ref: "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61".to_owned(),
+            project_ref: None,
             external_ref: Some("lab-key-9".to_owned()),
             cost_micro: 1834,
             units: UsageUnits {
@@ -364,5 +374,51 @@ mod tests {
             validator.iter_errors(&extra).next().is_some(),
             "usageData forbids additional properties"
         );
+    }
+
+    const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+
+    fn vendored_schema() -> serde_json::Value {
+        serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contracts/vendor/lab/lab-events.schema.json"
+        )))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_vendored_schema_takes_a_project_id() {
+        // ADR 029: the Lab owns the envelope, which forbids unknown
+        // properties. Re-vendoring a schema without `project_id` fails here.
+        let listed = vendored_schema()["properties"]
+            .as_object()
+            .unwrap()
+            .contains_key("project_id");
+        assert!(listed, "the Lab would refuse every project key event");
+    }
+
+    #[test]
+    fn a_project_key_event_validates_and_names_the_project() {
+        let mut d = delta();
+        d.project_ref = Some(PROJECT.to_owned());
+        let schema = vendored_schema();
+        let validator = jsonschema::options()
+            .should_validate_formats(true)
+            .build(&schema)
+            .unwrap();
+        let v = serde_json::to_value(UsageEvent::from_delta(uuid_v7(5), &d)).unwrap();
+        let errors: Vec<String> = validator.iter_errors(&v).map(|e| e.to_string()).collect();
+        assert!(errors.is_empty(), "{errors:?}");
+        // A top-level `project_id`, the account unchanged (the lease's).
+        assert_eq!(v["project_id"], PROJECT);
+        assert_eq!(v["account_id"], d.account_ref);
+        assert!(v["data"].get("project_id").is_none());
+        // A key outside any project never carries it.
+        let off = serde_json::to_value(UsageEvent::from_delta(uuid_v7(5), &delta())).unwrap();
+        assert!(off.get("project_id").is_none());
+        // The schema checks it: a project id must be a UUID.
+        let mut bad = v;
+        bad["project_id"] = serde_json::json!("web");
+        assert!(validator.iter_errors(&bad).next().is_some());
     }
 }

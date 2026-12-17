@@ -158,6 +158,7 @@ async fn harness_with(a: &MockServer, b: &MockServer, extra_a: &str) -> Harness 
                 budget_max: budget,
                 account_ref: Some(account.to_owned()),
                 parent_id: None,
+                project_ref: None,
             })
             .await
             .expect("group");
@@ -1385,6 +1386,7 @@ async fn a_sub_group_key_uses_its_parents_team_key_and_bills_its_account() {
             budget_max: Some(10.0),
             account_ref: None,
             parent_id: Some(h.group_a.clone()),
+            project_ref: None,
         })
         .await
         .expect("sub-group");
@@ -1457,4 +1459,74 @@ async fn cold_start_retry_on_the_provider_policy_bills_once() {
     tokio::time::sleep(Duration::from_millis(150)).await;
     let late: i64 = h.take("lab-a").iter().map(|d| d.units.requests).sum();
     assert_eq!(late, 0, "no second settle");
+}
+
+#[tokio::test]
+async fn a_projects_keys_use_its_project_group_team_keys_only() {
+    // ADR 029: a key in a project (its project group or one of its pools)
+    // uses the project group's team keys, never the lease's; the lease's
+    // own keys never use the project's.
+    const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+    let (a, b) = servers().await;
+    mount_ok(&a, TEAM_1).await;
+    mount_ok(&a, TEAM_2).await;
+    mount_ok(&a, PLATFORM).await;
+    let h = harness(&a, &b).await;
+    let store = &h.runtime.store;
+    let project_group = store
+        .create_group(NewGroup {
+            name: "project".to_owned(),
+            budget_max: None,
+            account_ref: None,
+            parent_id: Some(h.group_a.clone()),
+            project_ref: Some(PROJECT.to_owned()),
+        })
+        .await
+        .expect("project group");
+    let pool = store
+        .create_group(NewGroup {
+            name: "pool".to_owned(),
+            budget_max: None,
+            account_ref: None,
+            parent_id: Some(project_group.id.clone()),
+            project_ref: None,
+        })
+        .await
+        .expect("pool");
+    h.runtime
+        .keys
+        .upsert_groups(&[pool.clone(), project_group.clone()]);
+    let (plain, record) = store
+        .create_key(NewKey {
+            name: "pool-key".to_owned(),
+            group_id: Some(pool.id.clone()),
+            external_ref: Some("lab-pool".to_owned()),
+            ..NewKey::default()
+        })
+        .await
+        .expect("key");
+    h.runtime.keys.upsert(hash_key(plain.reveal()), &record);
+    let pool_key = plain.reveal().to_owned();
+
+    // Only the lease has a team key: the project's keys pay the platform.
+    h.add_key(&h.group_a, "a", TEAM_1).await;
+    let (status, body) = h.chat(&pool_key, "a/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        hits(&a, TEAM_1).await,
+        0,
+        "the lease's team key served a project"
+    );
+    assert_eq!(hits(&a, PLATFORM).await, 1);
+
+    // The project group's own team key serves its pool's keys...
+    h.add_key(&project_group.id, "a", TEAM_2).await;
+    let (status, body) = h.chat(&pool_key, "a/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&a, TEAM_2).await, 1);
+    // ...and never the lease's own keys.
+    let (status, _) = h.chat(&h.key_a, "a/model-a").await;
+    assert_eq!(status, 200);
+    assert_eq!(hits(&a, TEAM_1).await, 1);
+    assert_eq!(hits(&a, TEAM_2).await, 1);
 }

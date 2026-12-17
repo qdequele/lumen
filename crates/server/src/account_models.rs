@@ -49,7 +49,7 @@ pub fn document_hash(text: &str) -> String {
 /// The version of an account that never wrote a document.
 #[must_use]
 pub fn empty_hash() -> String {
-    document_hash("[]")
+    document_hash(lumen_auth::store::EMPTY_VIRTUAL_MODELS)
 }
 
 /// One account's virtual models: the stored configs and their compiled table.
@@ -83,10 +83,11 @@ pub type ParsedRow = (String, Vec<VirtualModelConfig>, String, i64);
 #[must_use]
 pub fn parse_row(row: AccountModelsRow) -> Option<ParsedRow> {
     match serde_json::from_str::<Vec<VirtualModelConfig>>(&row.document) {
-        Ok(configs) => Some((row.account_ref, configs, row.hash, row.generation)),
+        Ok(configs) => Some((row.scope_key(), configs, row.hash, row.generation)),
         Err(error) => {
             tracing::warn!(
                 account = %row.account_ref,
+                project = %row.project_ref,
                 generation = row.generation,
                 line = error.line(),
                 column = error.column(),
@@ -161,6 +162,7 @@ mod tests {
     fn a_corrupt_row_is_skipped() {
         let row = AccountModelsRow {
             account_ref: "a".to_owned(),
+            project_ref: String::new(),
             document: "{not json".to_owned(),
             hash: "h".to_owned(),
             generation: 1,

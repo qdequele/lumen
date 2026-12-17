@@ -8,6 +8,35 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Added
 
+- **Project groups** ([ADR 029](docs/adr/029-project-groups.md)): budget
+  groups nest three levels deep, so a Lab team's lease can hold one
+  **project group** per project (`project_ref`, a UUID stored lowercase,
+  set at creation on a direct child of a top-level group with an
+  `account_ref`, one per project, never changed) with the project's **pools** under it. Pools inherit the
+  `account_ref` and the `project_ref`. A key in a pool is admitted against
+  its own budget, the pool, the project group and the lease; a refusal at
+  any level unwinds every reservation, and the middle level refuses with
+  `LM-4001` "budget exceeded for this key's project group". Settle, refunds
+  and bandwidth (at the lease's rate) reach every level. A pool whose
+  project group is missing, or a deeper chain, fails closed (`LM-5001`).
+  Admission of a key three levels deep costs about 40 ns (admit plus
+  settle) against 29 ns two levels deep, which is unchanged.
+- **`X-Lumen-Project-Ref`**: next to `X-Lumen-Account-Ref`, it scopes the
+  admin surface to one project (keys, groups, usage report and export,
+  team provider keys, virtual models). Another project's ids are the
+  unknown-id 404; a group created without `parent_id` lands under the
+  project group; the project group itself is read-only to its project
+  (`403 LM-4005` on its `PATCH`, `DELETE` and grant). Alone, or not a UUID,
+  it is `400 LM-1001`. `GET /admin/groups` takes `?project_ref=` (a UUID,
+  else `400 LM-1001`).
+- A project's keys use the **team provider keys** of their project group,
+  never the lease's, and their project's **own virtual models**, never the
+  account-wide ones. A project's virtual models need its live project group
+  (`404 LM-1003` otherwise) and are dropped with it. Lab budget alerts cover project groups and pools.
+- `usage.recorded`, `budget.threshold` and `budget.exhausted` events name
+  the project in a top-level `project_id` for a key, project group or pool
+  of a project; `account_id` stays the lease's account. The vendored Lab
+  events schema follows the Lab's, which lists `project_id`.
 - **Google Gemini decision models** (ADR 028): the `google` kind serves
   `decisions`, so `gemini-decision-1` and `gemini-decision-2` can be
   configured with `capabilities = ["decisions"]` and served by
@@ -30,6 +59,10 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Changed
 
+- **Migration 0023** adds `budget_groups.project_ref` and rebuilds
+  `account_virtual_models` with the primary key `(account_ref,
+  project_ref)`; existing documents become the account-wide ones
+  (`project_ref` empty). Forward-only, no operator step.
 - **A body in Google's decisions format** (`input` with a `questions`
   object) gets an `LM-1001` that names Google's format and says to send the
   OpenAI or TypeSafe format, instead of the generic format message.

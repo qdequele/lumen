@@ -3,9 +3,9 @@
 //! Every authenticated request admits a reservation against its key (and,
 //! when the key is in a group, against the group pool) and settles it with
 //! the real cost. Both are lock-free atomics in memory; this measures that
-//! pair on one thread, for a lone key and for a key in a group, so a change
-//! to the accounting (such as the ADR 015 settled-cost counter) shows up as
-//! a number.
+//! pair on one thread, for a lone key, a key in a group and a key in a
+//! sub-group of a group (ADR 020), so a change to the accounting (such as
+//! the ADR 015 settled-cost counter) shows up as a number.
 //!
 //! A third bench runs one thread per core, each on its OWN key, picking keys
 //! that sit next to each other in memory. The keys never contend logically,
@@ -26,29 +26,36 @@ use lumen_auth::store::{KeyStore, NewGroup, NewKey};
 /// Unix seconds passed to `admit` (fixed: the minute window never rolls).
 const NOW: i64 = 1_800_000_000;
 
-/// One key with a budget, optionally in a budgeted group, loaded as boot
-/// does. Budgets are large enough that no iteration count exhausts them.
-fn entry(in_group: bool) -> Arc<KeyEntry> {
+/// One key with a budget in a chain of `depth` budgeted groups (0: no
+/// group, 1: a top-level group, 2: a project group under one, 3: a pool
+/// of that project), loaded as boot does. Budgets are large enough that no
+/// iteration count exhausts them.
+const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
+const PROJECT: &str = "11111111-2222-4333-8444-555555555555";
+
+fn entry(depth: usize) -> Arc<KeyEntry> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("tokio runtime");
     runtime.block_on(async {
         let store = KeyStore::in_memory().await.expect("in-memory store");
-        let group_id = if in_group {
+        let mut group_id: Option<String> = None;
+        for level in 0..depth {
             let group = store
                 .create_group(NewGroup {
-                    name: "lease".to_owned(),
+                    name: format!("level-{level}"),
                     budget_max: Some(1e9),
-                    account_ref: None,
-                    parent_id: None,
+                    // A lease with an account, so level 1 may name a project
+                    // and level 2 is its pool (ADR 029).
+                    account_ref: (level == 0).then(|| ACCOUNT.to_owned()),
+                    project_ref: (level == 1).then(|| PROJECT.to_owned()),
+                    parent_id: group_id.take(),
                 })
                 .await
                 .expect("create group");
-            Some(group.id)
-        } else {
-            None
-        };
+            group_id = Some(group.id);
+        }
         let (plain, _) = store
             .create_key(NewKey {
                 name: "bench".to_owned(),
@@ -153,11 +160,13 @@ fn run_parallel(entries: &[Arc<KeyEntry>], iters: u64) -> Duration {
 }
 
 fn benches(c: &mut Criterion) {
-    for (name, in_group) in [
-        ("admit_settle_key", false),
-        ("admit_settle_key_in_group", true),
+    for (name, depth) in [
+        ("admit_settle_key", 0),
+        ("admit_settle_key_in_group", 1),
+        ("admit_settle_key_in_sub_group", 2),
+        ("admit_settle_key_in_pool", 3),
     ] {
-        let key = entry(in_group);
+        let key = entry(depth);
         c.bench_function(name, |b| {
             b.iter(|| {
                 let reservation = key

@@ -23,6 +23,7 @@ async fn runtime(billing: bool, in_group: bool) -> (Arc<AuthRuntime>, String, St
             budget_max: Some(10.0),
             account_ref: Some(ACCOUNT.to_owned()),
             parent_id: None,
+            project_ref: None,
         })
         .await
         .unwrap();
@@ -297,6 +298,7 @@ async fn a_lab_budget_alert_is_written_with_the_spend_that_crossed_it() {
             budget_max: Some(1.0),
             account_ref: None,
             parent_id: Some(lease.clone()),
+            project_ref: None,
         })
         .await
         .unwrap();

@@ -599,3 +599,99 @@ async fn a_sub_group_has_no_team_key_routes() {
     let (status, body) = h.list(&team).await;
     assert_eq!(status, 200, "{body}");
 }
+
+#[tokio::test]
+async fn a_project_group_has_its_own_team_keys_and_its_pools_none() {
+    // ADR 029: a project group holds the team keys of its project; its pools
+    // have none of their own, and another project's group is unknown.
+    const P1: &str = "11111111-2222-4333-8444-555555555555";
+    const P2: &str = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    let h = spawn(CONFIG_TOML).await;
+    let lease = h.group(ACCOUNT_A).await;
+    let mut project_groups = Vec::new();
+    for project in [P1, P2] {
+        let (status, group) = h
+            .call(
+                reqwest::Method::POST,
+                "/admin/groups",
+                Some(ACCOUNT_A),
+                Some(json!({"name": "project", "parent_id": lease, "project_ref": project})),
+            )
+            .await;
+        assert_eq!(status, 201, "{group}");
+        project_groups.push(group["id"].as_str().expect("id").to_owned());
+    }
+    let (status, pool) = h
+        .call(
+            reqwest::Method::POST,
+            "/admin/groups",
+            Some(ACCOUNT_A),
+            Some(json!({"name": "pool", "parent_id": project_groups[0]})),
+        )
+        .await;
+    assert_eq!(status, 201, "{pool}");
+    let pool = pool["id"].as_str().expect("id").to_owned();
+
+    let as_project = |method: reqwest::Method, path: String, project: &str, body: Option<Value>| {
+        let mut req = h
+            .client
+            .request(method, format!("{}{path}", h.base))
+            .bearer_auth(MASTER)
+            .header(HEADER, ACCOUNT_A)
+            .header("X-Lumen-Project-Ref", project);
+        if let Some(body) = body {
+            req = req.json(&body);
+        }
+        async move {
+            let resp = req.send().await.expect("send");
+            let status = resp.status().as_u16();
+            (status, resp.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+
+    // The project adds a team key to its own project group.
+    let pg = &project_groups[0];
+    let (status, body) = as_project(
+        reqwest::Method::POST,
+        format!("/admin/groups/{pg}/byok/openai-main/keys"),
+        P1,
+        Some(json!({"key": SECRET, "label": "p1"})),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, listing) = as_project(
+        reqwest::Method::GET,
+        format!("/admin/groups/{pg}/byok"),
+        P1,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listing}");
+    assert_eq!(
+        provider(&listing, "openai-main")["keys"]
+            .as_array()
+            .expect("keys")
+            .len(),
+        1
+    );
+    // The account scope reaches it too.
+    let (status, _) = h
+        .call(
+            reqwest::Method::GET,
+            &format!("/admin/groups/{pg}/byok"),
+            Some(ACCOUNT_A),
+            None,
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    // A pool, and the other project's group, are unknown.
+    for (path, project) in [
+        (format!("/admin/groups/{pool}/byok"), P1),
+        (format!("/admin/groups/{pg}/byok"), P2),
+        (format!("/admin/groups/{lease}/byok"), P1),
+    ] {
+        let (status, body) = as_project(reqwest::Method::GET, path.clone(), project, None).await;
+        assert_eq!(status, 404, "{path}: {body}");
+    }
+}

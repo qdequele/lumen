@@ -433,6 +433,7 @@ pub async fn list_keys(
         include_deleted: params.include_deleted,
         external_ref: params.external_ref,
         scope_account_ref: scope.account().map(str::to_owned),
+        scope_project_ref: scope.project().map(str::to_owned),
     };
     let Some(page) = page else {
         let keys = auth
@@ -605,6 +606,28 @@ pub async fn create_group(
     let mut params = json_body(&state, payload)?;
     params.validate().map_err(GatewayError::InvalidRequest)?;
     let auth = runtime(&state)?;
+    // Under a project scope (ADR 029) a group is always a pool of the
+    // project: never a top-level group, never a project group.
+    if let (Some(account), Some(project)) = (scope.account(), scope.project()) {
+        if params.project_ref.is_some() || params.account_ref.is_some() {
+            return Err(GatewayError::InvalidRequest(
+                "`project_ref` and `account_ref` cannot be set on a call scoped by X-Lumen-Project-Ref"
+                    .to_owned(),
+            )
+            .into());
+        }
+        if params.parent_id.is_none() {
+            let project_group = auth
+                .store
+                .find_project_group(account, project)
+                .await
+                .map_err(|e| internal(&e))?
+                .ok_or_else(|| {
+                    GatewayError::NotFound(format!("no project group for project '{project}'"))
+                })?;
+            params.parent_id = Some(project_group.id);
+        }
+    }
     // A sub-group (ADR 020) takes its parent's account: on a scoped call the
     // parent must be the account's (a foreign one is the unknown-id 404),
     // and the store copies its `account_ref`.
@@ -651,6 +674,10 @@ pub struct ListGroupsParams {
     /// Only the sub-groups of this group (ADR 020).
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Only the groups of this project: its project group and pools (ADR
+    /// 029).
+    #[serde(default)]
+    pub project_ref: Option<String>,
     /// Page size, 1 to 1000 (ADR 023). Absent with no `cursor`: the whole
     /// listing.
     #[serde(default)]
@@ -668,6 +695,9 @@ pub async fn list_groups(
     params: Result<Query<ListGroupsParams>, QueryRejection>,
 ) -> Result<(HeaderMap, Json<Vec<GroupRecord>>), ApiError> {
     let Query(params) = params.map_err(|e| GatewayError::InvalidRequest(e.body_text()))?;
+    if let Some(project) = params.project_ref.as_deref() {
+        lumen_auth::store::validate_project_ref(project).map_err(GatewayError::InvalidRequest)?;
+    }
     let page = page_request(params.limit, params.cursor.as_deref())?;
     let auth = runtime(&state)?;
     // Filtered in SQL (bound parameters), not over every row in memory.
@@ -678,6 +708,10 @@ pub async fn list_groups(
             .account_ref
             .map(lumen_auth::billing::canonical_account_ref),
         parent_id: params.parent_id,
+        project_ref: params
+            .project_ref
+            .map(lumen_auth::billing::canonical_account_ref),
+        scope_project_ref: scope.project().map(str::to_owned),
         // Applied on top of the query filter, so `?account_ref=<other>` on
         // a scoped call narrows to nothing rather than widening the scope.
         scope_account_ref: scope.account().map(str::to_owned),
@@ -751,7 +785,7 @@ pub async fn patch_group(
     patch.validate().map_err(GatewayError::InvalidRequest)?;
     let shared = runtime_arc(&state)?;
     let auth = shared.as_ref();
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     if scope.account().is_some() && patch.account_ref.is_some() {
         return Err(GatewayError::InvalidRequest(
             "`account_ref` cannot change on a scoped call".to_owned(),
@@ -800,7 +834,7 @@ pub async fn delete_group(
     scope: AccountScope,
 ) -> Result<StatusCode, ApiError> {
     let auth = runtime(&state)?;
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     let _sync = auth.keys.sync_guard().await;
     let outcome = auth
         .store
@@ -808,7 +842,33 @@ pub async fn delete_group(
         .await
         .map_err(|e| internal(&e))?;
     match outcome {
-        DeleteGroupOutcome::Deleted(_) => {
+        DeleteGroupOutcome::Deleted(record) => {
+            // A project group's virtual models went with it (ADR 029): the
+            // store emptied the document; install that here now, other
+            // processes take it at their next refresh.
+            if let (Some(account), Some(project)) = (&record.account_ref, &record.project_ref) {
+                match auth
+                    .store
+                    .load_account_virtual_models(account, project)
+                    .await
+                {
+                    Ok(row) => {
+                        let parsed: Vec<_> = row
+                            .into_iter()
+                            .filter_map(crate::account_models::parse_row)
+                            .collect();
+                        if !parsed.is_empty() {
+                            state.resilience.install_accounts(parsed, false);
+                        }
+                    }
+                    Err(error) => tracing::warn!(
+                        group_id = %id,
+                        %error,
+                        "failed to reload the project's virtual models after deleting its group; \
+                         the refresher will"
+                    ),
+                }
+            }
             // Evict from the live table and flush the final pool spend now:
             // once the entry is gone the periodic flusher never sees this id
             // again (mirrors `delete_key`).
@@ -923,7 +983,7 @@ pub async fn grant_group(
 ) -> Result<Json<GroupRecord>, ApiError> {
     let amount = validated_grant_amount(&state, payload)?;
     let auth = runtime(&state)?;
-    scope.guard_group(&auth.store, &id).await?;
+    scope.guard_group_write(&auth.store, &id).await?;
     let _sync = auth.keys.sync_guard().await;
     let record = auth
         .store
@@ -1403,6 +1463,7 @@ pub async fn usage_report(
         // AND-ed with every query filter, so naming another account's key
         // or group on a scoped call matches nothing.
         account_ref: scope.account().map(str::to_owned),
+        project_ref: scope.project().map(str::to_owned),
         since,
         until,
         // One extra row detects truncation without a second COUNT query.
@@ -1517,6 +1578,7 @@ pub async fn usage_export(
             params.cursor,
             i64::from(limit),
             scope.account(),
+            scope.project(),
         )
         .await
         .map_err(|e| internal(&e))?;
@@ -2429,14 +2491,24 @@ pub struct VirtualModelsList {
     pub hash: String,
 }
 
+/// The owner of an account-scoped virtual-model call: the account, or its
+/// project under `X-Lumen-Project-Ref` (ADR 029).
+fn owner<'a>(account: &'a str, scope: &'a AccountScope) -> crate::account_models_admin::Owner<'a> {
+    crate::account_models_admin::Owner {
+        account,
+        project: scope.project().unwrap_or_default(),
+    }
+}
+
 /// List every virtual model (ADR 014), or with `X-Lumen-Account-Ref` the
-/// account's own (ADR 022).
+/// account's own (ADR 022), or with `X-Lumen-Project-Ref` the project's
+/// (ADR 029).
 pub async fn list_virtual_models(
     State(state): State<AppState>,
     scope: AccountScope,
 ) -> Result<Json<VirtualModelsList>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::list(&state, account).await;
+        return crate::account_models_admin::list(&state, owner(account, &scope)).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx
@@ -2481,7 +2553,7 @@ pub async fn get_virtual_model(
     Path(id): Path<String>,
 ) -> Result<Json<VirtualModelDocument>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::get(&state, account, &id).await;
+        return crate::account_models_admin::get(&state, owner(account, &scope), &id).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx
@@ -2525,7 +2597,8 @@ pub async fn put_virtual_model(
         if let Some(problem) = crate::config::virtual_id_problem(&vm.id) {
             return Err(GatewayError::InvalidRequest(problem).into());
         }
-        return crate::account_models_admin::put(&state, account, &if_match, vm).await;
+        return crate::account_models_admin::put(&state, owner(account, &scope), &if_match, vm)
+            .await;
     }
     apply_document(&state, &if_match, move |current| {
         // The only input is the client body, so a value TOML cannot spell
@@ -2626,7 +2699,8 @@ pub async fn delete_virtual_model(
 ) -> Result<StatusCode, ApiError> {
     let if_match = require_if_match(&headers)?;
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::delete(&state, account, &if_match, &id).await;
+        return crate::account_models_admin::delete(&state, owner(account, &scope), &if_match, &id)
+            .await;
     }
     apply_document(&state, &if_match, move |current| {
         config_edit::delete_virtual_model(current, &id)
@@ -2663,7 +2737,7 @@ pub async fn get_virtual_model_plan(
     Path(id): Path<String>,
 ) -> Result<Json<VirtualModelPlan>, ApiError> {
     if let Some(account) = scope.account() {
-        return crate::account_models_admin::plan(&state, account, &id).await;
+        return crate::account_models_admin::plan(&state, owner(account, &scope), &id).await;
     }
     let ctx = config_ctx(&state)?;
     let doc = ctx

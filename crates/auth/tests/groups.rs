@@ -18,6 +18,7 @@ fn new_group(name: &str) -> NewGroup {
         budget_max: Some(25.0),
         account_ref: None,
         parent_id: None,
+        project_ref: None,
     }
 }
 
@@ -58,6 +59,7 @@ async fn a_group_without_a_budget_is_a_pure_attribution_container() {
             budget_max: None,
             account_ref: None,
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("create group");
@@ -523,6 +525,7 @@ async fn sequential_grants_accumulate_on_the_same_row() {
             budget_max: Some(10.0),
             account_ref: None,
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("create group");
@@ -632,6 +635,7 @@ async fn grant_group_budget_to_an_uncapped_group_is_refused_and_writes_nothing()
             budget_max: None,
             account_ref: None,
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("create group");
@@ -710,6 +714,7 @@ const ACCOUNT: &str = "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61";
 fn sub_group(name: &str, parent_id: &str) -> NewGroup {
     NewGroup {
         parent_id: Some(parent_id.to_owned()),
+        project_ref: None,
         ..new_group(name)
     }
 }
@@ -736,17 +741,23 @@ async fn a_sub_group_takes_its_parents_account_and_round_trips_parent_id() {
 }
 
 #[tokio::test]
-async fn sub_groups_nest_one_level_deep() {
+async fn groups_nest_at_most_three_levels_deep() {
+    // ADR 029: a parent may have a parent only when that one is top-level.
     let store = KeyStore::in_memory().await.expect("open store");
     let team = store.create_group(new_group("team")).await.expect("team");
     let sub = store
         .create_group(sub_group("sub", &team.id))
         .await
         .expect("sub");
-    let nested = store.create_group(sub_group("deeper", &sub.id)).await;
+    let pool = store
+        .create_group(sub_group("pool", &sub.id))
+        .await
+        .expect("a third level");
+    assert_eq!(pool.parent_id.as_deref(), Some(sub.id.as_str()));
+    let deeper = store.create_group(sub_group("deeper", &pool.id)).await;
     assert!(
-        matches!(nested, Err(AuthError::SubGroupRule(_))),
-        "{nested:?}"
+        matches!(deeper, Err(AuthError::SubGroupRule(_))),
+        "{deeper:?}"
     );
 }
 
@@ -771,11 +782,13 @@ fn a_sub_group_cannot_name_an_account_and_a_patch_cannot_move_a_group() {
     assert!(with_ref.validate().is_err());
     let reparent = GroupPatch {
         parent_id: Some(Some("other".to_owned())),
+        project_ref: None,
         ..GroupPatch::default()
     };
     assert!(reparent.validate().is_err());
     let detach = GroupPatch {
         parent_id: Some(None),
+        project_ref: None,
         ..GroupPatch::default()
     };
     assert!(detach.validate().is_err());

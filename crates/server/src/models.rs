@@ -103,7 +103,7 @@ fn account_models(
     state: &AppState,
     key: Option<&Extension<AuthedKey>>,
 ) -> Option<std::sync::Arc<AccountModels>> {
-    let account = key.and_then(|k| k.0 .0.account_ref())?;
+    let account = key.and_then(|k| k.0 .0.virtual_models_scope())?;
     state.resilience.account_models(&account)
 }
 

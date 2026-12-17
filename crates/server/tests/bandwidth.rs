@@ -100,6 +100,7 @@ async fn harness_with_limit(registry: Arc<Registry>, body_limit: usize) -> Harne
             budget_max: Some(1000.0),
             account_ref: Some(ACCOUNT.to_owned()),
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("group");

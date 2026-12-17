@@ -49,6 +49,7 @@ pub async fn scan_key_expiry(store: &KeyStore, now_ms: i64) -> Result<usize, Aut
             Team {
                 account_id,
                 api_key_id: key.external_ref.clone(),
+                project_id: None,
             },
             &key.id,
             &key.name,

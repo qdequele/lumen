@@ -4,6 +4,7 @@
 - Date: 2026-11-08
 - Amends: ADR 014
 - Builds on: ADR 009, ADR 012, ADR 015, ADR 018, ADR 020
+- Amended by: ADR 029 (one document per project)
 
 ## Context
 

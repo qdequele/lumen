@@ -16,6 +16,7 @@ async fn group(store: &KeyStore, name: &str, account: Option<&str>) -> String {
             budget_max: None,
             account_ref: account.map(str::to_owned),
             parent_id: None,
+            project_ref: None,
         })
         .await
         .expect("create group")

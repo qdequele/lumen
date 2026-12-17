@@ -25,6 +25,7 @@ fn group(id: &str, budget_max: Option<f64>, parent_id: Option<&str>) -> GroupRec
         account_ref: None,
         bandwidth_micro_usd_per_gb: 0,
         parent_id: parent_id.map(str::to_owned),
+        project_ref: None,
     }
 }
 

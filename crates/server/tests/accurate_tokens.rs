@@ -431,7 +431,7 @@ async fn rerank_refinement_recomputes_the_cost_from_the_refined_count() {
     let mut rows = Vec::new();
     for _ in 0..250 {
         rows = store
-            .usage_export(0, i64::MAX, None, 10, None)
+            .usage_export(0, i64::MAX, None, 10, None, None)
             .await
             .expect("usage rows");
         if !rows.is_empty() {

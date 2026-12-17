@@ -56,8 +56,9 @@ async fn handle(
     // LM-1001; empty questions → LM-2011; all before any routing.
     let (format, req) = format::parse(body)?;
     // A deprecated bare id (`gpt-4o`) resolves to its `provider/model` id.
-    // An account key also resolves its account's own virtual models (ADR 022).
-    let account = key.and_then(|k| k.0.account_ref());
+    // An account key also resolves its account's own virtual models (ADR 022),
+    // a project key its project's (ADR 029).
+    let account = key.and_then(|k| k.0.virtual_models_scope());
     let account = account.as_deref().map(String::as_str);
     let client_model = state.resilience.canonical_model_for(account, &req.model);
     // Facts are only built for a virtual model (ADR 014).

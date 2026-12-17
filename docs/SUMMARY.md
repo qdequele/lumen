@@ -98,6 +98,9 @@
 - [024 - Image generation capability](adr/024-image-generation-capability.md)
 - [025 - Image edits](adr/025-image-edits.md)
 - [026 - Speech to text capability](adr/026-speech-to-text-capability.md)
+- [027 - OCR capability](adr/027-ocr-capability.md)
+- [028 - Google Gemini decision models](adr/028-google-decisions.md)
+- [029 - Project groups](adr/029-project-groups.md)
 
 # Project
 

@@ -4,7 +4,8 @@
   "title": "Lab event",
   "description": "One event a product engine reports to the Lab at POST /internal/events, delivered in batches of at most 500 as {\"events\": [<event>, ...]} and acknowledged with 200 {\"accepted\": [<id>, ...]}. Owned by meilisearch/lab (contracts/lab-events.schema.json); Scrapix, glutony, Lumen and meili-connect vendor a byte copy under contracts/vendor/lab/ and drift-check it in CI. The Lab takes the reporting deployment from the authenticated X-Lab-Instance-Id header, never from the body.",
   "type": "object",
-  "required": ["id", "type", "occurred_at", "account_id", "api_key_id", "product", "data"],
+  "required": ["id", "type", "occurred_at", "api_key_id", "product", "data"],
+  "anyOf": [{ "required": ["project_id"] }, { "required": ["account_id"] }],
   "additionalProperties": false,
   "properties": {
     "id": {
@@ -29,7 +30,14 @@
       "description": "usage.recorded: billable usage. job.*: a crawl or pipeline run ended (scrapix, glutony). source.status_changed: a scheduled Pipelines source started failing or recovered (glutony). sync.state_changed: a Connect sync changed state (connect). sync.health_changed: a Connect sync's lag or the WAL its slot keeps on the source crossed a threshold, or came back under it (connect). sync.collections_discovered: tables appeared at the origin of a Connect sync that it could sync and does not (connect). budget.*, key.expiring, provider_key.status_changed: Gateway alerts (lumen). The Lab rejects a type it does not know without retrying it, so an engine may send a new type only once the Lab that accepts it is deployed."
     },
     "occurred_at": { "type": "string", "format": "date-time" },
-    "account_id": { "$ref": "#/$defs/uuid", "description": "The Lab account the usage belongs to." },
+    "project_id": {
+      "$ref": "#/$defs/uuid",
+      "description": "The Lab project the event belongs to: the tenant Scrapix, glutony and Connect hold, always sent by them. Lumen sends it for a key in a project group (its project_ref). The Lab takes the team from the project (deleted projects included)."
+    },
+    "account_id": {
+      "$ref": "#/$defs/uuid",
+      "description": "The Lab team (account) the event belongs to. Lumen sends it (its lease's account_ref). Optional next to project_id; when both are sent, an account_id that is not the project's team skips the event. At least one of project_id and account_id is required."
+    },
     "api_key_id": { "type": ["string", "null"], "description": "The Lab API key id when known." },
     "product": { "enum": ["scrapix", "lumen", "glutony", "connect"] },
     "data": { "type": "object" }
@@ -149,19 +157,13 @@
           "description": "Money the engine paid upstream for this usage (LLM tokens, OCR API), in micro-USD. The Lab prices it with its markup."
         },
         "description": { "type": "string", "description": "Human label for the ledger." },
-        "job_id": { "type": "string" },
-        "credits": {
-          "type": "integer",
-          "minimum": 0,
-          "deprecated": true,
-          "description": "Deprecated: pre-v2 engines priced usage themselves. Honoured only for product scrapix, where it is authoritative: the Lab debits it and does not price the units. Removed next release."
-        }
+        "job_id": { "type": "string" }
       }
     },
     "reason": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_]{0,63}$",
-      "description": "Why it failed or stopped, as a stable code the Lab words for the user; the free-text message stays next to it. An open set: the Lab shows the message alone for a code it does not know. Known codes: insufficient_credits (the team has no credits), gateway_budget_exhausted, no_gateway (an AI step had no Gateway to call), destination_auth (Meilisearch rejected the key), destination_unreachable, destination_rejected (Meilisearch refused the documents or the index), source_auth (the source refused the credentials), source_not_found (404/410), source_unreachable, source_config (publication, slot, privilege or schema problem on the source), invalid_config (the crawl, pipeline or sync is invalid), invalid_input (the file or document could not be read), stalled (no progress), no_pages (nothing could be crawled), delete_guard (a mass delete was held back), resync_budget_spent, internal."
+      "description": "Why it failed or stopped, as a stable code the Lab words for the user; the free-text message stays next to it. An open set: the Lab shows the message alone for a code it does not know. Known codes: insufficient_balance (the team's balance is used up; insufficient_credits is the older name), gateway_budget_exhausted, no_gateway (an AI step had no Gateway to call), destination_auth (Meilisearch rejected the key), destination_unreachable, destination_rejected (Meilisearch refused the documents or the index), source_auth (the source refused the credentials), source_not_found (404/410), source_unreachable, source_config (publication, slot, privilege or schema problem on the source), invalid_config (the crawl, pipeline or sync is invalid), invalid_input (the file or document could not be read), stalled (no progress), no_pages (nothing could be crawled), delete_guard (a mass delete was held back), resync_budget_spent, internal."
     },
     "jobGroup": {
       "type": "object",
@@ -291,7 +293,7 @@
     },
     "budgetData": {
       "type": "object",
-      "description": "A Gateway budget a team set on one of its keys (scope key) or groups (scope group) ran out: requests on it are refused. Never the team's own credit lease, which the Lab tracks itself. Id: a UUIDv7 made when it is recorded and kept across retries; sent once per budget period.",
+      "description": "A Gateway budget a team set on one of its keys (scope key) or groups (scope group) ran out: requests on it are refused. Never the team's own balance lease, which the Lab tracks itself. Id: a UUIDv7 made when it is recorded and kept across retries; sent once per budget period.",
       "required": ["scope", "subject_id", "budget_max_micro_usd", "spent_micro_usd"],
       "additionalProperties": false,
       "properties": {

@@ -20,6 +20,7 @@ async fn group(
             budget_max: None,
             account_ref: account.map(str::to_owned),
             parent_id: parent.map(str::to_owned),
+            project_ref: None,
         })
         .await
         .expect("create group")
@@ -260,6 +261,17 @@ async fn the_filtered_listings_search_their_indexes() {
     assert!(
         detail.contains("USING INDEX idx_budget_groups_parent (parent_id=?)"),
         "groups by parent_id: {detail}"
+    );
+
+    // A project scope (ADR 029) reads the project index.
+    let by_project = GroupListFilter {
+        scope_project_ref: Some("x".to_owned()),
+        ..GroupListFilter::default()
+    };
+    let detail = plan(&store, &by_project.sql(), 1).await;
+    assert!(
+        detail.contains("USING INDEX idx_budget_groups_project_ref (project_ref=?)"),
+        "groups by project_ref: {detail}"
     );
 
     // The scope resolves the account's groups through the account index.

@@ -40,6 +40,11 @@ use std::time::Duration;
 /// Sentinel meaning "no limit" for the atomic limit fields.
 const UNLIMITED: i64 = i64::MAX;
 
+/// Most ancestors a group can have (ADR 029): a pool's project group and
+/// the top-level group above it. The store never writes a deeper chain; a
+/// deeper (or cyclic) one in memory is refused at admission, never walked.
+const MAX_ANCESTORS: usize = 2;
+
 /// Alignment of [`KeyEntry`] and [`GroupEntry`], in bytes: the destructive
 /// interference size of the target, so no two entries (and no entry and its
 /// neighbour's `Arc` refcount) ever share a cache line. 128 on x86_64 (the
@@ -154,6 +159,13 @@ pub struct GroupEntry {
     /// memory yet (an out-of-band DB edit, a reload race); its keys are then
     /// refused, never served unbounded, until a later upsert links it.
     parent: OnceLock<Arc<GroupEntry>>,
+    /// The control-plane project of a project group or a pool (ADR 029).
+    /// Never changes.
+    project_ref: Option<String>,
+    /// The in-memory key of the project's virtual models (ADR 029),
+    /// `<account>/<project>`, built once so the request path never formats
+    /// it. `None` outside a project.
+    models_scope: Option<Arc<String>>,
 }
 
 impl GroupEntry {
@@ -163,6 +175,14 @@ impl GroupEntry {
             lab_state: SignalState::default(),
             parent_id: record.parent_id.clone(),
             parent: OnceLock::new(),
+            project_ref: record.project_ref.clone(),
+            models_scope: record
+                .account_ref
+                .as_deref()
+                .zip(record.project_ref.as_deref())
+                .map(|(account, project)| {
+                    Arc::new(crate::store::virtual_models_scope(account, project))
+                }),
             id: record.id.clone(),
             name: ArcSwap::from_pointee(record.name.clone()),
             budget_max_micro: AtomicI64::new(record.budget_max.map_or(UNLIMITED, usd_to_micro)),
@@ -241,9 +261,10 @@ impl GroupEntry {
     }
 
     /// Run `f` with the Lab alert sink, this pool's Lab state and its
-    /// subject; nothing outside Lab mode. Only a sub-group is ever a Lab
-    /// budget subject: a top-level group is a team's lease (the Lab tracks
-    /// credits) or not a team at all.
+    /// subject; nothing outside Lab mode. Only a group with a parent (a
+    /// sub-group, a project group or a pool, ADR 029) is ever a Lab budget
+    /// subject: a top-level group is a team's lease (the Lab tracks credits)
+    /// or not a team at all.
     fn with_lab(&self, f: impl FnOnce(&LabAlerts, &SignalState, &Subject<'_>)) {
         if self.parent_id.is_none() {
             return;
@@ -264,17 +285,20 @@ impl GroupEntry {
         f(alerts, &self.lab_state, &subject);
     }
 
-    /// The Lab team of a sub-group: its parent lease's account.
+    /// The Lab team of a sub-group: its top-level lease's account, and its
+    /// project when it is a project group or one of its pools (ADR 029).
     fn lab_team(&self) -> Option<Team> {
-        let parent = self.parent()?;
-        let account = parent.account_ref.load();
+        let root = self.ancestors().last()?;
+        let account = root.account_ref.load();
         Some(Team {
             account_id: lab_account(account.as_deref().map(String::as_str))?,
             api_key_id: None,
+            project_id: self.project_ref.clone(),
         })
     }
 
-    /// Lab `budget.threshold` detection on a settle (sub-groups only).
+    /// Lab `budget.threshold` detection on a settle (groups with a parent
+    /// only).
     fn lab_on_settle(&self) {
         // An uncapped pool has no threshold: skip the subject snapshot.
         if self.budget_max_micro.load(Ordering::Relaxed) == UNLIMITED {
@@ -285,7 +309,8 @@ impl GroupEntry {
         });
     }
 
-    /// Lab `budget.exhausted` detection on a refusal (sub-groups only).
+    /// Lab `budget.exhausted` detection on a refusal (groups with a parent
+    /// only).
     fn lab_on_refusal(&self) {
         self.with_lab(|alerts, state, subject| {
             lab_refusal(alerts, state, subject, || self.lab_team());
@@ -330,11 +355,104 @@ impl GroupEntry {
         self.parent_id.is_some() && self.parent.get().is_none()
     }
 
-    /// The top-level group billing and team provider keys resolve through
-    /// (ADR 020): the parent of a sub-group, else the group itself.
+    /// Reserve `reserve` micro-USD on every ancestor of this group, nearest
+    /// first (ADR 020, ADR 029). On a refusal, every ancestor reservation
+    /// made so far is given back (the caller unwinds the group and the key)
+    /// and the error says which level refused: [`BudgetScope::ProjectGroup`]
+    /// for a middle group, [`BudgetScope::ParentGroup`] for the top-level
+    /// one. A missing parent or a chain deeper than three levels fails
+    /// closed as an internal error. Allocation-free on the success path.
+    fn reserve_ancestors(&self, reserve: i64) -> Result<(), GatewayError> {
+        let mut reserved: [Option<&Arc<GroupEntry>>; MAX_ANCESTORS] = [None; MAX_ANCESTORS];
+        let mut node: &GroupEntry = self;
+        let mut hops = 0;
+        let refusal = loop {
+            let Some(parent) = node.parent() else {
+                if node.parent_unresolved() {
+                    // Fail closed, as an internal error: the team is not out
+                    // of budget, the gateway cannot see the pool that bounds
+                    // it.
+                    break GatewayError::Internal(format!(
+                        "budget group '{}' has no live parent group",
+                        node.id
+                    ));
+                }
+                return Ok(());
+            };
+            if hops == MAX_ANCESTORS {
+                // Only an out-of-band edit (or a cycle) gets here: never
+                // walk further, never serve it.
+                break GatewayError::Internal(format!(
+                    "budget group '{}' is nested deeper than three levels",
+                    self.id
+                ));
+            }
+            let parent_max = parent.budget_max_micro.load(Ordering::SeqCst);
+            if !reserve_micro(&parent.spent_micro, parent_max, reserve, true) {
+                parent.with_signals(|signals, state, subject| {
+                    state.on_refusal(signals, subject);
+                });
+                // A project group's own budget; never the lease (its
+                // `with_lab` is a no-op: the Lab tracks its credits itself).
+                parent.lab_on_refusal();
+                break GatewayError::BudgetExceeded {
+                    scope: if parent.parent_id.is_none() {
+                        BudgetScope::ParentGroup
+                    } else {
+                        BudgetScope::ProjectGroup
+                    },
+                };
+            }
+            parent.dirty.store(true, Ordering::SeqCst);
+            reserved[hops] = Some(parent);
+            hops += 1;
+            node = parent;
+        };
+        // Leave every refunded ancestor dirty, as `Reservation::drop` does.
+        for ancestor in reserved.iter().flatten() {
+            ancestor.spent_micro.fetch_sub(reserve, Ordering::SeqCst);
+            ancestor.dirty.store(true, Ordering::SeqCst);
+        }
+        Err(refusal)
+    }
+
+    /// The live ancestors of this group, nearest first (ADR 029): its
+    /// parent, then the parent's parent. Bounded by [`MAX_ANCESTORS`] and
+    /// allocation-free; stops at the first link that is not set.
+    pub fn ancestors(&self) -> impl Iterator<Item = &Arc<GroupEntry>> {
+        std::iter::successors(self.parent(), |group: &&Arc<GroupEntry>| {
+            let group: &Arc<GroupEntry> = group;
+            group.parent()
+        })
+        .take(MAX_ANCESTORS)
+    }
+
+    /// The top-level group billing and the bandwidth rate resolve through
+    /// (ADR 020, ADR 029): the last ancestor, else the group itself.
     #[must_use]
     pub fn billing_root(self: &Arc<Self>) -> &Arc<Self> {
-        self.parent().unwrap_or(self)
+        self.ancestors().last().unwrap_or(self)
+    }
+
+    /// The group team provider keys (BYOK) resolve through (ADR 029): the
+    /// project group when this group carries a `project_ref` (itself, or
+    /// the parent of a pool), else the top-level group.
+    #[must_use]
+    pub fn provider_group(self: &Arc<Self>) -> &Arc<Self> {
+        if self.project_ref.is_none() {
+            return self.billing_root();
+        }
+        match self.parent() {
+            // A pool: its parent is the project group.
+            Some(parent) if parent.parent_id.is_some() => parent,
+            _ => self,
+        }
+    }
+
+    /// The control-plane project of this group (ADR 029), if any.
+    #[must_use]
+    pub fn project_ref(&self) -> Option<&str> {
+        self.project_ref.as_deref()
     }
 }
 
@@ -492,14 +610,38 @@ impl KeyEntry {
     }
 
     /// The id of the top-level group this key's group resolves to (ADR 020):
-    /// the parent when the key is in a sub-group, else its own group. Team
-    /// provider keys are looked up by this id.
+    /// the last ancestor when the key is in a sub-group, else its own group.
     #[must_use]
     pub fn root_group_id(&self) -> Option<String> {
         self.group
             .load()
             .as_ref()
             .map(|g| g.billing_root().id.clone())
+    }
+
+    /// The id of the group this key's team provider keys (BYOK) are looked
+    /// up by (ADR 029): its project group when the key is in a project, else
+    /// its top-level group.
+    #[must_use]
+    pub fn provider_group_id(&self) -> Option<String> {
+        self.group
+            .load()
+            .as_ref()
+            .map(|g| g.provider_group().id.clone())
+    }
+
+    /// The in-memory key of the virtual models this key resolves (ADR 022,
+    /// ADR 029): its project's (`<account>/<project>`) when its group carries
+    /// a `project_ref`, else its account's. `None` for a key with no group
+    /// or no account. Lock-free and allocation-free (an `Arc` clone).
+    #[must_use]
+    pub fn virtual_models_scope(&self) -> Option<Arc<String>> {
+        let group = self.group.load();
+        let group = group.as_ref()?;
+        if group.project_ref.is_some() {
+            return group.models_scope.clone();
+        }
+        group.billing_root().account_ref.load_full()
     }
 
     /// Overwrite the adjustable fields from an (admin-updated) record. The
@@ -616,12 +758,15 @@ impl KeyEntry {
     }
 
     /// The Lab team of this key: the account of its group's top-level group
-    /// (the lease), when that is a Lab account.
+    /// (the lease), when that is a Lab account, and the project of its group
+    /// when the key is in a project group or one of its pools (ADR 029).
     fn lab_team(&self) -> Option<Team> {
-        let account = self.account_ref()?;
+        let group = self.group.load_full()?;
+        let account = group.billing_root().account_ref.load_full()?;
         Some(Team {
             account_id: lab_account(Some(account.as_str()))?,
             api_key_id: self.external_ref.load_full().map(|r| r.as_str().to_owned()),
+            project_id: group.project_ref.clone(),
         })
     }
 
@@ -771,34 +916,12 @@ impl KeyEntry {
             }
             group.dirty.store(true, Ordering::SeqCst);
 
-            // The parent pool of a sub-group last (ADR 020): it always binds,
-            // so a sub-group's own cap can only narrow what its keys spend.
-            // A refusal unwinds the sub-group and key reservations too.
-            let refusal = if let Some(parent) = group.parent() {
-                let parent_max = parent.budget_max_micro.load(Ordering::SeqCst);
-                if reserve_micro(&parent.spent_micro, parent_max, reserve, true) {
-                    parent.dirty.store(true, Ordering::SeqCst);
-                    None
-                } else {
-                    parent.with_signals(|signals, state, subject| {
-                        state.on_refusal(signals, subject);
-                    });
-                    Some(GatewayError::BudgetExceeded {
-                        scope: BudgetScope::ParentGroup,
-                    })
-                }
-            } else if group.parent_unresolved() {
-                // Fail closed, as an internal error: the team is not out of
-                // budget, the gateway cannot see the pool that bounds it.
-                Some(GatewayError::Internal(format!(
-                    "budget group '{}' has no live parent group",
-                    group.id
-                )))
-            } else {
-                None
-            };
+            // The ancestors last, nearest first (ADR 020, ADR 029): the
+            // top-level group always binds, so a sub-group's or a project's
+            // own cap can only narrow what its keys spend.
+            let refusal = group.reserve_ancestors(reserve).err();
             if let Some(error) = refusal {
-                // Same reason as the group unwind above: leave both dirty.
+                // Same reason as the group unwind above: leave all dirty.
                 group.spent_micro.fetch_sub(reserve, Ordering::SeqCst);
                 group.dirty.store(true, Ordering::SeqCst);
                 self.spent_micro.fetch_sub(reserve, Ordering::SeqCst);
@@ -901,12 +1024,12 @@ impl Reservation {
         self.entry.spent_micro.fetch_add(delta, Ordering::SeqCst);
         if let Some(group) = &self.group {
             // The pool sees the same real cost as the key (ADR 009), and so
-            // does a sub-group's parent (ADR 020).
+            // does every ancestor (ADR 020, ADR 029).
             group.spent_micro.fetch_add(delta, Ordering::SeqCst);
             group.dirty.store(true, Ordering::SeqCst);
-            if let Some(parent) = group.parent() {
-                parent.spent_micro.fetch_add(delta, Ordering::SeqCst);
-                parent.dirty.store(true, Ordering::SeqCst);
+            for ancestor in group.ancestors() {
+                ancestor.spent_micro.fetch_add(delta, Ordering::SeqCst);
+                ancestor.dirty.store(true, Ordering::SeqCst);
             }
         }
         if let Some(debited) = self.tpm_debit {
@@ -947,20 +1070,19 @@ impl Reservation {
         // configured; when it is, a crossing is a compare plus a non-blocking
         // `try_send` - never a network call and never a database write on the
         // request path.
+        //
+        // Lab alerts (ADR 015 amendment 2026-11-20) are the same compare on
+        // their own state, queued in memory for the next flush: every group
+        // with a parent (ADR 029), never the top-level lease, whose
+        // `with_lab` is a no-op. One walk of the chain serves both.
         self.entry
             .with_signals(|signals, state, subject| state.on_settle(signals, subject));
-        if let Some(group) = &self.group {
-            group.with_signals(|signals, state, subject| state.on_settle(signals, subject));
-            if let Some(parent) = group.parent() {
-                parent.with_signals(|signals, state, subject| state.on_settle(signals, subject));
-            }
-        }
-        // Lab alerts (ADR 015 amendment 2026-11-20): the same compare on its
-        // own state, queued in memory for the next flush. Never the parent:
-        // that is the team's lease.
         self.entry.lab_on_settle();
         if let Some(group) = &self.group {
-            group.lab_on_settle();
+            for level in std::iter::once(group).chain(group.ancestors()) {
+                level.with_signals(|signals, state, subject| state.on_settle(signals, subject));
+                level.lab_on_settle();
+            }
         }
     }
 }
@@ -980,11 +1102,11 @@ impl Drop for Reservation {
                     .spent_micro
                     .fetch_sub(self.reserved_micro, Ordering::SeqCst);
                 group.dirty.store(true, Ordering::SeqCst);
-                if let Some(parent) = group.parent() {
-                    parent
+                for ancestor in group.ancestors() {
+                    ancestor
                         .spent_micro
                         .fetch_sub(self.reserved_micro, Ordering::SeqCst);
-                    parent.dirty.store(true, Ordering::SeqCst);
+                    ancestor.dirty.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -1024,13 +1146,13 @@ impl AuthState {
     /// loaded at boot. Groups load first: keys resolve their group pointer
     /// against them.
     #[must_use]
+    // Owned on purpose: the signature every caller (boot, tests) already
+    // uses; the records are read in depth order, not consumed.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn load(groups: Vec<GroupRecord>, entries: Vec<(String, VirtualKeyRecord)>) -> Self {
         let state = Self::default();
-        // Top-level groups first, so every sub-group finds its parent.
-        let (roots, subs): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| !g.is_sub_group());
-        for record in roots.iter().chain(&subs) {
-            state.upsert_group(record);
-        }
+        // Parents first, so every sub-group finds its parent.
+        state.upsert_groups(&groups);
         for (hash, record) in entries {
             state.upsert(hash, &record);
         }
@@ -1317,13 +1439,32 @@ impl AuthState {
     }
 
     /// [`upsert_group`](Self::upsert_group) for a batch (boot load, hot
-    /// reload): top-level groups first, so every sub-group finds its parent
-    /// whatever order the records came in.
+    /// reload): shallowest first (top-level groups, then their sub-groups,
+    /// then pools, ADR 029), so every sub-group finds its parent whatever
+    /// order the records came in.
     pub fn upsert_groups(&self, records: &[GroupRecord]) {
-        for record in records.iter().filter(|r| !r.is_sub_group()) {
-            self.upsert_group(record);
-        }
-        for record in records.iter().filter(|r| r.is_sub_group()) {
+        let parents: HashMap<&str, Option<&str>> = records
+            .iter()
+            .map(|r| (r.id.as_str(), r.parent_id.as_deref()))
+            .collect();
+        // Depth within the batch, bounded: a parent outside the batch (or a
+        // cycle) counts as one more level, never an endless walk.
+        let depth = |record: &GroupRecord| {
+            let mut depth = 0_usize;
+            let mut parent = record.parent_id.as_deref();
+            while let Some(id) = parent {
+                depth += 1;
+                if depth > MAX_ANCESTORS {
+                    break;
+                }
+                parent = parents.get(id).copied().flatten();
+            }
+            depth
+        };
+        let mut ordered: Vec<(usize, &GroupRecord)> =
+            records.iter().map(|r| (depth(r), r)).collect();
+        ordered.sort_by_key(|(depth, _)| *depth);
+        for (_, record) in ordered {
             self.upsert_group(record);
         }
     }
@@ -1719,8 +1860,8 @@ impl KeyEntry {
         self.bytes_out
             .fetch_add(clamp(bytes_out), Ordering::Relaxed);
         if let Some(group) = self.group.load_full() {
-            // A sub-group is charged at its parent's rate (ADR 020), and the
-            // charge lands on the parent too.
+            // A sub-group is charged at its top-level group's rate (ADR 020,
+            // ADR 029), and the charge lands on every ancestor too.
             let rate = group
                 .billing_root()
                 .bandwidth_micro_per_gb
@@ -1730,9 +1871,9 @@ impl KeyEntry {
                 saturating_add_micro(&self.spent_micro, charge);
                 saturating_add_micro(&group.spent_micro, charge);
                 group.dirty.store(true, Ordering::SeqCst);
-                if let Some(parent) = group.parent() {
-                    saturating_add_micro(&parent.spent_micro, charge);
-                    parent.dirty.store(true, Ordering::SeqCst);
+                for ancestor in group.ancestors() {
+                    saturating_add_micro(&ancestor.spent_micro, charge);
+                    ancestor.dirty.store(true, Ordering::SeqCst);
                 }
             }
         }
@@ -1757,10 +1898,12 @@ impl KeyEntry {
             .then(|| self.group.load_full())
             .flatten()
             .and_then(|group| {
-                // A sub-group bills to its parent's account (ADR 020).
-                group.billing_root().account_ref.load_full()
+                // A sub-group bills to its top-level group's account (ADR 020),
+                // and names its project when it has one (ADR 029).
+                let account = group.billing_root().account_ref.load_full()?;
+                Some((account, group.project_ref.clone()))
             });
-        let Some(account) = billable else {
+        let Some((account, project_ref)) = billable else {
             // Not billed: keep the watermark caught up so the key never bills
             // this cost if it becomes billable later; units are discarded.
             self.take_units();
@@ -1777,6 +1920,7 @@ impl KeyEntry {
         let delta = UsageDelta {
             key_id: self.id.clone(),
             account_ref: account.as_str().to_owned(),
+            project_ref,
             external_ref: self.external_ref.load_full().map(|r| r.as_str().to_owned()),
             cost_micro: (settled - billed).max(0),
             units,
@@ -2061,6 +2205,7 @@ mod tests {
             account_ref: None,
             bandwidth_micro_usd_per_gb: rate,
             parent_id: None,
+            project_ref: None,
         };
         let key = VirtualKeyRecord {
             id: "k".to_owned(),
