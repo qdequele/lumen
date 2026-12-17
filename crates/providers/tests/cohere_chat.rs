@@ -34,6 +34,20 @@ fn provider(base_url: String) -> CohereProvider {
     )
 }
 
+/// Waits until the mock has the request, so a cancellation test cancels a
+/// request that is really in flight. A fixed sleep raced the provider on a
+/// slow CI runner: the cancel landed before the request was sent.
+async fn wait_until_received(mock: &MockServer) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mock.received_requests().await.unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the request never reached the mock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 fn request(model: &str, content: &str, stream: bool) -> ChatRequest {
     ChatRequest {
         model: model.to_owned(),
@@ -433,7 +447,7 @@ async fn cancellation_aborts_the_in_flight_non_streaming_request() {
     let started = Instant::now();
     let handle = tokio::spawn(async move { p.chat(req, cancel_child).await });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until_received(&mock).await;
     cancel.cancel();
 
     let result = handle.await.unwrap();
@@ -561,7 +575,7 @@ async fn cancellation_aborts_an_in_flight_vision_request() {
     let started = Instant::now();
     let handle = tokio::spawn(async move { p.chat(req, cancel_child).await });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    wait_until_received(&mock).await;
     cancel.cancel();
 
     let result = handle.await.unwrap();

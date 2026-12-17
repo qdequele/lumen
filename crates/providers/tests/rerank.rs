@@ -550,7 +550,16 @@ async fn scenario_cancellation_aborts_upstream(fx: &dyn RerankFixture) {
     let started = Instant::now();
     let handle = tokio::spawn(async move { provider.rerank(request(&["x"]), cancel_child).await });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Cancel once the request is in flight: a fixed sleep raced the
+    // provider on a slow CI runner and cancelled before it was sent.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mock.received_requests().await.unwrap().is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the request never reached the mock"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     cancel.cancel();
 
     let result = handle.await.unwrap();
