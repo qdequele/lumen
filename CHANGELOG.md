@@ -23,7 +23,10 @@ All notable changes to LUMEN are documented here. The format is based on
   `prohibited_content`, `blocklist`, `image_safety` or `content_blocked`) is
   a content-filter refusal, `400 LM-2013`, which
   `fallback_on = ["content_filter"]` fails over on. An image that is not a
-  `data:<mime>;base64,` URL is `400 LM-1001` before any call.
+  `data:<mime>;base64,` URL is `400 LM-1001` before any call (a remote
+  `http(s)` one stays `LM-2004` at the edge). Google's error messages are
+  never logged (they can quote a question), only the status and its
+  `error.code`.
 
 ### Changed
 

@@ -60,8 +60,13 @@ const SAFETY_CODES: &[&str] = &[
 
 /// The shared classification, plus Google's safety block: a 4xx whose
 /// top-level `error.code` is exactly one of [`SAFETY_CODES`] is a
-/// content-filter refusal. Scoped to this call so no other vendor's body
-/// (which may echo request JSON) is read for these generic words.
+/// content-filter refusal, always reported as 400 (the documented status).
+/// Scoped to this call so no other vendor's body (which may echo request
+/// JSON) is read for these generic words.
+///
+/// The upstream message is never logged: Google's validation errors name
+/// the broken rule and can quote a question or an option, which is request
+/// content. Only the provider, the status and a well-formed vendor code are.
 #[must_use]
 pub fn classify_error(
     provider: &str,
@@ -77,18 +82,25 @@ pub fn classify_error(
     struct Inner {
         code: String,
     }
-    let classified = mapping::classify_error(provider, status, retry_after, body);
-    let blocked = (400..500).contains(&status)
-        && serde_json::from_slice::<Envelope>(body)
-            .is_ok_and(|e| SAFETY_CODES.contains(&e.error.code.as_str()));
-    if blocked {
-        ProviderError::ContentFiltered {
-            provider: provider.to_owned(),
+    let code = serde_json::from_slice::<Envelope>(body)
+        .ok()
+        .map(|e| e.error.code)
+        .filter(|c| c.len() <= 64 && c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    if !body.is_empty() {
+        tracing::warn!(
+            provider,
             status,
-        }
-    } else {
-        classified
+            upstream_code = code.as_deref().unwrap_or("-"),
+            "upstream returned an error"
+        );
     }
+    if (400..500).contains(&status) && code.as_deref().is_some_and(|c| SAFETY_CODES.contains(&c)) {
+        return ProviderError::ContentFiltered {
+            provider: provider.to_owned(),
+            status: 400,
+        };
+    }
+    mapping::classify_error_unlogged(provider, status, retry_after, body)
 }
 
 /// Positional wire ids (`q0`, `q1`, ...): always within Google's
@@ -601,6 +613,11 @@ mod tests {
                 "{code}"
             );
         }
+        // A 403 safety block is reported as the documented 400.
+        assert!(matches!(
+            classify_error("google", 403, None, br#"{"error":{"code":"safety"}}"#),
+            ProviderError::ContentFiltered { status: 400, .. }
+        ));
         // The word elsewhere (an echoed request, a message) is not a block.
         for body in [
             r#"{"error":{"code":400,"message":"safety"},"input":{"type":"safety"}}"#,

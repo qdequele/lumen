@@ -45,10 +45,10 @@ client format.
 | G2 | **Its own codec** (`decisions::google`), not a `FamilyProfile`: the content field, criteria keys, usage and auth all differ, and no client body can be forwarded verbatim (D9 does not apply). It reuses the family's answer decoding, which Google's answers match. |
 | G3 | **The Google format is not a client format (yet).** `/v1/decisions` keeps two formats; a body with `input` and a `questions` object gets an `LM-1001` that names Google's format and says what to send instead. |
 | G4 | Every question is **synthesized**: wire ids are positional (`q0`, `q1`, ...) so a client name Google would reject never reaches it; structured `instructions`, criteria or levels are sent as their JSON text; a `choice` option without a description, or the missing side of a one-sided predicate criteria, is sent as `""`; a level with a description as `"label: description"` (as for the family). |
-| G5 | Images must be `data:<mime>;base64,` URLs with a bare MIME type (the edge accepts any `data:` URL): any other is refused before the call as a client error (`LM-1001`), never a `502`. Input: a string for text-only content (a TypeSafe `state` object or array as its JSON text, OpenAI messages joined with a blank line); with images, content blocks, consecutive text parts merged with a blank line (Google concatenates adjacent text blocks with no separator) and each image as `{"type": "image", "data", "mime_type"}` from its `data:` URL. OpenAI's `detail` maps to `resolution` for `low` and `high`, and is dropped otherwise. |
+| G5 | Images must be `data:<mime>;base64,` URLs with a bare MIME type. A remote `http(s)` image is refused at the edge for every provider (`LM-2004`); the edge accepts any `data:` URL, so a non-base64 one, or one whose media type has parameters, is refused by the Google provider before the call as a client error (`LM-1001`), never a `502`. Input: a string for text-only content (a TypeSafe `state` object or array as its JSON text, OpenAI messages joined with a blank line); with images, content blocks, consecutive text parts merged with a blank line (Google concatenates adjacent text blocks with no separator) and each image as `{"type": "image", "data", "mime_type"}` from its `data:` URL. OpenAI's `detail` maps to `resolution` for `low` and `high`, and is dropped otherwise. |
 | G6 | Limits: 1,000 questions, `choice` 2 to 255, `score` 2 to 255, `instructions` required (a criteria-only TypeSafe `noul` is skipped in a chain, `LM-1001` alone). Images follow the model's `modalities`, as everywhere. Rerank packing: 128k estimated tokens and 100 documents per call, 4 calls in flight. |
 | G7 | Usage: `total_input_tokens` and `total_output_tokens` map to `input_tokens` and `output_tokens`; missing or malformed usage falls back to the gateway's estimate (ADR 003). The response `model` is the upstream id the gateway sent. |
-| G8 | Google's safety codes are content-policy codes **for this call only**: a 4xx whose top-level `error.code` is exactly one of them is `ContentFiltered` (`LM-2013`, 400), not an opaque `LM-3003`, and a virtual model with `fallback_on = ["content_filter"]` can fail over on it. The shared classifier is unchanged: it matches code keys anywhere in a body, and these words are generic enough to appear in another vendor's error that echoes request JSON. |
+| G8 | Google's safety codes are content-policy codes **for this call only**: a 4xx whose top-level `error.code` is exactly one of them is `ContentFiltered` (`LM-2013`, always reported as 400), not an opaque `LM-3003`, and a virtual model with `fallback_on = ["content_filter"]` can fail over on it. The shared classifier is unchanged: it matches code keys anywhere in a body, and these words are generic enough to appear in another vendor's error that echoes request JSON. |
 
 ## Consequences
 
@@ -64,6 +64,11 @@ client format.
   remote media URLs. Noted in `docs/backlog.md`.
 - Every other error status follows the shared classification (an invalid
   key's `API_KEY_INVALID` still benches the key, ADR 018).
+- Google's upstream error messages are never logged (they can quote a
+  question or an option): only the provider, the status and the vendor's
+  `error.code`.
+- A 429 is a rate limit whatever its body (its body is not read, as for
+  every provider); Google documents safety blocks as 400.
 
 ## Alternatives rejected
 

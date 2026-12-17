@@ -1093,7 +1093,11 @@ blocked input (Google's `400` with `error.code` `safety`,
 `prohibited_content`, `blocklist`, `image_safety` or `content_blocked`) is a
 content-filter refusal, `400 LM-2013`, which a virtual model with
 `fallback_on = ["content_filter"]` fails over on. An image must be a
-`data:<mime>;base64,` URL (otherwise `400 LM-1001`). Audio, video and PDF
+`data:<mime>;base64,` URL: a remote `http(s)` image is refused at the edge
+(`400 LM-2004`, as for every provider), and a non-base64 `data:` URL, or one
+whose media type has parameters, is `400 LM-1001` before any call.
+Google's error messages are never logged, only the status and its
+`error.code`. Audio, video and PDF
 inputs are not reachable through LUMEN.
 
 There is no question-count cap at the gateway

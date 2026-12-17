@@ -135,7 +135,7 @@ async fn gemini_upstream() -> MockServer {
     Mock::given(method("POST"))
         .and(path("/v1beta/decisions"))
         .respond_with(ResponseTemplate::new(400).set_body_raw(
-            r#"{"error":{"code":"safety","message":"Request blocked due to safety violations (harmful content). Please modify your input and retry."}}"#,
+            r#"{"error":{"code":"safety","message":"Request blocked: question SECRET-QUESTION about SECRET-INPUT"}}"#,
             "application/json",
         ))
         .mount(&gemini)
