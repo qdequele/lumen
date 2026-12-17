@@ -18,7 +18,7 @@ use lumen_core::{DecisionProvider, ProviderError, RerankDocument, RerankProvider
 use lumen_providers::decisions::rerank::{
     CompositeQuestion, DecisionRerankProvider, RerankStrategy, RerankTemplate,
 };
-use lumen_providers::{FamilyDecisionProvider, OpenAiDecisionProvider};
+use lumen_providers::{FamilyDecisionProvider, GoogleDecisionProvider, OpenAiDecisionProvider};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 use wiremock::matchers::{method, path};
@@ -717,4 +717,73 @@ async fn composite_jev_batching_rounds_each_question_like_the_pre_refactor_code(
         .await
         .expect("success");
     assert_eq!(questions_per_call(&mock).await, vec![58, 58, 4]);
+}
+
+/// Google's wire (ADR 028): instructions are strings (the structured rerank
+/// prompt as its JSON text), ids are positional, usage is
+/// `total_input_tokens`.
+struct GoogleEchoScores;
+
+impl Respond for GoogleEchoScores {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("json body");
+        let mut answers = Map::new();
+        let questions = body["questions"].as_object().expect("questions object");
+        for (id, question) in questions {
+            let instructions: Value =
+                serde_json::from_str(question["instructions"].as_str().expect("a string"))
+                    .expect("structured prompt as JSON text");
+            let doc = instructions["document"].as_str().expect("document");
+            let score: f64 = doc
+                .rsplit('#')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+            answers.insert(
+                id.clone(),
+                json!({"type": "noul", "noul": score, "confidence": 0.5}),
+            );
+        }
+        ResponseTemplate::new(200).set_body_json(json!({
+            "answers": answers,
+            "usage": {"total_input_tokens": 10 * questions.len(), "total_output_tokens": 0,
+                      "total_tokens": 10 * questions.len()}
+        }))
+    }
+}
+
+#[tokio::test]
+async fn gemini_decision_models_rerank_through_the_remap() {
+    let mock = mock_at("/v1beta/decisions", GoogleEchoScores).await;
+    let google: Arc<dyn DecisionProvider> = Arc::new(GoogleDecisionProvider::new(
+        reqwest::Client::new(),
+        "google",
+        Some(mock.uri()),
+        Some("goog-test".to_owned()),
+    ));
+    let docs = vec![
+        "Paris is the capital #0.9".to_owned(),
+        "Berlin #0.1".to_owned(),
+    ];
+    let mut req = request(&docs);
+    "gemini-decision-2".clone_into(&mut req.model);
+    let resp = wrap(google, RerankTemplate::default())
+        .rerank(req, CancellationToken::new())
+        .await
+        .expect("success");
+    let scores: Vec<(u32, f32)> = resp
+        .results
+        .iter()
+        .map(|r| (r.index, r.relevance_score))
+        .collect();
+    assert_eq!(scores, vec![(0, 0.9), (1, 0.1)]);
+    assert_eq!(resp.usage.total_tokens, 20);
+    let received = mock.received_requests().await.expect("recorded");
+    let sent: Value = serde_json::from_slice(&received[0].body).expect("json");
+    assert_eq!(sent["model"], "gemini-decision-2");
+    assert!(sent["input"].is_string(), "{sent}");
+    assert!(
+        sent["questions"]["q1"]["criteria"]["true_description"].is_string(),
+        "{sent}"
+    );
 }

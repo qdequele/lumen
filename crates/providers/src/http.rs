@@ -173,6 +173,29 @@ pub async fn post_json_bytes(
     send(builder, provider, cancel).await
 }
 
+/// Like [`post_json_bytes`], with arbitrary request headers instead of
+/// bearer auth (Google's `x-goog-api-key`) and the caller's error
+/// classification (which normally wraps [`classify_error`]). Header values
+/// must never be logged.
+pub async fn post_json_with_raw_headers(
+    client: &reqwest::Client,
+    url: &str,
+    body: Vec<u8>,
+    headers: &[(&str, &str)],
+    provider: &str,
+    cancel: &CancellationToken,
+    classify: fn(&str, u16, Option<Duration>, &[u8]) -> ProviderError,
+) -> Result<Bytes, ProviderError> {
+    let mut builder = client
+        .post(url)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    send_classified(builder, provider, cancel, classify).await
+}
+
 /// Like [`post_json`], but applies arbitrary request headers instead of bearer
 /// auth. Used by providers whose auth is not a bearer token (e.g. Anthropic's
 /// `x-api-key` + `anthropic-version`). Header values must never be logged.
@@ -298,6 +321,16 @@ async fn send(
     provider: &str,
     cancel: &CancellationToken,
 ) -> Result<Bytes, ProviderError> {
+    send_classified(builder, provider, cancel, classify_error).await
+}
+
+/// [`send`] with the caller's classification of an error status.
+async fn send_classified(
+    builder: reqwest::RequestBuilder,
+    provider: &str,
+    cancel: &CancellationToken,
+    classify: fn(&str, u16, Option<Duration>, &[u8]) -> ProviderError,
+) -> Result<Bytes, ProviderError> {
     let call = async {
         let response = builder
             .send()
@@ -314,7 +347,7 @@ async fn send(
             let retry_after = parse_retry_after(response.headers());
             let code = status.as_u16();
             let body = error_body_prefix(response).await;
-            Err(classify_error(provider, code, retry_after, &body))
+            Err(classify(provider, code, retry_after, &body))
         }
     };
 

@@ -29,6 +29,11 @@ pub enum Format {
 const EITHER: &str = "send either OpenAI format (`input`, `questions` array) or TypeSafe format \
                       (`state`, `questions` object)";
 
+const GOOGLE: &str = "Google's decisions format (`input` with a `questions` object) is not \
+                      accepted: send either OpenAI format (`input`, `questions` array) or \
+                      TypeSafe format (`state`, `questions` object); Gemini decision models \
+                      take both";
+
 /// Detect, parse and validate a request body.
 ///
 /// # Errors
@@ -38,6 +43,9 @@ const EITHER: &str = "send either OpenAI format (`input`, `questions` array) or 
 pub fn parse(bytes: &[u8]) -> Result<(Format, DecisionRequest), GatewayError> {
     let entries = object_entries(bytes, "request body").map_err(GatewayError::InvalidRequest)?;
     let Some(format) = detect(&entries) else {
+        if is_google_format(&entries) {
+            return Err(GatewayError::InvalidRequest(GOOGLE.to_owned()));
+        }
         return Err(GatewayError::InvalidRequest(EITHER.to_owned()));
     };
     let req = match format {
@@ -97,6 +105,18 @@ fn detect(entries: &RawEntries) -> Option<Format> {
         (false, true, Some(b'{')) => Some(Format::TypeSafe),
         _ => None,
     }
+}
+
+/// Whether the keys look like Google's Decisions format (`input` and a
+/// `questions` object, no `state`): not a client format (ADR 028, G3), but
+/// worth a precise error.
+fn is_google_format(entries: &RawEntries) -> bool {
+    let has = |k: &str| entries.iter().any(|(key, _)| key == k);
+    let questions = entries
+        .iter()
+        .find(|(k, _)| k == "questions")
+        .and_then(|(_, v)| v.get().trim_start().bytes().next());
+    has("input") && !has("state") && questions == Some(b'{')
 }
 
 /// Split a JSON object into ordered `(key, raw value)` entries, rejecting
@@ -191,6 +211,17 @@ mod tests {
             let m = err(bad);
             assert!(m.contains("either OpenAI format"), "{bad}: {m}");
         }
+    }
+
+    #[test]
+    fn google_format_bodies_get_a_precise_error() {
+        let m = err(
+            r#"{"model":"gemini-decision-2","input":"x","questions":{"q":{"type":"noul","instructions":"i"}}}"#,
+        );
+        assert!(m.contains("Google's decisions format"), "{m}");
+        assert!(m.contains("either OpenAI format"), "{m}");
+        // Not Google-shaped: the generic message.
+        assert!(!err(r#"{"model":"m","questions":{}}"#).contains("Google"));
     }
 
     #[test]

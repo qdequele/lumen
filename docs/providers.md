@@ -237,7 +237,7 @@ capabilities = ["chat"]
 
 ## google
 
-- **kind**: `google` · **capabilities**: chat, embed (Gemini).
+- **kind**: `google` · **capabilities**: chat, embed, images, decisions (Gemini).
 - **Auth**: `api_key_env` (e.g. `GEMINI_API_KEY`). The key rides the
   `x-goog-api-key` header, never the URL.
 - **Translation**: OpenAI ⇄ Gemini, including streaming (`streamGenerateContent`).
@@ -272,7 +272,13 @@ capabilities = ["chat"]
   otherwise the gateway derives a local estimate marked `estimated`.
 - **Embed batch limit**: 100 inputs per upstream call (Gemini's documented
   `batchEmbedContents` ceiling); the gateway splits larger requests.
-- **base_url**: optional override.
+- **Decisions**: `gemini-decision-1` and `gemini-decision-2` on
+  `POST {base_url}/v1beta/decisions`, same key (ADR 028). Clients send the
+  OpenAI or TypeSafe format to `/v1/decisions`; see
+  [Decisions by provider kind](#decisions-by-provider-kind).
+- **base_url**: optional override (default
+  `https://generativelanguage.googleapis.com`; a trailing `/v1beta` is
+  tolerated for decisions).
 
 ```toml
 [[providers]]
@@ -288,6 +294,13 @@ capabilities = ["chat"]
 [[providers.models]]
 id = "google/gemini-embedding-001"
 capabilities = ["embed"]
+
+[[providers.models]]
+id = "google/gemini-decision-2"
+upstream_id = "gemini-decision-2"
+capabilities = ["decisions"]
+modalities = ["text", "image"]
+cost_per_1m_input = 0.10
 ```
 
 ## vertex_ai
@@ -1049,8 +1062,9 @@ documents. For Inception, Kev and Upstage the `forward_unknown_fields` default
 
 ## Decisions by provider kind
 
-Five kinds serve `decisions`. All use bearer auth except `ollama` (keyless;
-a bearer key is sent if one is configured). Limits are checked before any
+Six kinds serve `decisions`. All use bearer auth except `google` (the
+`x-goog-api-key` header) and `ollama` (keyless; a bearer key is sent if one
+is configured). Limits are checked before any
 upstream call; a target that cannot take the request is skipped (see
 [Decisions](decisions/decisions.md#cross-vendor-fallback)).
 
@@ -1061,17 +1075,39 @@ upstream call; a target that cannot take the request is skipped (see
 | `openai` | `{base_url}` (default `https://api.openai.com/v1`) + `/decisions` | OpenAI `input_image` | `choice` needs at least 2 options; at most 128 images | `gpt-6-luna` $0.10 |
 | `ollama` | `{base_url}` + `/v1/systemone` (Ollama 0.35+) | top-level `images`, raw base64 | `choice` and `score` take 2 to 26 options or levels; images only on `clef` and `clef-flash` | 0 (local) |
 | `cloudflare` | Workers AI `{account root}/ai/run/@cf/cloudflare/{upstream_id}`, with `upstream_id` `clef` or `clef-flash` | top-level `images` | 64 questions, 4 images | Clef $0.24 |
+| `google` | `{base_url}` (default `https://generativelanguage.googleapis.com`) + `/v1beta/decisions`, with `upstream_id` `gemini-decision-1` or `gemini-decision-2` | `input` content blocks `{"type": "image", "data", "mime_type"}` | 1,000 questions; `choice` and `score` take 2 to 255 options or levels; every question needs `instructions`; upstream: 262,144 input tokens | $0.10 (both) |
 
 Unknown top-level request fields are forwarded by `typesafe` (unless
 `forward_unknown_fields = false`) and stripped by the other kinds; `openai`
-sends only `safety_identifier`. There is no question-count cap at the gateway
+sends only `safety_identifier`.
+
+`google` (ADR 028) speaks its own format, close to TypeSafe's: LUMEN sends
+`input` (a string, or text and image blocks when there are images), every
+question under a positional id (`q0`, `q1`, ...) with its text fields as
+strings (structured `instructions` as JSON text, predicate criteria as
+`true_description` / `false_description`, an undescribed option as `""`),
+and maps Google's `total_input_tokens` to `input_tokens`. Answers come back
+under your own question ids. Gemini Decision 1 clamps a `noul` to [0.01,
+0.99]; Decision 2 spans [0, 1], so recalibrate thresholds when switching. A
+blocked input (Google's `400` with `error.code` `safety`,
+`prohibited_content`, `blocklist`, `image_safety` or `content_blocked`) is a
+content-filter refusal, `400 LM-2013`, which a virtual model with
+`fallback_on = ["content_filter"]` fails over on. An image must be a
+`data:<mime>;base64,` URL: a remote `http(s)` image is refused at the edge
+(`400 LM-2004`, as for every provider), and a non-base64 `data:` URL, or one
+whose media type has parameters, is `400 LM-1001` before any call.
+Google's error messages are never logged, only the status and its
+`error.code`. Audio, video and PDF
+inputs are not reachable through LUMEN.
+
+There is no question-count cap at the gateway
 edge: the per-target limits above apply when a target is chosen. Prices are
 the published ones as of 2026-10 and only feed `cost_per_1m_input`: set it on
 each model, the gateway never fills prices in. A model accepts images only if
 it declares `modalities = ["text", "image"]` (the default is `["text"]`).
 
-`perplexity` and `cloudflare` dispatch per model, so one provider block can
-hold chat models and decision models side by side. Status mapping is the
+`perplexity`, `cloudflare` and `google` dispatch per model, so one provider
+block can hold chat models and decision models side by side. Status mapping is the
 usual one (`429` is `LM-3001` honouring `Retry-After`, `5xx` is retryable
 `LM-3003`, upstream bodies never reach the client); see
 [Error codes](errors.md). An Ollama server that is not running is

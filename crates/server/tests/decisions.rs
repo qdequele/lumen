@@ -6,7 +6,8 @@
 //! choice of one option), ADR 003 usage (upstream vs flagged estimate), token
 //! and decisions metrics, the removed `/v1/systemone` alias, and
 //! client-disconnect handling. The upstreams are wiremock servers:
-//! TypeSafe's `/v1/systemone`, OpenAI's and Perplexity's `/v1/decisions`.
+//! TypeSafe's `/v1/systemone`, OpenAI's and Perplexity's `/v1/decisions`,
+//! Google's `/v1beta/decisions`.
 
 mod common;
 
@@ -39,6 +40,8 @@ struct Upstreams<'a> {
     luna: &'a str,
     /// Perplexity (`decider`), at `{decider}/v1/decisions`.
     decider: &'a str,
+    /// Google (`gemini`), at `{gemini}/v1beta/decisions` (ADR 028).
+    gemini: &'a str,
     /// Consecutive failures that open a circuit breaker.
     circuit_failure_threshold: u32,
 }
@@ -56,6 +59,7 @@ impl<'a> Upstreams<'a> {
             fallback,
             luna: primary,
             decider: primary,
+            gemini: primary,
             circuit_failure_threshold: 5,
         }
     }
@@ -76,6 +80,7 @@ fn config(up: &Upstreams<'_>) -> Config {
         fallback,
         luna,
         decider,
+        gemini,
         circuit_failure_threshold,
     } = up;
     let toml = format!(
@@ -136,6 +141,18 @@ fn config(up: &Upstreams<'_>) -> Config {
         upstream_id = "decider-1"
         capabilities = ["decisions"]
         cost_per_1m_input = 0.02
+
+        [[providers]]
+        name = "google"
+        kind = "google"
+        base_url = "{gemini}"
+        api_key_env = "LUMEN_TEST_TYPESAFE_KEY_UNUSED"
+        [[providers.models]]
+        id = "google/gemini-decision-2"
+        upstream_id = "gemini-decision-2"
+        capabilities = ["decisions"]
+        modalities = ["text", "image"]
+        cost_per_1m_input = 0.10
 
         [[virtual_models]]
         id = "lumen/jev-pinned"
@@ -786,6 +803,7 @@ async fn typesafe_format_falls_back_across_vendors_both_directions() {
         fallback: &jev.uri(),
         luna: &luna.uri(),
         decider: &decider.uri(),
+        gemini: &decider.uri(),
         circuit_failure_threshold: 5,
     })
     .await;
@@ -835,6 +853,7 @@ async fn typesafe_format_falls_back_across_vendors_both_directions() {
         fallback: &jev.uri(),
         luna: &luna.uri(),
         decider: &decider.uri(),
+        gemini: &decider.uri(),
         circuit_failure_threshold: 5,
     })
     .await;
@@ -892,6 +911,7 @@ async fn image_request_skips_jev_and_lm_2003_when_nothing_is_left() {
         fallback: &typesafe.uri(),
         luna: &luna.uri(),
         decider: &decider.uri(),
+        gemini: &decider.uri(),
         circuit_failure_threshold: 5,
     })
     .await;
@@ -947,6 +967,7 @@ async fn an_incompatible_skip_is_not_an_attempt() {
         fallback: &typesafe.uri(),
         luna: &luna.uri(),
         decider: &decider.uri(),
+        gemini: &decider.uri(),
         // A single counted failure would open OpenAI's circuit.
         circuit_failure_threshold: 1,
     })
@@ -1099,4 +1120,93 @@ async fn refusals_are_counted() {
         metrics.contains(r#"lumen_decision_refusals_total{model="openai/luna"} 1"#),
         "{metrics}"
     );
+}
+
+#[tokio::test]
+async fn typesafe_format_to_gemini_is_synthesized_under_the_client_ids() {
+    let gemini = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/decisions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "answers": {
+                "q0": {"type": "noul", "noul": 0.95, "confidence": 0.95},
+                "q1": {"type": "choice", "choice": "billing",
+                       "probabilities": {"technical": 0.12, "billing": 0.88}, "confidence": 0.88}
+            },
+            "usage": {"total_input_tokens": 120,
+                      "input_tokens_by_modality": [{"modality": "text", "tokens": 120}],
+                      "total_output_tokens": 0, "total_tokens": 120}
+        })))
+        .expect(1)
+        .mount(&gemini)
+        .await;
+    let other = MockServer::start().await;
+    let base = spawn_upstreams(&Upstreams {
+        gemini: &gemini.uri(),
+        ..Upstreams::one(&other.uri())
+    })
+    .await;
+
+    let request = REQUEST.replace(r#""model":"jev""#, r#""model":"google/gemini-decision-2""#);
+    let resp = post(&base, &request).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        model_used(&resp).as_deref(),
+        Some("google/gemini-decision-2")
+    );
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["answers"]["is_urgent"]["type"], "noul");
+    assert_eq!(body["answers"]["is_urgent"]["noul"], 0.95);
+    assert_eq!(body["answers"]["department"]["choice"], "billing");
+    assert_eq!(body["usage"]["input_tokens"], 120);
+    assert!(body["usage"].get("estimated").is_none(), "{body}");
+
+    // Google got its own wire: `input` as text, positional ids, its key header.
+    let received = gemini.received_requests().await.expect("recorded");
+    let sent: Value = serde_json::from_slice(&received[0].body).expect("json");
+    assert_eq!(sent["model"], "gemini-decision-2");
+    assert!(sent.get("state").is_none());
+    assert_eq!(
+        sent["input"],
+        r#"{"zeta":"Help! My payouts have been failing for 3 days.","alpha":1}"#
+    );
+    assert_eq!(sent["questions"]["q1"]["criteria"]["billing"], "Payments");
+    assert_eq!(
+        received[0]
+            .headers
+            .get("x-goog-api-key")
+            .and_then(|v| v.to_str().ok()),
+        Some(KEY)
+    );
+    assert!(received[0].headers.get("authorization").is_none());
+    assert!(other
+        .received_requests()
+        .await
+        .expect("recorded")
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_google_format_body_is_lm_1001_before_any_upstream_call() {
+    let upstream = MockServer::start().await;
+    let base = spawn(&upstream.uri(), &upstream.uri()).await;
+    let resp = post(
+        &base,
+        r#"{"model":"google/gemini-decision-2","input":"x","questions":{"q":{"type":"noul","instructions":"i"}}}"#,
+    )
+    .await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["error"]["code"], "LM-1001");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("Google's decisions format")),
+        "{body}"
+    );
+    assert!(upstream
+        .received_requests()
+        .await
+        .expect("recorded")
+        .is_empty());
 }
