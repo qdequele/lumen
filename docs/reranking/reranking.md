@@ -107,14 +107,14 @@ is reported in the `x-lumen-model-used` response header, and the path taken in
 A rerank [virtual model](../virtual-models.md#7-decision-models-as-rerankers)
 whose target carries a `remap` is served by a decision model. The target
 points at **any** foundation model that declares `decisions` (`typesafe`,
-`perplexity`, `openai`, `ollama` or `cloudflare` kinds; a `typesafe` model can
+`perplexity`, `openai`, `google`, `ollama` or `cloudflare` kinds; a `typesafe` model can
 no longer declare `rerank` itself). Each request becomes decision calls whose
 `state` is `{"query": ...}` and whose questions, by default, are one
 `predicate` (alias `noul`) per document, the document carried in structured
 instructions; the predicate's calibrated probability that the document is
 relevant is the `relevance_score`. Jev receives the same bytes as before the
-rename; an OpenAI target receives the structured instructions as compact JSON
-text. The examples below use Jev.
+rename; an OpenAI or Google target receives the structured instructions as
+compact JSON text (Google also gets the `state` as JSON text in `input`). The examples below use Jev.
 
 ```toml
 [[providers]]
@@ -155,7 +155,7 @@ criteria.false = "The document is only on a similar topic."
 - Documents are packed into as few upstream calls as the target allows. The
   default is at most 100 documents and about 48k estimated tokens per call,
   4 calls in flight. A target's own limits tighten that: Cloudflare packs at
-  most 64 documents per call; Ollama packs about 16k tokens per call with one
+  most 64 documents per call; Google about 128k tokens per call; Ollama packs about 16k tokens per call with one
   call in flight (a local GPU). A listwise `choice` over more documents than
   the target's option limit (Ollama 26, otherwise 255) is `LM-1001`. A
   document longer than about 4,096 tokens is truncated first, like Cohere's

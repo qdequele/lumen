@@ -6,6 +6,31 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **Google Gemini decision models** (ADR 028): the `google` kind serves
+  `decisions`, so `gemini-decision-1` and `gemini-decision-2` can be
+  configured with `capabilities = ["decisions"]` and served by
+  `POST /v1/decisions` (and as rerank `remap` targets and virtual model
+  targets), on `POST {base_url}/v1beta/decisions` with the provider's
+  `x-goog-api-key`. Clients keep sending the OpenAI or TypeSafe format; each
+  question goes to Google under a positional id with its text fields as
+  strings, images as `input` blocks, and answers come back under the
+  client's ids. Usage is Google's `total_input_tokens` (estimated and flagged
+  when missing). Limits: 1,000 questions, `choice` and `score` 2 to 255,
+  `instructions` required. Price both at `cost_per_1m_input = 0.10`. A
+  blocked input (Google's 4xx with `error.code` `safety`,
+  `prohibited_content`, `blocklist`, `image_safety` or `content_blocked`) is
+  a content-filter refusal, `400 LM-2013`, which
+  `fallback_on = ["content_filter"]` fails over on. An image that is not a
+  `data:<mime>;base64,` URL is `400 LM-1001` before any call.
+
+### Changed
+
+- **A body in Google's decisions format** (`input` with a `questions`
+  object) gets an `LM-1001` that names Google's format and says to send the
+  OpenAI or TypeSafe format, instead of the generic format message.
+
 ## [0.15.0] - 2026-12-12
 
 ### Added

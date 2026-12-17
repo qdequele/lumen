@@ -556,6 +556,27 @@ pub fn decode(
     }
     let answers_raw =
         answers_raw.ok_or_else(|| translation(format!("{kind} response: missing `answers`")))?;
+    let answers = decode_answers(answers_raw, req, ids, kind)?;
+    Ok(DecisionResponse {
+        model: model.unwrap_or_else(|| req.model.clone()),
+        answers,
+        usage,
+        upstream: Some(entries),
+    })
+}
+
+/// Decode an `answers` object keyed by wire id into answers in request
+/// order (shared by the TypeSafe family and Google, ADR 028).
+///
+/// # Errors
+/// [`ProviderError::Translation`] for a malformed object, a missing,
+/// duplicate or extra answer, or an answer that does not match its question.
+pub(crate) fn decode_answers(
+    answers_raw: &RawValue,
+    req: &DecisionRequest,
+    ids: &[String],
+    kind: &str,
+) -> Result<Vec<Answer>, ProviderError> {
     // Ordered entries, duplicates rejected (value-free message): a repeated
     // answer id must never silently keep one of its answers.
     let by_id = object_entries(answers_raw.get().as_bytes(), "`answers`").map_err(|e| {
@@ -587,12 +608,7 @@ pub fn decode(
             by_id.len() - ids.len()
         )));
     }
-    Ok(DecisionResponse {
-        model: model.unwrap_or_else(|| req.model.clone()),
-        answers,
-        usage,
-        upstream: Some(entries),
-    })
+    Ok(answers)
 }
 
 fn decode_answer(
