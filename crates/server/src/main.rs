@@ -45,6 +45,13 @@ const MASTER_KEY_ENV: &str = "LUMEN_MASTER_KEY";
 /// How long to drain in-flight requests after a shutdown signal.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long shutdown waits for the requests cut at the drain deadline, and for
+/// background token recounts, to settle before the final flush (ADR 030).
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long each step of the final accounting write may take.
+const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const HELP: &str = "\
 lumen - universal LLM gateway
 
@@ -850,6 +857,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             usage_logger,
             webhooks,
         );
+        let open_accounting = state.open_accounting.clone();
         let app = build_app(state);
 
         lifecycle::serve(listener, app, DRAIN_TIMEOUT, lifecycle::shutdown_signal())
@@ -861,6 +869,9 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         // shutdown must never wait on a sick receiver (ADR 011 §2).
         webhook_cancel.cancel();
 
+        // Requests cut at the drain deadline and background recounts settle
+        // first, so the final flush holds all of them.
+        lifecycle::settle_open_accounting(&open_accounting, SETTLE_TIMEOUT).await;
         drain_on_shutdown(
             auth_runtime,
             usage_writer,
@@ -972,12 +983,13 @@ async fn boot_usage_events(
     Ok((sender, handle))
 }
 
-/// Clean-shutdown drain: a final budget flush (so a clean shutdown loses zero
-/// accounting), one bounded delivery of the usage events that flush may have
-/// written, then a bounded wait for the usage writer to flush and exit.
-/// `serve` returning dropped the app (and every `UsageLogger` clone), closing
-/// the channel; the waits are bounded so shutdown never hangs on a sick
-/// database or receiver.
+/// Clean-shutdown drain, once every request is settled: a final budget flush
+/// (so a clean shutdown loses zero accounting), then, side by side, one
+/// delivery of the usage events that flush may have written and the usage
+/// writer's last rows. `serve` returning and the last accounting record
+/// closing dropped every `UsageLogger` clone, which closes the writer's
+/// channel. Every wait is bounded so shutdown never hangs on a sick database
+/// or receiver.
 async fn drain_on_shutdown(
     auth_runtime: Option<Arc<AuthRuntime>>,
     usage_writer: Option<tokio::task::JoinHandle<()>>,
@@ -987,15 +999,24 @@ async fn drain_on_shutdown(
     if let Some(runtime) = &auth_runtime {
         // The flush outcome only matters to the admin pre-change path; at
         // shutdown there is nothing left to do with a failure.
-        let _ = lumen_server::budget_flush::flush_budgets(runtime).await;
+        let flush = lumen_server::budget_flush::flush_budgets(runtime);
+        if tokio::time::timeout(FINAL_WRITE_TIMEOUT, flush)
+            .await
+            .is_err()
+        {
+            tracing::warn!("the final budget flush did not finish within 5s; giving up");
+        }
     }
-    if let Some((sender, handle)) = usage_events {
+    let deliver = async {
+        let Some((sender, handle)) = usage_events else {
+            return;
+        };
         // The final flush above may have written events: one bounded
         // delivery attempt now, the rest is durable and goes out next boot.
         usage_events_cancel.cancel();
         let _ = handle.await;
         if tokio::time::timeout(
-            Duration::from_secs(5),
+            FINAL_WRITE_TIMEOUT,
             sender.deliver_once(lumen_auth::now_unix_ms()),
         )
         .await
@@ -1005,15 +1026,19 @@ async fn drain_on_shutdown(
                 "usage events: final delivery did not finish within 5s; pending events go out next boot"
             );
         }
-    }
-    if let Some(writer) = usage_writer {
-        if tokio::time::timeout(Duration::from_secs(5), writer)
+    };
+    let write = async {
+        let Some(writer) = usage_writer else {
+            return;
+        };
+        if tokio::time::timeout(FINAL_WRITE_TIMEOUT, writer)
             .await
             .is_err()
         {
             tracing::warn!("usage writer did not drain within 5s; giving up");
         }
-    }
+    };
+    tokio::join!(deliver, write);
 }
 
 /// Arm the config hot reloader (SIGHUP + file watch (file mode only) + admin

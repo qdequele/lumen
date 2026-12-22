@@ -43,12 +43,19 @@ All notable changes to LUMEN are documented here. The format is based on
 - The local input estimate of a chat request, used for admission and when the
   provider reports no usage, now counts tool definitions and earlier tool
   calls.
+- At the end of the 30 s shutdown drain, the requests still running are closed
+  and settled before the final accounting write. A clean stop can take up to
+  8 s after the drain: set the supervisor's stop timeout to 45 s (it was
+  documented as 40).
 
 ### Fixed
 
 - A crash or a forced stop no longer leaves the estimates of in-flight
   requests in the stored budget of a key or a group: only settled spend is
   written to the database ([ADR 030](docs/adr/030-settling-unfinished-calls.md)).
+- Requests still running when the shutdown drain ends, and answers whose
+  tokens are still being recounted by the accurate tokenizer, are recorded in
+  budgets, usage events and `usage_log`.
 - When a split request (embedding batches, a rerank over several decision
   calls, several images) fails part way, the calls that completed are charged
   at their reported usage. So is a refused or filtered OCR page, image or

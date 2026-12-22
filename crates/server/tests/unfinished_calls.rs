@@ -479,6 +479,60 @@ async fn a_stream_the_client_leaves_settles_its_tools_and_every_kind_of_output_s
 }
 
 #[tokio::test]
+async fn a_shutdown_settles_what_it_cuts_before_the_final_flush() {
+    let upstream = endless_stream(FRAMES).await;
+    let silent = mock(silent()).await;
+    let gw = gateway(&upstream, &silent.uri(), 60_000, 60_000).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let app = lumen_server::build_app(gw.state.clone().with_body_limit(LIMIT));
+    let server = tokio::spawn(lumen_server::serve(
+        listener,
+        app,
+        Duration::from_millis(100),
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+
+    // A stream and a plain call, both still running at the drain deadline.
+    let resp = gw
+        .post(&base, "/v1/chat/completions", &streamed_chat())
+        .send()
+        .await
+        .expect("send");
+    let _open = read_frames(resp).await;
+    let _plain = tokio::spawn(
+        gw.post(&base, "/v1/chat/completions", &chat("backup/chat"))
+            .send(),
+    );
+    wait_for_calls(&silent, 1).await;
+
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("serve returns soon after the deadline")
+        .expect("no panic")
+        .expect("clean");
+    gw.settled().await;
+    let _ = lumen_server::budget_flush::flush_budgets(&gw.runtime).await;
+
+    let expected = CHAT_INPUT + tools_tokens() + 6 + 2 * CHAT_INPUT;
+    assert_eq!(gw.entry.spent_micro(), expected * DOLLAR);
+    let stored: f64 = sqlx::query_scalar("SELECT budget_spent FROM virtual_keys")
+        .fetch_one(gw.store.pool())
+        .await
+        .expect("spent");
+    assert_eq!(lumen_auth::state::usd_to_micro(stored), expected * DOLLAR);
+    for row in gw.rows(2).await {
+        assert_eq!((row.3, row.5), (true, 499), "{row:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_reply_made_of_tool_calls_without_usage_counts_its_output() {
     let answer = json!({
         "id": "c", "object": "chat.completion", "created": 1, "model": "chat",
