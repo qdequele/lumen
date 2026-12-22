@@ -140,7 +140,7 @@ pub async fn chat(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     // Rescaling (ADR 031) is planned here from the image headers alone, so
-    // that the reservation describes the images that will be sent.
+    // that the reservation covers the images that will be sent.
     let models = decision.attempts.iter().map(|a| a.model_id.as_str());
     let rescale = RescalePlan::new(&state, rescale.as_ref(), models, &req);
     let req = Arc::new(req);

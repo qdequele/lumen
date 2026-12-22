@@ -124,6 +124,15 @@ fn state(cfg: &Config) -> AppState {
         ))))
 }
 
+fn fetch_policy() -> ImageFetchPolicy {
+    ImageFetchPolicy {
+        enabled: true,
+        allow_private_ips: true,
+        allowed_schemes: vec!["http".to_owned()],
+        ..ImageFetchPolicy::default()
+    }
+}
+
 struct Gateway {
     base: String,
     upstream: MockServer,
@@ -388,12 +397,7 @@ async fn an_embedding_image_fetched_by_the_gateway_is_rescaled() {
         .await;
     let upstream = MockServer::start().await;
     mount(&upstream).await;
-    let state = state(&config(&upstream.uri(), ON)).with_image_fetch(Arc::new(ImageFetchPolicy {
-        enabled: true,
-        allow_private_ips: true,
-        allowed_schemes: vec!["http".to_owned()],
-        ..ImageFetchPolicy::default()
-    }));
+    let state = state(&config(&upstream.uri(), ON)).with_image_fetch(Arc::new(fetch_policy()));
     let gw = Gateway {
         base: common::spawn_state(state, 10 << 20).await,
         upstream,
@@ -501,10 +505,8 @@ async fn the_pixels_of_one_request_are_bounded() {
     assert_eq!(longest_base64(&content[1]), image);
 }
 
-/// The admission check counts the image that will be sent: under a limit of
-/// 400 tokens a minute, the flat 765 would be refused.
-#[tokio::test]
-async fn admission_reserves_the_estimate_of_the_rescaled_image() {
+/// A gateway whose only key may use `tpm` tokens a minute, and that key.
+async fn gateway_with_key(tpm: i64) -> (Gateway, String) {
     let upstream = MockServer::start().await;
     mount(&upstream).await;
     let store = KeyStore::in_memory().await.unwrap();
@@ -518,33 +520,68 @@ async fn admission_reserves_the_estimate_of_the_rescaled_image() {
     let (plaintext, record) = store
         .create_key(NewKey {
             name: "k".to_owned(),
-            tpm_limit: Some(400),
+            tpm_limit: Some(tpm),
             ..NewKey::default()
         })
         .await
         .unwrap();
     runtime.keys.upsert(hash_key(plaintext.reveal()), &record);
-    let state = state(&config(&upstream.uri(), ON)).with_auth(runtime);
+    let state = state(&config(&upstream.uri(), ON))
+        .with_auth(runtime)
+        .with_image_fetch(Arc::new(fetch_policy()));
     let base = common::spawn_state(state, 10 << 20).await;
-    let send = |model: &'static str, header: &'static str| {
-        let mut body = chat(model, &photo(2000, 1000));
-        body["max_tokens"] = json!(1);
-        reqwest::Client::new()
-            .post(format!("{base}/v1/chat/completions"))
-            .bearer_auth(plaintext.reveal())
-            .headers(match header {
-                "" => reqwest::header::HeaderMap::new(),
-                value => [(MAX_SIDE_HEADER.parse().unwrap(), value.parse().unwrap())]
-                    .into_iter()
-                    .collect(),
-            })
-            .json(&body)
-            .send()
+    (Gateway { base, upstream }, plaintext.reveal().to_owned())
+}
+
+/// Whether the quota of `tpm` tokens a minute lets `body` through. A refused
+/// request must not have reached the upstream.
+async fn admitted(tpm: i64, route: &str, header: Option<&str>, body: &Value) -> bool {
+    let (gw, key) = gateway_with_key(tpm).await;
+    let mut req = reqwest::Client::new()
+        .post(format!("{}/v1/{route}", gw.base))
+        .bearer_auth(key)
+        .json(body);
+    if let Some(value) = header {
+        req = req.header(MAX_SIDE_HEADER, value);
+    }
+    let status = req.send().await.unwrap().status();
+    let calls = gw.upstream.received_requests().await.unwrap().len();
+    assert_eq!(calls, usize::from(status == 200), "{status}");
+    assert!(status == 200 || status == 429, "{status}");
+    status == 200
+}
+
+/// A 2000x1000 image counts 1105 tokens, 255 once rescaled. Rescaling can
+/// fail, and the original is then sent: that is what is reserved.
+#[tokio::test]
+async fn admission_reserves_for_the_original_image() {
+    let mut body = chat("openai/limited", &photo(2000, 1000));
+    body["max_tokens"] = json!(1);
+    assert!(!admitted(1000, "chat/completions", None, &body).await);
+    assert!(admitted(1200, "chat/completions", None, &body).await);
+    // Unknown to the gateway when it only forwards: the flat 765.
+    assert!(admitted(1000, "chat/completions", Some("off"), &body).await);
+}
+
+/// The size of an image to download is not known at admission: the most an
+/// image can count, 1445, is reserved.
+#[tokio::test]
+async fn admission_reserves_the_most_for_an_image_to_download() {
+    let images = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(photo(2000, 1000), "image/jpeg"))
+        .mount(&images)
+        .await;
+    let body = |detail: &str| {
+        let url = format!("{}/a.jpg", images.uri());
+        json!({ "model": "voyage/limited", "input": [[
+            { "type": "image_url", "image_url": { "url": url, "detail": detail } }
+        ]]})
     };
-    assert_eq!(send("openai/limited", "off").await.unwrap().status(), 429);
-    // The fallback would get the full image: it is the one reserved for.
-    assert_eq!(send("lumen/limited-first", "").await.unwrap().status(), 429);
-    assert_eq!(send("openai/limited", "").await.unwrap().status(), 200);
+    assert!(!admitted(1444, "embeddings", None, &body("high")).await);
+    assert!(admitted(1445, "embeddings", None, &body("high")).await);
+    assert!(admitted(765, "embeddings", Some("off"), &body("high")).await);
+    assert!(admitted(85, "embeddings", None, &body("low")).await);
 }
 
 #[tokio::test]

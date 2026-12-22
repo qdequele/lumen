@@ -159,7 +159,7 @@ pub async fn embeddings(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     // Rescaling (ADR 031): what the headers of the inline images say. Remote
-    // ones are not fetched yet, and keep the flat estimate until they are.
+    // ones are not fetched yet: the most an image can count is reserved.
     let models = || decision.attempts.iter().map(|a| a.model_id.as_str());
     let plan = RescalePlan::new(&state, rescale.as_ref(), models(), &req);
     let flat_estimate = tokens::estimate_embed_input(&req);

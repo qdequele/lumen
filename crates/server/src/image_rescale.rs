@@ -166,6 +166,8 @@ pub struct ImageRef<'a> {
 pub trait RequestImages: Send + Sync + 'static {
     /// Whether a model's own `image_max_side` applies.
     const USES_MODEL_SETTING: bool = true;
+    /// Whether the gateway downloads the images given by URL, after admission.
+    const DOWNLOADS_IMAGES: bool = false;
 
     /// The images that may be rescaled.
     fn images(&self) -> Vec<ImageRef<'_>>;
@@ -219,6 +221,9 @@ impl RequestImages for ChatRequest {
 }
 
 impl RequestImages for EmbedRequest {
+    /// Under `[image_fetch]`; without it such a request is refused.
+    const DOWNLOADS_IMAGES: bool = true;
+
     fn images(&self) -> Vec<ImageRef<'_>> {
         let EmbedInput::Multi(items) = &self.input else {
             return Vec::new();
@@ -373,16 +378,31 @@ struct Known {
     at: ImageLocation,
     low_detail: bool,
     info: Option<ImageInfo>,
+    /// Still to be downloaded, so of any size.
+    to_download: bool,
 }
 
 impl Known {
     fn detail(&self) -> Option<&'static str> {
         self.low_detail.then_some("low")
     }
+
+    /// The estimate for this image at another size.
+    fn tokens(&self, (width, height): (u32, u32)) -> u64 {
+        tokens::estimate_sized_image_tokens(self.detail(), width, height)
+    }
+}
+
+fn is_inline(url: &str) -> bool {
+    url.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
 }
 
 /// Longest rescaling the images of one attempt may take, waiting included.
 const MAX_TIME: Duration = Duration::from_secs(10);
+/// A size with the highest estimate there is: larger images are fitted into
+/// it before they are counted.
+const MOST_TOKENS_SIZE: (u32, u32) = (2048, 768);
 /// Largest file accepted from an image that was smaller: under every
 /// provider's limit, the lowest being 5 MB of base64.
 const MAX_GROWN_FILE: u64 = 3 * 1024 * 1024;
@@ -438,6 +458,7 @@ impl RescalePlan {
                 at: image.at,
                 low_detail: image.low_detail,
                 info: probe(image.url),
+                to_download: R::DOWNLOADS_IMAGES && !is_inline(image.url),
             })
             .collect();
         // Shared by all the limits: a fallback with another one decodes the
@@ -509,38 +530,57 @@ impl RescalePlan {
     /// size sent (ADR 031, section 9).
     #[must_use]
     pub fn estimate(&self, attempt: usize, flat: u64) -> u64 {
+        self.count(attempt, flat, |image, max_side| {
+            let info = image.info?;
+            Some(match max_side {
+                Some(max_side) => image.tokens(fit(info.width, info.height, max_side)),
+                None => image.tokens((info.width, info.height)),
+            })
+        })
+    }
+
+    /// Replace the flat count of each image in `flat` by what `tokens` says,
+    /// given the image and, when `attempt` rescales it, the limit.
+    fn count(
+        &self,
+        attempt: usize,
+        flat: u64,
+        tokens: impl Fn(&Known, Option<u32>) -> Option<u64>,
+    ) -> u64 {
         let Some((active, target)) = self.target(attempt) else {
             return flat;
         };
-        active
-            .images
-            .iter()
-            .enumerate()
-            .filter_map(|(i, image)| {
-                let info = image.info?;
-                let (width, height) = if target.is_rescaled(i) {
-                    fit(info.width, info.height, target.max_side)
-                } else {
-                    (info.width, info.height)
-                };
-                let detail = image.detail();
-                Some((
-                    tokens::estimate_image_tokens(detail),
-                    tokens::estimate_sized_image_tokens(detail, width, height),
-                ))
+        let images = active.images.iter().enumerate();
+        images.fold(flat, |total, (i, image)| {
+            let max_side = target.is_rescaled(i).then_some(target.max_side);
+            tokens(image, max_side).map_or(total, |sized| {
+                total
+                    .saturating_sub(tokens::estimate_image_tokens(image.detail()))
+                    .saturating_add(sized)
             })
-            .fold(flat, |total, (counted, sized)| {
-                total.saturating_sub(counted).saturating_add(sized)
-            })
+        })
     }
 
-    /// The input estimate to reserve before the call: the largest of the
-    /// attempts, since any of them may serve.
+    /// The input estimate to reserve before the call, which what is sent
+    /// cannot exceed: the largest of the attempts, since any of them may
+    /// serve, with each image at its original size when that counts more,
+    /// since rescaling it may fail.
     #[must_use]
     pub fn reserve(&self, flat: u64) -> u64 {
         let attempts = self.0.as_deref().map_or(0, |active| active.attempts.len());
         (0..attempts)
-            .map(|attempt| self.estimate(attempt, flat))
+            .map(|attempt| {
+                self.count(attempt, flat, |image, max_side| {
+                    if image.to_download {
+                        return Some(image.tokens(MOST_TOKENS_SIZE));
+                    }
+                    let info = image.info?;
+                    let original = image.tokens((info.width, info.height));
+                    let rescaled =
+                        max_side.map_or(0, |side| image.tokens(fit(info.width, info.height, side)));
+                    Some(original.max(rescaled))
+                })
+            })
             .max()
             .unwrap_or(flat)
     }
