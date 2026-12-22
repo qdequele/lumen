@@ -407,7 +407,7 @@ components:
         input_tokens: { type: integer }
         input_tokens_details:
           type: object
-          description: "The text and image parts of `input_tokens`; absent when the upstream reported no split."
+          description: "The text and image parts of `input_tokens`; absent when the upstream reported no usable split."
           properties:
             text_tokens: { type: integer }
             image_tokens: { type: integer }

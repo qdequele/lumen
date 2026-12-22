@@ -264,6 +264,47 @@ async fn image_input_costs_the_input_price_when_no_image_price_is_set() {
     assert_eq!(row, (1010, 100, 1010.0));
 }
 
+#[tokio::test]
+async fn input_details_without_an_image_count_leave_the_answer_and_the_estimate() {
+    // The gateway's own count of one input image.
+    const IMAGE_ESTIMATE: f64 = 765.0;
+    for details in [
+        json!({ "text_tokens": null, "image_tokens": null }),
+        json!({ "text_tokens": "x", "image_tokens": -1 }),
+        json!({ "cached_tokens": 0 }),
+        json!({ "text_tokens": 0, "image_tokens": 0 }),
+        json!({ "text_tokens": 0 }),
+        json!([1, 2]),
+        json!("none"),
+        Value::Null,
+    ] {
+        let (body, (tokens_in, _, cost)) = edit_with_details("openai/image", details.clone()).await;
+        assert_eq!(body["data"][0]["b64_json"], "iVBORw0KGgo=");
+        assert_eq!(tokens_in, 1010);
+        assert!(
+            body["usage"].get("input_tokens_details").is_none(),
+            "{body}"
+        );
+        // The estimated image part at $3, the rest at $1, 100 out at $5.
+        assert_eq!(cost, 1010.0 + 2.0 * IMAGE_ESTIMATE + 500.0, "{details}");
+    }
+}
+
+#[tokio::test]
+async fn one_reported_part_of_the_input_gives_the_other() {
+    for details in [
+        json!({ "text_tokens": 10, "image_tokens": null }),
+        json!({ "image_tokens": 1000 }),
+    ] {
+        let (body, (_, _, cost)) = edit_with_details("openai/image", details).await;
+        assert_eq!(
+            body["usage"]["input_tokens_details"],
+            json!({ "text_tokens": 10, "image_tokens": 1000 })
+        );
+        assert_eq!(cost, 10.0 + 3000.0 + 500.0);
+    }
+}
+
 async fn generate(model: &str, size: Option<&str>) -> Result<f64, Value> {
     let fields = size.map_or(json!({}), |s| json!({ "image_size": s }));
     generate_with(model, fields).await.map(|(cost, _)| cost)

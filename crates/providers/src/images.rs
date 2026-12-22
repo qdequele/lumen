@@ -269,9 +269,30 @@ struct UpstreamUsage {
     input_tokens: u64,
     #[serde(default, alias = "completion_tokens")]
     output_tokens: u64,
-    /// OpenAI: the text and image parts of `input_tokens`.
+    /// OpenAI: the text and image parts of `input_tokens`. Taken as it is:
+    /// a malformed breakdown must not lose the images it comes with.
     #[serde(default)]
-    input_tokens_details: Option<ImageInputTokensDetails>,
+    input_tokens_details: Option<Value>,
+}
+
+impl UpstreamUsage {
+    /// The reported split of `input_tokens`. A missing part is what the other
+    /// one leaves. Without a count above zero there is no split.
+    fn details(&self) -> Option<ImageInputTokensDetails> {
+        let details = self.input_tokens_details.as_ref()?;
+        let count = |part: &str| details.get(part).and_then(Value::as_u64);
+        let rest = |part: u64| self.input_tokens.saturating_sub(part);
+        let (text_tokens, image_tokens) = match (count("text_tokens"), count("image_tokens")) {
+            (Some(text), None) if text > 0 => (text, rest(text)),
+            (None, Some(image)) if image > 0 => (rest(image), image),
+            (Some(text), Some(image)) if text > 0 || image > 0 => (text, image),
+            _ => return None,
+        };
+        Some(ImageInputTokensDetails {
+            text_tokens,
+            image_tokens,
+        })
+    }
 }
 
 #[async_trait]
@@ -413,7 +434,7 @@ impl OpenAiImageProvider {
                 .map(|u| ImageUsage {
                     input_tokens: u.input_tokens,
                     output_tokens: u.output_tokens,
-                    input_tokens_details: u.input_tokens_details,
+                    input_tokens_details: u.details(),
                     total_tokens: u.input_tokens.saturating_add(u.output_tokens),
                     estimated: None,
                 }),

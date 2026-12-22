@@ -13,7 +13,8 @@ All notable changes to LUMEN are documented here. The format is based on
 - `cost_per_1m_image_input` on a model: USD per million image tokens in an
   image call's input (the images of an edit). Unset, they cost
   `cost_per_1m_input` as before. The response's `usage` now carries the
-  upstream's `input_tokens_details`.
+  upstream's `input_tokens_details`; without a usable count in it, the image
+  part is estimated.
 - `cost_per_image_by_size` on a model: USD per generated image by requested
   size, used by the budget reservation and the settled cost. Once set, a size
   it does not list is refused with `LM-1001`. Only a size the provider sends
