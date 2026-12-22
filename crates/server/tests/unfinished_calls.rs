@@ -353,6 +353,27 @@ async fn a_stream_that_never_opened_is_asked_for_once_per_target() {
     assert_eq!(slow.received_requests().await.expect("calls").len(), 3);
 }
 
+/// The HTTP client does not say how far a call got, so one abandoned while its
+/// connection is being set up counts as sent (ADR 030).
+#[tokio::test]
+async fn a_client_that_leaves_during_the_connection_set_up_pays_the_input() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let upstream = format!("https://{}", listener.local_addr().expect("addr"));
+    let gw = gateway(&upstream, &upstream, 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let request = tokio::spawn(
+        gw.post(&base, "/v1/chat/completions", &chat("main/chat"))
+            .send(),
+    );
+    // The TLS handshake is never answered.
+    let _socket = listener.accept().await.expect("accept");
+    request.abort();
+    let rows = gw.rows(1).await;
+    assert_eq!((rows[0].1, rows[0].3, rows[0].5), (CHAT_INPUT, true, 499));
+}
+
 #[tokio::test]
 async fn a_call_cut_by_the_total_timeout_is_settled_too() {
     let upstream = mock(silent()).await;

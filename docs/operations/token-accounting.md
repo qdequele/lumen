@@ -83,8 +83,9 @@ tool calls.
 is unknown (the gateway timed out, the client left, the gateway stopped) is
 settled at an estimate, flagged `estimated`: the input, plus only the output
 that was actually seen. Models priced per image, page, second of audio or
-search unit settle the units asked for. A call the provider refused, or that
-could not be sent, costs nothing; when a request was split over several calls
+search unit settle the units asked for. A call the provider refused, or whose
+connection failed, costs nothing; one abandoned while its connection was still
+being set up counts as sent. When a request was split over several calls
 and one of them fails, the completed ones are settled at their usage and the
 ones still in flight at their estimate. Each such call has its
 own `usage_log` row, with status `504` (timeout) or `499` (client gone), so a

@@ -32,6 +32,15 @@ to a provider **on a platform key**, and how it ended:
 A connection that breaks before the answer counts as "could not connect": the
 HTTP client does not say whether the provider had taken the request.
 
+"Sent" means handed to the HTTP client, which does not say either when the
+connection was ready. A connection that is refused, or that runs into the
+connect timeout, settles nothing. A call abandoned while its connection is still
+being set up (the client leaves, or a first-token or total timeout shorter than
+the connect timeout fires) settles its estimate like any call sent. Marking the
+call when its body is first read would tell the two apart, but only with a body
+the HTTP client cannot replay, and it replays one when a provider closes an
+HTTP/2 connection without having processed the request.
+
 The estimate of an unknown outcome never includes output nobody saw. A
 customer must not pay for a guess:
 

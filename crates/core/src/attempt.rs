@@ -3,7 +3,8 @@
 //! The server opens an [`Attempt`] around each provider call with [`scope`].
 //! The provider layer then reports on it, with no change to the provider
 //! traits: the HTTP client marks the moment a request is sent
-//! ([`mark_sent`]), a request split over several upstream calls reports each
+//! ([`mark_sent`]) and a provider it could not reach ([`mark_unreachable`]), a
+//! request split over several upstream calls reports each
 //! of them ([`sub_call`]), and usage the provider reported next to an error,
 //! or before the end of a stream, is noted ([`note_refused_usage`],
 //! [`Attempt::note_stream_usage`]). When the attempt does not end in an
@@ -197,8 +198,11 @@ pub fn current() -> Option<Arc<Attempt>> {
     CURRENT.try_with(Arc::clone).ok()
 }
 
-/// Mark the running attempt as sent. Called right before a request goes to
-/// the provider.
+/// Mark the running attempt as sent. Called right before a request is handed
+/// to the HTTP client, which does not say when the connection is ready or how
+/// much of the request left. An attempt abandoned while its connection is
+/// being set up therefore counts as sent; one whose connection fails ends on
+/// an error that says so, and owes nothing.
 pub fn mark_sent() {
     let _ = CURRENT.try_with(|attempt| attempt.sent.store(true, Ordering::Release));
 }

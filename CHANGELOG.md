@@ -35,8 +35,9 @@ All notable changes to LUMEN are documented here. The format is based on
   key is settled at an estimate marked `estimated`: the input, plus only the
   output already seen, never the output reserved; for models priced per image,
   page, second of audio or search unit, the units asked for. A call the
-  provider refused, or that was never sent, still costs nothing, and so does
-  any call on a team's own key. Such a call has its own `usage_log` row (`504`
+  provider refused, or whose connection failed, still costs nothing, and so
+  does any call on a team's own key. A call abandoned while its connection is
+  being set up counts as sent. Such a call has its own `usage_log` row (`504`
   or `499`), so a request that timed out and fell back can have two rows.
 - A call that ran into the first-token or read timeout is not sent again to the
   same target, whether it streams or not. Fallback targets are still tried, and
