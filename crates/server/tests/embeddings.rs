@@ -695,6 +695,66 @@ async fn empty_input_is_400_fg1001() {
     assert_eq!(body["error"]["code"], "LM-1001");
 }
 
+/// A body whose JSON would cost far more memory than its bytes is refused
+/// before it is parsed, on every route, in the usual envelope. `Bytes` read
+/// by the decisions route are checked even when declared multipart.
+#[tokio::test]
+async fn a_json_body_of_too_many_objects_is_400_lm1001_on_every_route() {
+    let upstream = MockServer::start().await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), 1024 * 1024).await;
+    let junk = vec![r#"{"":0}"#; 100_000].join(",");
+    let body = format!(r#"{{"model":"embed-small","input":"x","junk":[{junk}]}}"#);
+    for (route, content_type) in [
+        ("chat/completions", "application/json"),
+        ("embeddings", "application/json"),
+        ("rerank", "application/json"),
+        ("images/generations", "application/json"),
+        ("images/edits", "application/json"),
+        ("ocr", "application/json"),
+        ("decisions", "application/json"),
+        ("decisions", "multipart/form-data; boundary=x"),
+    ] {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/{route}"))
+            .header("content-type", content_type)
+            .body(body.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{route}");
+        let json: Value = resp.json().await.unwrap();
+        assert_eq!(json["error"]["code"], "LM-1001", "{route}");
+        let message = json["error"]["message"].as_str().unwrap();
+        assert!(message.contains("objects and arrays"), "{route}: {message}");
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+}
+
+/// The input list is capped (2048 by default, `server.max_embedding_inputs`),
+/// before any upstream call.
+#[tokio::test]
+async fn too_many_inputs_is_400_lm1001_without_an_upstream_call() {
+    let upstream = MockServer::start().await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), 1024 * 1024).await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/embeddings"))
+        .json(&json!({ "model": "embed-small", "input": vec!["a"; 2049] }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "LM-1001");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("2049") && message.contains("2048"),
+        "{message}"
+    );
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn unknown_input_type_is_400_lm1001() {
     let upstream = MockServer::start().await;

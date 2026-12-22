@@ -46,6 +46,9 @@ impl BodyRejection for MultipartError {
     }
 }
 
+/// Most bytes the text parts holding a JSON object or array may total.
+const MAX_JSON_PART_BYTES: usize = 1024 * 1024;
+
 /// Read an edit request from a JSON or multipart body.
 ///
 /// # Errors
@@ -71,6 +74,7 @@ pub async fn edit_request(
         .map_err(|e| body_rejection(&e, limit))?;
 
     let mut fields = Map::new();
+    let mut json_bytes = 0_usize;
     let mut images = Vec::new();
     let mut mask = None;
     while let Some(field) = multipart
@@ -93,6 +97,16 @@ pub async fn edit_request(
             }
             _ => {
                 let text = field.text().await.map_err(|e| body_rejection(&e, limit))?;
+                // A JSON part is parsed into a tree many times its size.
+                if text.trim_start().starts_with(['{', '[']) {
+                    json_bytes = json_bytes.saturating_add(text.len());
+                    if json_bytes > MAX_JSON_PART_BYTES {
+                        return Err(GatewayError::InvalidRequest(format!(
+                            "the JSON parts of the form exceed {MAX_JSON_PART_BYTES} bytes"
+                        ))
+                        .into());
+                    }
+                }
                 fields.insert(name, text_value(&text));
             }
         }

@@ -268,14 +268,14 @@ components:
       properties:
         model: { type: string }
         input:
-          description: A string, an array of strings, a token-id array, an array of token-id arrays, or multimodal items (a string or an array of content parts each).
+          description: A string, an array of strings, a token-id array, an array of token-id arrays, or multimodal items (a string or an array of content parts each). At most `server.max_embedding_inputs` entries (2048 by default), else 400 `LM-1001`.
           oneOf:
             - type: string
             - type: array
               items: {}
         encoding_format: { type: string, enum: [float, base64] }
         dimensions: { type: integer, minimum: 0 }
-        user: { type: string }
+        user: { type: string, description: "At most 4096 bytes, else 400 `LM-1001`." }
       additionalProperties: true
     EmbeddingsResponse:
       type: object
@@ -313,13 +313,14 @@ components:
         documents:
           type: array
           minItems: 1
+          maxItems: 10000
           description: 'Strings, `{"text": ...}` objects, or objects reduced to text by `rank_fields`. An empty array is 400 `LM-2010`.'
           items:
             oneOf:
               - type: string
               - type: object
                 additionalProperties: true
-        rank_fields: { type: array, items: { type: string } }
+        rank_fields: { type: array, maxItems: 64, uniqueItems: true, items: { type: string } }
         top_n: { type: integer, minimum: 1, description: "At least 1, clamped to the document count. `0` is 400 `LM-1001`; omit it to get every document." }
         return_documents: { type: boolean, default: false }
     RerankResponse:
@@ -659,7 +660,7 @@ components:
       type: object
       required: [name]
       properties:
-        name: { type: string, minLength: 1 }
+        name: { type: string, minLength: 1, maxLength: 255 }
         group_id: { type: string, description: "Must name an active group; required on a call scoped by `X-Lumen-Account-Ref` (a group of that account)." }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         rpm_limit: { type: integer, minimum: 0 }
@@ -670,7 +671,7 @@ components:
       type: object
       description: Absent fields are unchanged. `group_id` and `external_ref` accept `null` to clear (a scoped call cannot clear `group_id`, and may only move the key to a group of its account). With `[usage_events]` on, a `group_id` change first flushes pending spend and answers 500 `LM-5001` if that fails.
       properties:
-        name: { type: string, minLength: 1 }
+        name: { type: string, minLength: 1, maxLength: 255 }
         group_id: { type: [string, "null"] }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         rpm_limit: { type: integer, minimum: 0 }
@@ -781,7 +782,7 @@ components:
       type: object
       required: [name]
       properties:
-        name: { type: string, minLength: 1 }
+        name: { type: string, minLength: 1, maxLength: 255 }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: string, minLength: 1, maxLength: 128, description: "Forced to the header's account on a scoped call (any other value is 400 `LM-1001`); a UUID while [usage_events] is on. Not allowed with `parent_id`: a sub-group takes its parent's (400 `LM-1001`)." }
         parent_id: { type: string, description: "Create a sub-group of this live group (ADR 020). The parent must be top-level or a direct child of a top-level group (three levels at most, ADR 029), else 400 `LM-1001`. On a scoped call the parent must be the account's, and the project's under `X-Lumen-Project-Ref` (otherwise 404 `LM-1003`); an unknown parent is 400 `LM-1001`. Never changes after creation." }
@@ -790,7 +791,7 @@ components:
       type: object
       description: Absent fields are unchanged; `account_ref` accepts `null` to clear (flushes first while billing is on) and cannot change on a scoped call. Sub-group rules (ADR 020), each 400 `LM-1001`; `parent_id` cannot change, a sub-group cannot set `account_ref` or `bandwidth_micro_usd_per_gb` (they are its parent's); a group with live sub-groups cannot change `account_ref`; `project_ref` never changes (ADR 029).
       properties:
-        name: { type: string, minLength: 1 }
+        name: { type: string, minLength: 1, maxLength: 255 }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: [string, "null"], minLength: 1, maxLength: 128 }
         bandwidth_micro_usd_per_gb: { type: integer, minimum: 0, description: "Bandwidth rate in micro-USD per 10^9 bytes; negative is 400 `LM-1001`." }
@@ -1075,7 +1076,7 @@ components:
       type: object
       required: [plan, hash]
       properties:
-        plan: { type: object, additionalProperties: true, description: "The resolved routing tree (references expanded to foundation leaves). For an account model a platform virtual target is a reference (`virtual: true, platform: true`, not expanded), a skipped target carries `missing: true`, and a disabled model's plan is its own config." }
+        plan: { type: object, additionalProperties: true, description: "The resolved routing tree (references expanded to foundation leaves). A virtual model reached several times is expanded once; its later targets carry `repeated: true` and no `plan`. For an account model a platform virtual target is a reference (`virtual: true, platform: true`, not expanded), a skipped target carries `missing: true`, and a disabled model's plan is its own config." }
         hash: { type: string }
         warnings: { type: array, items: { type: string }, description: "Account models only, as on the list; omitted when empty." }
 paths:

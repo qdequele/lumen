@@ -590,6 +590,10 @@ pub struct ServerConfig {
     /// Maximum request body size in bytes. Defaults to 10 MiB.
     #[serde(default = "default_body_limit")]
     pub body_limit: usize,
+    /// Most inputs one `/v1/embeddings` request may carry, whatever the
+    /// provider's own batch size. Defaults to 2048 (OpenAI's limit).
+    #[serde(default = "default_max_embedding_inputs")]
+    pub max_embedding_inputs: usize,
     /// How long to wait for the upstream's first sign of life before failing
     /// with LM-3011 (504), in milliseconds. Streaming: time to the first SSE
     /// frame; non-streaming: the whole upstream call. Defaults to 30 000.
@@ -615,6 +619,10 @@ pub struct ImageFetchConfig {
     /// Maximum bytes downloaded per image.
     #[serde(default = "default_image_max_bytes")]
     pub max_bytes: u64,
+    /// Maximum bytes downloaded for all the images of one request. Raised to
+    /// `max_bytes` when lower.
+    #[serde(default = "default_image_max_total_bytes")]
+    pub max_total_bytes: u64,
     /// Per-fetch timeout in milliseconds.
     #[serde(default = "default_image_timeout_ms")]
     pub timeout_ms: u64,
@@ -635,6 +643,7 @@ impl Default for ImageFetchConfig {
         Self {
             enabled: false,
             max_bytes: default_image_max_bytes(),
+            max_total_bytes: default_image_max_total_bytes(),
             timeout_ms: default_image_timeout_ms(),
             allowed_schemes: default_image_schemes(),
             allowed_hosts: Vec::new(),
@@ -651,6 +660,8 @@ impl ImageFetchConfig {
         lumen_providers::image_fetch::ImageFetchPolicy {
             enabled: self.enabled,
             max_bytes: self.max_bytes,
+            // One image within its own limit always fits.
+            max_total_bytes: self.max_total_bytes.max(self.max_bytes),
             timeout: std::time::Duration::from_millis(self.timeout_ms),
             allowed_schemes: self.allowed_schemes.clone(),
             allowed_hosts: self.allowed_hosts.clone(),
@@ -1161,6 +1172,11 @@ fn default_host() -> String {
 const fn default_port() -> u16 {
     8080
 }
+/// Default of `server.max_embedding_inputs`.
+pub const DEFAULT_MAX_EMBEDDING_INPUTS: usize = 2048;
+const fn default_max_embedding_inputs() -> usize {
+    DEFAULT_MAX_EMBEDDING_INPUTS
+}
 const fn default_body_limit() -> usize {
     10 * 1024 * 1024
 }
@@ -1169,6 +1185,9 @@ fn default_modalities() -> Vec<String> {
 }
 const fn default_image_max_bytes() -> u64 {
     10 * 1024 * 1024
+}
+const fn default_image_max_total_bytes() -> u64 {
+    20 * 1024 * 1024
 }
 const fn default_image_timeout_ms() -> u64 {
     5000
@@ -1234,6 +1253,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             body_limit: default_body_limit(),
+            max_embedding_inputs: default_max_embedding_inputs(),
             first_token_timeout_ms: default_first_token_timeout_ms(),
             sse_heartbeat_ms: default_sse_heartbeat_ms(),
         }
@@ -2011,6 +2031,9 @@ impl Config {
 
         if self.server.port == 0 {
             return Err(err("server.port must not be 0".to_owned()));
+        }
+        if self.server.max_embedding_inputs == 0 {
+            return Err(err("server.max_embedding_inputs must not be 0".to_owned()));
         }
         if self.server.first_token_timeout_ms == 0 {
             return Err(err("server.first_token_timeout_ms must not be 0".to_owned()));

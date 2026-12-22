@@ -28,6 +28,7 @@ pub mod facts;
 pub mod health;
 pub mod image_multipart;
 pub mod images;
+pub mod json_shape;
 pub mod lab_alerts;
 pub mod lab_identity;
 pub mod lifecycle;

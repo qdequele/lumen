@@ -126,7 +126,8 @@ failure with the virtual model id and the reason:
    (counted through `any`), at most **16** `regex` conditions per virtual
    model, and each `regex` at most **256** bytes long and **64 KiB** once
    compiled (see section 3);
-9. the contents of `overrides`, `preset` and `remap`.
+9. ids of at most **255** characters;
+10. the contents of `overrides`, `preset` and `remap`.
 
 A `preset` on a virtual model that is only reached through another one is
 ignored at request time (section 6), and loading logs a warning.
@@ -434,7 +435,7 @@ modes](operations/config-modes.md)) and work in both `config_source` modes.
 | `GET /admin/config/virtual_models/{id}` | One virtual model plus `hash`. An unknown id is `404` `LM-1003`. |
 | `PUT /admin/config/virtual_models/{id}` | Create or replace. Requires `If-Match` with the current hash, like every mutating config route. A path id that differs from the body `id` is `LM-1001`. |
 | `DELETE /admin/config/virtual_models/{id}` | Remove. Requires `If-Match`. |
-| `GET /admin/config/virtual_models/{id}/plan` | The fully resolved tree: every reference expanded down to foundation models, with strategies, weights, conditions and triggers. |
+| `GET /admin/config/virtual_models/{id}/plan` | The fully resolved tree: every reference expanded down to foundation models, with strategies, weights, conditions and triggers. A virtual model reached several times is expanded once; its other targets carry `"repeated": true`. |
 
 `{id}` is percent-encoded when it contains `/`:
 

@@ -6,6 +6,38 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **Request limits.** Each is refused with `400 LM-1001` before any upstream
+  call:
+  - on every route, a JSON body of more than 100,000 objects and arrays or
+    1,000,000 values (checked before it is parsed);
+  - `/v1/embeddings`: more than 2048 inputs (new
+    `server.max_embedding_inputs`) or a `user` over 4096 bytes. A client that
+    sends longer lists must split them, or the operator raise the setting;
+  - `/v1/rerank`: more than 10,000 `documents`, more than 64 `rank_fields` or
+    a field named twice, and through a decision model a query that fills an
+    upstream call by itself;
+  - `/v1/images/edits`: more than 1 MiB of JSON in the text parts of a form;
+  - a key or group `name` over 255 characters. An existing longer name is
+    kept until it is written again.
+- A virtual model id over 255 characters is refused at config load and on
+  writes.
+- Remote images fetched for one embeddings request are limited to 20 MiB
+  together (new `[image_fetch] max_total_bytes`, never below `max_bytes`), on
+  top of the limit per image; over it is `LM-2006`.
+- `GET /admin/config/virtual_models/{id}/plan` expands a virtual model that
+  is reached several times once; its other targets carry `"repeated": true`
+  instead of `plan`.
+
+### Fixed
+
+- Memory use of split embedding requests and of reranking through a decision
+  model no longer grows with the number of upstream calls: each call is built
+  when it is sent.
+- Resolving a virtual model whose nested targets are all skipped no longer
+  walks a shared child once per path.
+
 ## [0.16.0] - 2026-12-17
 
 ### Added

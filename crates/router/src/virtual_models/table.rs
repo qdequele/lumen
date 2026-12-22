@@ -127,7 +127,7 @@ pub struct VirtualModel {
     height: usize,
     /// Most attempts a request to this model flattens into (at most
     /// [`MAX_ATTEMPTS`]).
-    attempts: usize,
+    pub(super) attempts: usize,
     /// Owned by one account (ADR 022), not by the platform.
     pub(crate) account: bool,
 }
@@ -425,10 +425,12 @@ impl RoutingTable {
 
     /// The fully resolved tree of `id`, for `GET /admin/config/virtual_models/{id}/plan`.
     /// In an account table a platform virtual target is a reference, never
-    /// expanded (its presets and remaps are the platform's).
+    /// expanded (its presets and remaps are the platform's). A virtual model
+    /// reached several times is expanded the first time only; the later
+    /// targets carry `"repeated": true`.
     #[must_use]
     pub fn plan(&self, id: &str) -> Option<Value> {
-        self.models.get(id).map(|m| plan_of(m))
+        self.models.get(id).map(|m| plan_of(m, &mut HashSet::new()))
     }
 }
 
@@ -793,8 +795,16 @@ fn attempt_count(strategy: StrategyKind, targets: &[Target]) -> usize {
     }
 }
 
-/// Check an id is non-empty and uses only `A-Z a-z 0-9 . _ : / -`.
+/// Longest virtual model id. Every attempt of a request carries the ids on its
+/// path, so their length multiplies.
+pub const MAX_ID_BYTES: usize = 255;
+
+/// Check an id is non-empty, at most [`MAX_ID_BYTES`] long and uses only
+/// `A-Z a-z 0-9 . _ : / -`.
 fn validate_id(id: &str) -> Result<(), String> {
+    if id.len() > MAX_ID_BYTES {
+        return Err(format!("id must be at most {MAX_ID_BYTES} characters"));
+    }
     let ok = !id.is_empty()
         && id
             .chars()
@@ -1013,7 +1023,11 @@ fn preset_warnings(order: &[Arc<VirtualModel>]) -> Vec<(String, String)> {
 /// The resolved tree of `model` as JSON: its config with each target marked `virtual`
 /// (and carrying its nested `plan`), plus the effective `fallback_on` for `fallback`
 /// and `split`.
-fn plan_of(model: &VirtualModel) -> Value {
+///
+/// `expanded` holds the ids already expanded: the limits count one branch of
+/// a `switch`, so a tree of shared children can have 64^8 paths, and only
+/// expanding each model once keeps the plan no larger than its configs.
+fn plan_of<'a>(model: &'a VirtualModel, expanded: &mut HashSet<&'a str>) -> Value {
     let mut head = serde_json::to_value(&model.config).unwrap_or(Value::Null);
     let targets: Vec<Value> = model
         .config
@@ -1031,7 +1045,11 @@ fn plan_of(model: &VirtualModel) -> Value {
                     }
                     Node::Virtual(child) => {
                         map.insert("virtual".to_owned(), Value::Bool(true));
-                        map.insert("plan".to_owned(), plan_of(child));
+                        if expanded.insert(child.id()) {
+                            map.insert("plan".to_owned(), plan_of(child, expanded));
+                        } else {
+                            map.insert("repeated".to_owned(), Value::Bool(true));
+                        }
                     }
                     Node::Foundation(_) => {
                         map.insert("virtual".to_owned(), Value::Bool(false));
@@ -1483,6 +1501,64 @@ mod tests {
             serde_json::json!("gpt-4o")
         );
         assert_eq!(plan["targets"][1]["virtual"], serde_json::json!(false));
+    }
+
+    /// `MAX_DEPTH` nested switches, each listing the one below it 64 times:
+    /// 64^8 paths, all within every limit (a switch counts one branch).
+    fn nested_switches() -> String {
+        use std::fmt::Write;
+        let mut doc = String::new();
+        for level in 0..MAX_DEPTH {
+            let child = if level == 0 {
+                "gpt-4o".to_owned()
+            } else {
+                format!("p{}", level - 1)
+            };
+            write!(
+                doc,
+                "[[virtual_models]]\nid = \"p{level}\"\ncapability = \"chat\"\n\
+                 strategy = \"switch\"\ntargets = ["
+            )
+            .unwrap();
+            for i in 1..MAX_TARGETS {
+                write!(
+                    doc,
+                    "{{ when = {{ group = \"g{i}\" }}, model = \"{child}\" }}, "
+                )
+                .unwrap();
+            }
+            writeln!(doc, "{{ model = \"{child}\" }}]").unwrap();
+        }
+        doc
+    }
+
+    #[test]
+    fn an_id_is_bounded() {
+        let model = |id: &str| {
+            format!(
+                "[[virtual_models]]\nid = \"{id}\"\ncapability = \"chat\"\n\
+                 strategy = \"single\"\ntargets = [{{ model = \"gpt-4o\" }}]"
+            )
+        };
+        assert!(compile(&model(&"a".repeat(MAX_ID_BYTES))).is_ok());
+        assert!(err(&model(&"a".repeat(MAX_ID_BYTES + 1))).contains("at most 255"));
+    }
+
+    #[test]
+    fn plan_expands_a_repeated_model_once() {
+        let (table, _) = compile(&nested_switches()).unwrap();
+        let plan = table.plan("p7").unwrap();
+        let targets = plan["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), MAX_TARGETS);
+        assert_eq!(targets[0]["plan"]["id"], "p6");
+        assert!(targets[0].get("repeated").is_none());
+        for target in &targets[1..] {
+            assert_eq!(target["virtual"], true);
+            assert_eq!(target["repeated"], true);
+            assert!(target.get("plan").is_none());
+        }
+        // Eight models of 64 targets, not 64^8.
+        assert!(plan.to_string().len() < 200_000);
     }
 
     fn configs(toml_text: &str) -> Vec<VirtualModelConfig> {

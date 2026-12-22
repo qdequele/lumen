@@ -30,6 +30,10 @@ pub struct ImageFetchPolicy {
     pub enabled: bool,
     /// Maximum bytes downloaded per image.
     pub max_bytes: u64,
+    /// Maximum bytes downloaded for all the images of one request. They are
+    /// all held in memory until the upstream call ends, outside the request
+    /// body limit.
+    pub max_total_bytes: u64,
     /// Per-fetch timeout.
     pub timeout: Duration,
     /// Permitted URL schemes (e.g. `["https"]`). Lower-cased on comparison.
@@ -53,6 +57,7 @@ impl Default for ImageFetchPolicy {
         Self {
             enabled: false,
             max_bytes: 10 * 1024 * 1024,
+            max_total_bytes: 20 * 1024 * 1024,
             timeout: Duration::from_secs(5),
             allowed_schemes: vec!["https".to_owned()],
             allowed_hosts: Vec::new(),
@@ -259,7 +264,8 @@ fn is_data_uri(url: &str) -> bool {
 ///   `policy.enabled` is `false`.
 /// - [`GatewayError::ImageUrlRejected`] (`LM-2006`) - a guard rejected the URL
 ///   (scheme, host/prefix allowlist, private IP, size cap, non-image type) or
-///   the request exceeded [`MAX_IMAGES_PER_REQUEST`].
+///   the request exceeded [`MAX_IMAGES_PER_REQUEST`] or
+///   [`ImageFetchPolicy::max_total_bytes`].
 /// - [`GatewayError::ImageFetchFailed`] (`LM-2007`) - the remote host failed,
 ///   timed out, or the DNS lookup failed.
 pub async fn resolve_image_parts(
@@ -332,10 +338,11 @@ async fn fetch_all(
     // `try_collect` short-circuits (and drops the rest) on the first error.
     // Each future owns its URL (`async move`) to keep the stream's item type
     // free of a per-element borrow.
+    let fetched_bytes = &AtomicU64::new(0);
     stream::iter(
         urls.iter()
             .cloned()
-            .map(|url| async move { fetch_to_data_uri(&url, policy, cancel).await }),
+            .map(|url| async move { fetch_to_data_uri(&url, policy, fetched_bytes, cancel).await }),
     )
     .buffered(FETCH_CONCURRENCY)
     .try_collect()
@@ -377,9 +384,13 @@ fn prefix_allowed(url: &reqwest::Url, allowed: &[String]) -> bool {
 
 /// Fetch a remote URL under all guards, returning a `data:<mime>;base64,<...>`
 /// URI. Follows up to [`MAX_REDIRECTS`] redirects, re-validating each hop.
+///
+/// `fetched_bytes` counts what the request's fetches have kept so far, all
+/// together, against [`max_total_bytes`](ImageFetchPolicy::max_total_bytes).
 async fn fetch_to_data_uri(
     url: &str,
     policy: &ImageFetchPolicy,
+    fetched_bytes: &AtomicU64,
     cancel: &CancellationToken,
 ) -> Result<String, GatewayError> {
     let fetcher = Fetcher::shared()?;
@@ -457,14 +468,14 @@ async fn fetch_to_data_uri(
         // Guard 5a: reject an advertised over-limit body before reading.
         if resp
             .content_length()
-            .is_some_and(|len| len > policy.max_bytes)
+            .is_some_and(|len| len > policy.max_bytes.min(policy.max_total_bytes))
         {
             return Err(GatewayError::ImageUrlRejected);
         }
 
         // Guard 5b: stream with a hard cap so a lying/absent Content-Length
         // can't blow the budget.
-        let bytes = read_capped(resp, policy.max_bytes, cancel).await?;
+        let bytes = read_capped(resp, policy, fetched_bytes, cancel).await?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
         return Ok(format!("data:{mime};base64,{b64}"));
     }
@@ -521,10 +532,11 @@ async fn resolve_vetted_addr(
 /// cancellation between chunks.
 async fn read_capped(
     resp: reqwest::Response,
-    max_bytes: u64,
+    policy: &ImageFetchPolicy,
+    fetched_bytes: &AtomicU64,
     cancel: &CancellationToken,
 ) -> Result<Vec<u8>, GatewayError> {
-    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let cap = usize::try_from(policy.max_bytes).unwrap_or(usize::MAX);
     let mut buf: Vec<u8> = Vec::new();
     let mut stream = resp.bytes_stream();
     loop {
@@ -538,6 +550,17 @@ async fn read_capped(
             },
         };
         if buf.len().saturating_add(chunk.len()) > cap {
+            return Err(GatewayError::ImageUrlRejected);
+        }
+        // Taken before the bytes are kept, so concurrent fetches together
+        // never hold more than the request's total.
+        let size = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        if fetched_bytes
+            .fetch_add(size, Ordering::Relaxed)
+            .saturating_add(size)
+            > policy.max_total_bytes
+        {
+            tracing::debug!("image fetch rejected: request over max_total_bytes");
             return Err(GatewayError::ImageUrlRejected);
         }
         buf.extend_from_slice(&chunk);

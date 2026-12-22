@@ -16,6 +16,13 @@ The exact numbers are in the [Providers](../providers.md) matrix, in the
 native-kinds table and in the
 [OpenAI-compatible hosts](../providers.md#openai-compatible-hosts) section.
 
+## Inputs per request
+
+One request takes at most 2048 inputs, whatever the provider's batch limit.
+A longer list is refused with `400 LM-1001` before any upstream call: send it
+as several requests, or raise `server.max_embedding_inputs`. Every vector is
+held in memory until the last sub-batch answers.
+
 ## Usage
 
 A batched request still produces exactly one `usage` object: `prompt_tokens`

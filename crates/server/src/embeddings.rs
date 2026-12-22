@@ -29,6 +29,9 @@ use crate::facts::Facts;
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
+/// Longest `user` of an embeddings request.
+const MAX_USER_BYTES: usize = 4096;
+
 /// Validate a Cohere `input_type` override (issue #22) up front, regardless of
 /// which provider ultimately serves the request, so an unknown value fails fast
 /// with LM-1001 rather than surfacing as an opaque upstream 400 (or, for a
@@ -86,13 +89,34 @@ pub async fn embeddings(
 ) -> Result<Response, ApiError> {
     // Malformed request body → LM-1001 in our standard envelope (not axum's
     // default plain-text rejection); a body over the limit → LM-1002.
-    let Json(req) = payload.map_err(|e| body_rejection(&e, state.body_limit))?;
+    let Json(mut req) = payload.map_err(|e| body_rejection(&e, state.body_limit))?;
 
     if req.input.is_empty() {
         return Err(GatewayError::InvalidRequest("`input` must not be empty".to_owned()).into());
     }
 
+    if req.input.len() > state.max_embedding_inputs {
+        return Err(GatewayError::InvalidRequest(format!(
+            "`input` holds {} entries; the limit is {}",
+            req.input.len(),
+            state.max_embedding_inputs
+        ))
+        .into());
+    }
+
+    // Copied into every sub-batch, so bounded like the inputs are.
+    if req.user.as_ref().is_some_and(|u| u.len() > MAX_USER_BYTES) {
+        return Err(GatewayError::InvalidRequest(format!(
+            "`user` must be at most {MAX_USER_BYTES} bytes"
+        ))
+        .into());
+    }
+
     validate_input_type(&req)?;
+    // `input_type` is the only extra field a provider reads. The others are
+    // never sent upstream, so they are dropped here instead of being copied
+    // with every attempt and sub-batch.
+    req.extra.retain(|field, _| field == "input_type");
 
     // A deprecated bare id (`gpt-4o`) resolves to its `provider/model` id.
     // An account key also resolves its account's own virtual models (ADR 022),
@@ -163,7 +187,6 @@ pub async fn embeddings(
     // see inline bytes. A no-op for text and for `data:` URIs; honors
     // cancellation. Runs after admission so a rejected key never triggers a
     // fetch.
-    let mut req = req;
     lumen_providers::image_fetch::resolve_image_parts(
         &mut req.input,
         &state.image_fetch(),
