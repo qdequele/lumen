@@ -873,7 +873,7 @@ fn sanitize_gemini_schema(schema: &mut serde_json::Value) {
         return;
     };
     for keyword in ["additionalProperties", "$schema"] {
-        if map.remove(keyword).is_some() {
+        if map.shift_remove(keyword).is_some() {
             tracing::debug!(
                 keyword,
                 "gemini chat: stripped a JSON Schema keyword Gemini's \

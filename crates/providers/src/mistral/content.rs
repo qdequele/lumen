@@ -363,7 +363,7 @@ mod tests {
         .await;
         assert_eq!(
             joined(&out),
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"},\"index\":0}]}\n\ndata: [DONE]\n\n"
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"}}]}\n\ndata: [DONE]\n\n"
         );
     }
 

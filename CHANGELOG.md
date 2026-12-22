@@ -37,6 +37,9 @@ All notable changes to LUMEN are documented here. The format is based on
   when it is sent.
 - Resolving a virtual model whose nested targets are all skipped no longer
   walks a shared child once per path.
+- JSON objects keep the key order the client sent, end to end: a structured
+  output or tool schema reaches every provider with its `properties` in the
+  order they were written, which models follow when they generate.
 
 ## [0.16.0] - 2026-12-17
 
