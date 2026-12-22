@@ -429,6 +429,17 @@ async fn contract_violations_are_lm_1001_before_any_upstream_call() {
             json!({ "model": OCR_MODEL, "document": pdf, "pages": "first-three" }),
         ),
         (
+            "a document under image_url",
+            json!({ "model": OCR_MODEL, "document": { "type": "image_url", "image_url": PDF_DATA_URI } }),
+        ),
+        (
+            "a PDF called an image",
+            json!({ "model": OCR_MODEL, "document": {
+                "type": "image_url",
+                "image_url": PDF_DATA_URI.replace("application/pdf", "image/png")
+            } }),
+        ),
+        (
             "stream",
             json!({ "model": OCR_MODEL, "document": image, "stream": true }),
         ),

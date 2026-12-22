@@ -66,6 +66,12 @@ All notable changes to LUMEN are documented here. The format is based on
   team key serves), so a group without budget left gets `402 LM-4001` there;
   with the fallback off its own keys still cost it nothing.
 - Chat requests with `n` outside 1 to 128 are refused with `400 LM-1001`.
+- **OCR of a document sent as a URL without `pages`** reserves 50 pages of
+  budget (new `server.ocr_remote_document_pages`) instead of one, and settles
+  at the pages really processed. A key with less budget left than that is
+  refused: name the `pages`, or lower the setting ([OCR](docs/ocr.md)).
+- `/v1/ocr` refuses an inline `image_url` that does not hold an image with
+  `400 LM-1001` for every provider, not only for chat-backed models.
 
 ### Fixed
 

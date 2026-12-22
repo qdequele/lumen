@@ -129,13 +129,23 @@ async fn run(
     // target reads one page whatever `pages` asks for).
     let reserved = dearest(&keys, &state.registry, &links, |i, model| {
         let route = &chain[i].route;
-        let pages = route.provider.ocr_input().expected_pages(&req);
-        let input = tokens::estimate_ocr_pages(pages);
+        let input = route.provider.ocr_input();
         let cap = route.chat_ocr.as_deref().map(|config| config.max_tokens);
-        let output = tokens::reserve_ocr_output_capped(pages, cap);
+        let tokens = |pages| {
+            (
+                tokens::estimate_ocr_pages(pages),
+                tokens::reserve_ocr_output_capped(pages, cap),
+            )
+        };
+        // The TPM quota is a rate limit, corrected at settlement: it counts
+        // the pages known of, not the guess made for the budget.
+        let (known_in, known_out) = tokens(input.expected_pages(&req));
+        let pages = input.reserved_pages(&req, u64::from(state.ocr_remote_document_pages));
+        let (tokens_in, tokens_out) = tokens(pages);
         Estimate {
-            tokens: input.saturating_add(output),
-            cost: pricing.token_cost(model, input, output) + pricing.page_cost(model, pages),
+            tokens: known_in.saturating_add(known_out),
+            cost: pricing.token_cost(model, tokens_in, tokens_out)
+                + pricing.page_cost(model, pages),
         }
     });
     let mut accounting = Accounting::begin(
@@ -153,6 +163,8 @@ async fn run(
         pricing.clone(),
     )?;
 
+    // A call that never answers is settled at the pages known of: a customer
+    // does not pay for the length assumed at admission.
     accounting.expect(estimated_input, Units::Pages(expected_pages));
 
     // Per-request cancellation. The guard fires on handler drop (client

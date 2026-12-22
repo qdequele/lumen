@@ -125,6 +125,14 @@ in flight. The reservation is what the request may really be billed:
    target.
 2. **Every completion asked for.** Chat multiplies its output allowance by
    `n`, which must be between 1 and 128 (OpenAI's own limit).
+3. **An assumed length for a remote OCR document.** A document sent as a URL
+   with no `pages` reserves `server.ocr_remote_document_pages` (50) for the
+   budget, instead of the one page it was known to have. 50 covers ordinary
+   contracts, reports and papers for about $0.20; the vendors' own limits
+   (1000 pages and more) would refuse most requests on a budget of a few
+   dollars. A request that names its pages reserves those. The TPM debit and
+   the settlement of a call that never answered (section 1) keep the one page
+   that is known: neither a rate limit nor a customer pays for the assumption.
 
 The reservation stays an estimate. A chat request without a cap reserves 2048
 output tokens per completion rather than the model's largest output, and a

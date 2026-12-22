@@ -58,6 +58,13 @@ body_limit = 10485760     # max request body in bytes (10 MiB). Raise to 3355443
                           # LM-1002 is the symptom).
 max_embedding_inputs = 2048   # most inputs in one /v1/embeddings request
                               # (LM-1001 above it)
+ocr_remote_document_pages = 50   # pages reserved against a budget for a
+                              # /v1/ocr document sent as an http(s) URL whose
+                              # request names no `pages` (its length is not
+                              # known before it is billed). The real count is
+                              # settled. Higher: long documents never pass a
+                              # hard budget. Lower: small budgets are refused
+                              # less often.
 
 # How long to wait for the upstream's first sign of life before failing with
 # LM-3011 (504). Streaming: time to the first SSE frame. Non-streaming: the

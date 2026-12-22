@@ -73,6 +73,8 @@ pub struct AppState {
     pub body_limit: usize,
     /// Most inputs one `/v1/embeddings` request may carry (`LM-1001` above).
     pub max_embedding_inputs: usize,
+    /// Pages reserved for a remote `/v1/ocr` document of unknown length.
+    pub ocr_remote_document_pages: u32,
     /// Guarded image-fetch policy for multimodal embeddings (M9). Default:
     /// disabled (a remote image URL yields `LM-2005`). Hot-swapped by config
     /// reload; take a per-request snapshot via
@@ -157,6 +159,7 @@ impl AppState {
             // `with_body_limit` once the real config is known (main.rs boot).
             body_limit: 10 * 1024 * 1024,
             max_embedding_inputs: crate::config::DEFAULT_MAX_EMBEDDING_INPUTS,
+            ocr_remote_document_pages: crate::config::DEFAULT_OCR_REMOTE_DOCUMENT_PAGES,
             image_fetch: Arc::new(ArcSwap::from_pointee(ImageFetchPolicy::default())),
             reload_trigger: None,
             config: None,
@@ -265,6 +268,13 @@ impl AppState {
     #[must_use]
     pub fn with_max_embedding_inputs(mut self, max: usize) -> Self {
         self.max_embedding_inputs = max;
+        self
+    }
+
+    /// Set the pages reserved for a remote OCR document of unknown length.
+    #[must_use]
+    pub fn with_ocr_remote_document_pages(mut self, pages: u32) -> Self {
+        self.ocr_remote_document_pages = pages;
         self
     }
 

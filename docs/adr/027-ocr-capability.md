@@ -102,3 +102,14 @@ transcriptions (ADR 026) and Cohere's for rerank.
 - Rebuilding Markdown (headings, tables) from the text services' geometry:
   guesswork the caller did not ask for; the text is returned as the service
   gives it.
+
+## Amendment 2026-12-22 - pages of a remote document, and what an image is
+
+- D10: a remote document whose request names no `pages` reserves
+  `server.ocr_remote_document_pages` pages (default 50) against a budget
+  instead of 1
+  ([ADR 030](030-settling-unfinished-calls.md#amendment-2026-12-22---what-admission-reserves)).
+- D2: an inline `image_url` must hold an image: a media type other than
+  `image/*`, or the bytes of a PDF, is `LM-1001` for every target. An image is
+  reserved and expected as one page, and some services read the bytes whatever
+  the type says.

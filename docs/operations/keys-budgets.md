@@ -61,6 +61,9 @@ replaces the reservation at the end, so the unused part comes back at once.
   `n`. A small budget goes further when requests set `max_tokens`.
 - **A virtual model** reserves its dearest target, since any of them may
   serve, each at its own price and output cap.
+- **OCR** reserves the pages the request names, else an estimate from the
+  document's size, else, for a document sent as a URL, 50 pages
+  (`server.ocr_remote_document_pages`, see [OCR](../ocr.md)).
 - **Team provider keys**: a request only they can serve reserves nothing. With
   the group's platform `fallback` on, the platform's cost is reserved, because
   a team key can be refused at any time, and the request settles at $0 when a
