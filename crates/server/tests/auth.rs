@@ -668,6 +668,63 @@ async fn jev_rerank_is_billed_per_input_token() {
     );
 }
 
+/// A remapped rerank bills the template's questions, not only the query and
+/// the documents: that is what a budget reserves, and what stands in for a
+/// count the upstream did not report.
+#[tokio::test]
+async fn a_remapped_rerank_reserves_and_estimates_its_template() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "jev-1.13.0",
+            "answers": { "0": { "type": "noul", "noul": 0.7 } }
+        })))
+        .mount(&upstream)
+        .await;
+    let instructions = "word ".repeat(400); // about 500 tokens, $1 each
+    let routing: Config = toml::from_str(&format!(
+        r#"
+        [[providers]]
+        name = "typesafe"
+        kind = "typesafe"
+        [[providers.models]]
+        id = "typesafe/jev"
+        capabilities = ["decisions"]
+        [[virtual_models]]
+        id = "lumen/jev-rerank"
+        capability = "rerank"
+        strategy = "single"
+        targets = [{{ model = "typesafe/jev", remap = {{ instructions = "{instructions}" }} }}]
+        "#
+    ))
+    .expect("valid routing config");
+    let h = spawn_auth_routed(
+        full_registry(&upstream.uri()),
+        ResilienceRuntime::from_config(&routing, None),
+    )
+    .await;
+    let post = |key: String| {
+        h.client
+            .post(format!("{}/v1/rerank", h.base))
+            .bearer_auth(key)
+            .json(&json!({ "model": "jev-rerank", "query": "q", "documents": ["d"] }))
+            .send()
+    };
+
+    let small = h.create_key(Some(400.0), None, None).await;
+    assert_eq!(post(small).await.expect("send").status(), 402);
+    assert!(upstream.received_requests().await.expect("reqs").is_empty());
+
+    let key = h.create_key(Some(2_000.0), None, None).await;
+    let resp = post(key).await.expect("send");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["usage"]["tokens_estimated"], true);
+    let tokens = body["usage"]["total_tokens"].as_u64().expect("tokens");
+    assert!((500..700).contains(&tokens), "{tokens}");
+}
+
 #[tokio::test]
 async fn decisions_are_refunded_on_an_upstream_error_and_settled_on_a_disconnect() {
     // ADR 030: a request the upstream refused leaves the key's spend at 0; one

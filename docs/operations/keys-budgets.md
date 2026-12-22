@@ -64,6 +64,8 @@ replaces the reservation at the end, so the unused part comes back at once.
 - **OCR** reserves the pages the request names, else an estimate from the
   document's size, else, for a document sent as a URL, 50 pages
   (`server.ocr_remote_document_pages`, see [OCR](../ocr.md)).
+- **Rerank through a `remap`** reserves the questions the template asks about
+  every document, not only the query and the documents.
 - **Team provider keys**: a request only they can serve reserves nothing. With
   the group's platform `fallback` on, the platform's cost is reserved, because
   a team key can be refused at any time, and the request settles at $0 when a

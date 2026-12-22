@@ -162,6 +162,14 @@ pub trait RerankProvider: Send + Sync {
         req: RerankRequest,
         cancel: CancellationToken,
     ) -> Result<RerankResponse, ProviderError>;
+
+    /// The input tokens the upstream is expected to bill for `req` when they
+    /// are more than the query and the documents (a rerank turned into
+    /// questions repeats its template). `None`: the text of the request.
+    fn expected_tokens(&self, req: &RerankRequest) -> Option<u64> {
+        let _ = req;
+        None
+    }
 }
 
 /// A provider that answers typed decision questions (ADR 017).

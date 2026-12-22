@@ -336,10 +336,11 @@ fn document_costs(
         .collect::<Result<Vec<usize>, _>>()?;
     // The template's empty document is already a pair of quotes.
     let quotes = json_len("")?;
+    let rank_fields = req.rank_fields.as_deref();
     req.documents
         .iter()
         .map(|doc| {
-            let document = json_len(truncate_doc(doc.text()))? - quotes;
+            let document = json_len(truncate_doc(&doc.rank_text(rank_fields)))? - quotes;
             Ok(template
                 .iter()
                 .map(|len| bytes_to_tokens(len + document))
@@ -383,6 +384,29 @@ fn plan_calls(
         calls.push(start..costs.len());
     }
     calls
+}
+
+/// The one question of the `choice` strategy: every document is an option.
+fn choice_question(req: &RerankRequest, instructions: &str) -> Question {
+    let rank_fields = req.rank_fields.as_deref();
+    Question {
+        name: Some("rank".to_owned()),
+        instructions: Some(Text::Plain(instructions.to_owned())),
+        kind: QuestionKind::Choice {
+            choices: req
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(i, doc)| ChoiceOption {
+                    value: ChoiceValue::Str(format!("d{i}")),
+                    description: Some(Text::Plain(
+                        truncate_doc(&doc.rank_text(rank_fields)).to_owned(),
+                    )),
+                })
+                .collect(),
+        },
+        raw: None,
+    }
 }
 
 /// The questions asked about document `i` (one for `predicate` and `score`,
@@ -535,9 +559,46 @@ impl RerankProvider for DecisionRerankProvider {
             }
         }
     }
+
+    fn expected_tokens(&self, req: &RerankRequest) -> Option<u64> {
+        // A template that cannot be built fails the request itself.
+        self.planned_tokens(req).ok().flatten()
+    }
 }
 
 impl DecisionRerankProvider {
+    /// The estimated input tokens of every call `req` takes here: the state
+    /// once per call, and the questions of each document. `None` when no call
+    /// is made.
+    fn planned_tokens(&self, req: &RerankRequest) -> Result<Option<u64>, ProviderError> {
+        let state = raw(&State {
+            query: &req.query,
+            context: self.template.context.as_deref(),
+        })?;
+        let state_tokens = tokens::estimate_text(state.get());
+        if let RerankStrategy::Choice { instructions } = &self.template.strategy {
+            if req.documents.len() < 2 {
+                return Ok(None);
+            }
+            let question = question_tokens(&choice_question(req, instructions))?;
+            return Ok(Some(state_tokens.saturating_add(question)));
+        }
+        let strategy = &self.template.strategy;
+        let limits = self.inner.limits();
+        let costs = document_costs(strategy, req)?;
+        let calls = plan_calls(
+            state_tokens,
+            &costs,
+            limits.pack.max_call_tokens,
+            docs_per_call(limits, strategy.questions_per_doc()),
+        );
+        let calls = u64::try_from(calls.len()).unwrap_or(u64::MAX);
+        let documents = costs.iter().fold(0_u64, |sum, c| sum.saturating_add(*c));
+        Ok(Some(
+            state_tokens.saturating_mul(calls).saturating_add(documents),
+        ))
+    }
+
     /// Fail before any call when the target cannot take `batch`.
     fn check(&self, batch: &DecisionRequest) -> Result<(), ProviderError> {
         // The bare reason: `UnsupportedInput` names the provider itself.
@@ -692,22 +753,7 @@ impl DecisionRerankProvider {
             }
             _ => {}
         }
-        let question = Question {
-            name: Some("rank".to_owned()),
-            instructions: Some(Text::Plain(instructions.to_owned())),
-            kind: QuestionKind::Choice {
-                choices: req
-                    .documents
-                    .iter()
-                    .enumerate()
-                    .map(|(i, doc)| ChoiceOption {
-                        value: ChoiceValue::Str(format!("d{i}")),
-                        description: Some(Text::Plain(truncate_doc(doc.text()).to_owned())),
-                    })
-                    .collect(),
-            },
-            raw: None,
-        };
+        let question = choice_question(req, instructions);
         if tokens::estimate_text(state.get()) + question_tokens(&question)?
             > limits.pack.max_call_tokens
         {
@@ -1346,6 +1392,51 @@ mod tests {
                 .collect();
             assert_eq!(document_costs(&strategy, &req).unwrap(), built);
         }
+    }
+
+    /// What admission reserves is what the calls are made of.
+    #[test]
+    fn the_expected_tokens_count_the_state_per_call_and_every_question() {
+        let expected = |strategy, docs: &[&str], limits| {
+            let fake = Fake {
+                seen: Mutex::default(),
+                answer: |_| Answer::Refusal,
+                limits,
+            };
+            let template = RerankTemplate {
+                strategy,
+                ..RerankTemplate::default()
+            };
+            DecisionRerankProvider::new(Arc::new(fake), "fake".to_owned(), Arc::new(template))
+                .expected_tokens(&request(docs))
+        };
+        let predicate = RerankTemplate::default().strategy;
+        let state = tokens::estimate_text(r#"{"query":"q"}"#);
+        let docs = ["a"; 3];
+        let costs: u64 = document_costs(&predicate, &request(&docs))
+            .unwrap()
+            .iter()
+            .sum();
+        let limits = DecisionLimits::TYPESAFE;
+        assert_eq!(
+            expected(predicate.clone(), &docs, limits),
+            Some(state + costs)
+        );
+        let one_question = DecisionLimits {
+            max_questions: Some(1),
+            ..limits
+        };
+        assert_eq!(
+            expected(predicate, &docs, one_question),
+            Some(3 * state + costs),
+            "three calls repeat the state"
+        );
+        let choice = RerankStrategy::Choice {
+            instructions: "which".to_owned(),
+        };
+        let listwise = expected(choice.clone(), &docs, limits).unwrap();
+        assert!(listwise > state, "{listwise}");
+        assert_eq!(expected(choice, &["a"], limits), None, "no call is made");
     }
 
     #[tokio::test]

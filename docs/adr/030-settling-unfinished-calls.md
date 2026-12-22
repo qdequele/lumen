@@ -133,6 +133,12 @@ in flight. The reservation is what the request may really be billed:
    dollars. A request that names its pages reserves those. The TPM debit and
    the settlement of a call that never answered (section 1) keep the one page
    that is known: neither a rate limit nor a customer pays for the assumption.
+4. **A remapped rerank's questions.** A decision model asked to rerank bills
+   the template's questions, repeated per document and per criterion, and the
+   query once per call. The target computes that estimate from its own packing
+   plan (`RerankProvider::expected_tokens`); it is reserved (cost and TPM), it
+   is what a call with an unknown outcome settles, and it stands in for a
+   count the upstream did not report.
 
 The reservation stays an estimate. A chat request without a cap reserves 2048
 output tokens per completion rather than the model's largest output, and a

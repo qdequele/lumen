@@ -225,6 +225,8 @@ pub struct Accounting {
     /// Upstream calls that ended without an answer (ADR 030).
     attempts: AttemptLog,
     expected: Expected,
+    /// Expected input tokens of the targets that differ, by model id.
+    expected_on: Vec<(String, u64)>,
     /// Held while the record is open: a shutdown waits for every token before
     /// the final flush.
     _open: TaskTrackerToken,
@@ -316,6 +318,7 @@ impl Accounting {
             completed: None,
             attempts: AttemptLog::new(),
             expected: Expected::default(),
+            expected_on: Vec::new(),
             _open: state.open_accounting.token(),
         })
     }
@@ -325,6 +328,21 @@ impl Accounting {
     /// for a call that was sent and whose outcome is unknown (ADR 030).
     pub fn expect(&mut self, tokens_in: u64, units: Units) {
         self.expected = Expected { tokens_in, units };
+    }
+
+    /// Set the input tokens expected of a call to `model`, when they differ
+    /// from the request's own ([`expect`](Self::expect)).
+    pub fn expect_tokens_on(&mut self, model: &str, tokens_in: u64) {
+        self.expected_on.push((model.to_owned(), tokens_in));
+    }
+
+    /// What one whole call to `model` is expected to use.
+    fn expected(&self, model: &str) -> Expected {
+        let on = self.expected_on.iter().find(|(id, _)| id == model);
+        Expected {
+            tokens_in: on.map_or(self.expected.tokens_in, |(_, tokens)| *tokens),
+            units: self.expected.units,
+        }
     }
 
     /// The log the request's upstream calls report to.
@@ -418,9 +436,9 @@ impl Accounting {
             self.charge(record, record.status.unwrap_or_else(|| cut_status(record)));
         }
         let ended = last.status.unwrap_or_else(|| cut_status(&last));
-        let outcome = self
-            .expected
-            .outcome(&self.pricing, &last.model, &last.owed, ended);
+        let outcome =
+            self.expected(&last.model)
+                .outcome(&self.pricing, &last.model, &last.owed, ended);
         if let Some(reservation) = self.reservation.take() {
             reservation.settle_usage(settled(&outcome));
         }
@@ -431,9 +449,12 @@ impl Accounting {
     /// Charge an attempt the request went past, keeping the reservation for
     /// the one that answers.
     fn charge(&self, record: &Record, status: u16) {
-        let outcome = self
-            .expected
-            .outcome(&self.pricing, &record.model, &record.owed, status);
+        let outcome = self.expected(&record.model).outcome(
+            &self.pricing,
+            &record.model,
+            &record.owed,
+            status,
+        );
         if let Some(reservation) = &self.reservation {
             reservation.charge(settled(&outcome));
         }
@@ -1304,6 +1325,7 @@ mod tests {
         Accounting {
             attempts: AttemptLog::new(),
             expected: Expected::default(),
+            expected_on: Vec::new(),
             _open: tokio_util::task::TaskTracker::new().token(),
             capability: "chat",
             model: "gpt".to_owned(),

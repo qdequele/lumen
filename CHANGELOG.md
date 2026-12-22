@@ -104,6 +104,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - The duration of a WAV file is computed from its sample rate, channels and
   sample size, the values a decoder reads; a WAV holding a compressed codec is
   timed by its size.
+- A rerank served by a decision model through a `remap` reserves the tokens of
+  the template's questions, and uses them as the estimate when the upstream
+  reports no count.
 
 ## [0.16.0] - 2026-12-17
 
