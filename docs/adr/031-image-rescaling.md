@@ -142,14 +142,15 @@ Decoding is where a small file becomes gigabytes, so on a shared gateway:
 - `max_memory_bytes` (256 MiB) for all images being decoded at one time, in
   the whole process. An image reserves its worst case (a progressive JPEG or
   a 16-bit PNG needs several times a plain one); one that could never fit is
-  forwarded untouched. The minimum setting is 16 MiB. A test counts real
+  forwarded untouched. The minimum setting is 16 MiB. A reload that changes it
+  keeps counting the images being decoded. A test counts real
   allocations against the reservation, for each format and for crafted files.
 - A lossless WebP reserves 256 bytes per byte of file, for the decoding tables
   it can ask for, so by default one over about 900 KB is forwarded untouched.
 - Work runs on the blocking pool, on at most half the cores at a time, one
   image at a time per request, so a request with many images cannot take the
   whole queue.
-- The images of one attempt have 10 s together, waiting included; those left
+- The images of one distinct limit have 10 s together, waiting included; those left
   are forwarded untouched. The primary's are done before its timeouts start. A
   fallback's run inside its own, and get at most half of them.
 - A JPEG with more than 32 scans is not decoded (each scan costs a full pass).
@@ -173,8 +174,14 @@ other panic behaves as it did.
 When rescaling is on for an attempt, the gateway knows image dimensions, so
 the flat estimate per image (ADR 003) is replaced by OpenAI's tile formula,
 the one that flat figure came from, on the dimensions sent. That estimate is
-what admission reserves (the largest of the attempts) and what usage reports
-when the upstream gives none.
+what usage reports when the upstream gives none.
+
+Admission reserves at least that, for the attempt that counts most. Rescaling
+runs after it and may fail, and the original is then sent, so each image is
+reserved at its original size when that counts more. An embeddings image still
+to be downloaded has no known size: the highest estimate an image can have
+(1,445 tokens) is reserved. Settlement gives back the difference.
+
 Upstream usage still wins. The media bytes counted for embeddings and OCR are
 those of the image sent.
 
@@ -206,15 +213,15 @@ of 9 runs. Peak memory counts every allocation, the decoded base64 included.
 
 | Image | Time | Peak memory | Reserved | File |
 |---|---|---|---|---|
-| 12 Mpx JPEG (4032x3024) | 72 ms | 32 MB | 47 MB | 3.3 MB to 264 KB |
-| the same, progressive | 139 ms | 68 MB | 174 MB | 2.9 MB to 264 KB |
-| 44 Mpx JPEG (7680x5760) | 88 ms | 28 MB | 42 MB | 1.9 MB to 141 KB |
+| 12 Mpx JPEG (4032x3024) | 72 ms | 32 MB | 59 MB | 3.3 MB to 264 KB |
+| the same, progressive | 139 ms | 68 MB | 179 MB | 2.9 MB to 264 KB |
+| 44 Mpx JPEG (7680x5760) | 88 ms | 28 MB | 55 MB | 1.9 MB to 141 KB |
 | 12 Mpx PNG | 130 ms | 57 MB | 124 MB | 12.6 MB to 1.7 MB |
 | 12 Mpx lossy WebP | 353 ms | 65 MB | 125 MB | 2.7 MB to 263 KB |
 | 1920x1080 PNG | 34 ms | 16 MB | 44 MB | 1.8 MB to 1.3 MB |
 
-Reading a header takes under a microsecond. With the default budget, five
-12 Mpx JPEGs decode at one time (fewer on machines with under ten cores).
+Reading a header takes under a microsecond. With the default budget, four
+12 Mpx JPEGs decode at one time (fewer on machines with under eight cores).
 
 The macOS release binary grows from 20.1 MB to 25.0 MB: 3.4 MB for unwinding
 (section 8), 1.6 MB for the libraries and this code.

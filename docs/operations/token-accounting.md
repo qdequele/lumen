@@ -82,10 +82,12 @@ text-only one. When the upstream reports nothing, it is estimated:
 - **Chat** counts each image content part with a flat per-image estimate
   (85 tokens at `"detail": "low"`, 765 tokens otherwise) instead of
   counting it as zero. When [image rescaling](../images/rescaling.md)
-  applies, the estimate follows the dimensions of the image sent (85 tokens
-  plus 170 per 512 px tile). See [Vision (image input)](../chat/vision.md).
-- **Embeddings** count each image the same way (765 tokens, or its dimensions
-  with rescaling). Media volume itself (count and decoded bytes) is tracked
+  applies, the estimate follows the dimensions of the image sent: it is
+  fitted into 2048x2048, then to 768 px on its short side, never enlarged, and
+  counts 85 tokens plus 170 per 512 px tile. A 2048x2048 image is thus 765
+  tokens. `"detail": "low"` stays at 85. See [Vision (image input)](../chat/vision.md).
+- **Embeddings** count each image the same way (85 tokens at `"detail": "low"`,
+  otherwise 765, or its dimensions with rescaling). Media volume itself (count and decoded bytes) is tracked
   separately via `lumen_media_total` / `lumen_media_bytes_total` and the
   `usage_log` `media_count`/`media_bytes` columns, not through the token
   counters. See [Multimodal embeddings](../embeddings/multimodal.md).

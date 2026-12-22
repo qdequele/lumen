@@ -75,7 +75,8 @@ need more.
 - JPEG stays JPEG, PNG stays PNG. WebP becomes JPEG, or PNG when it
   has an alpha channel.
 - A photo is turned upright, then its metadata is removed, GPS position
-  included. The colour profile is kept.
+  included. The colour profile is kept when it still describes the pixels: a
+  CMYK photo is converted to RGB and loses its CMYK profile.
 - If the model returns positions in pixels, they refer to the image it
   received, so to the smaller one.
 
@@ -109,8 +110,15 @@ max_memory_bytes = 268435456  # all images being decoded, whole process
 ```
 
 The size of an image is read from its header before anything is decoded. An
-image over a limit is sent as received, and so are the images left after 10
-seconds of rescaling and waiting for one request. Rescaling uses at most half the CPU cores.
+image over a limit is sent as received. Rescaling uses at most half the CPU
+cores.
+
+The images of a request have 10 seconds together, waiting included; those left
+are sent as received. This counts for each distinct size limit, not for the
+whole request: a fallback model with another `image_max_side` rescales the
+images again, in at most 10 seconds and at most half of its own first-token or
+total timeout, whichever is shorter. A fallback with the same limit reuses the
+images already rescaled.
 
 Rescaling adds latency (about 70 ms for a 12-megapixel JPEG, measured on an
 Apple M6),
@@ -119,7 +127,9 @@ which a faster upload to the provider usually repays.
 ## Tokens and metrics
 
 When rescaling applies, budgets, quotas and [estimated usage](../operations/token-accounting.md)
-follow the size of the image that is sent. Usage reported by the provider is
+follow the size of the image that is sent. Before the call, though, the
+original size is reserved when it counts more, because an image that cannot be
+rescaled is sent as received; the difference is given back afterwards. Usage reported by the provider is
 used when there is one, as always.
 
 `lumen_image_rescale_total{outcome}` counts images and
