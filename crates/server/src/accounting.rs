@@ -1043,6 +1043,11 @@ const OUTPUT_KEYS: [&[u8]; 5] = [b"content", b"refusal", b"name", b"arguments", 
 /// text under both.
 const REASONING_KEYS: [&[u8]; 2] = [b"reasoning_content", b"reasoning"];
 
+/// The keys whose value may be an array of parts, and the ones that carry the
+/// text of a part (`{"type":"text","text":".."}`, a thinking part).
+const PART_LIST_KEYS: [&[u8]; 2] = [b"content", b"thinking"];
+const PART_KEYS: [&[u8]; 2] = [b"text", b"thinking"];
+
 /// The decoded length, in bytes, of the output text in one chat chunk. Walks
 /// the JSON strings in place: no parse, no allocation, one pass.
 fn output_text_len(payload: &[u8]) -> u64 {
@@ -1050,10 +1055,19 @@ fn output_text_len(payload: &[u8]) -> u64 {
     let mut reasoning = [0u64; 2];
     // The key whose value comes next, if the last token was a key.
     let mut key: Option<&[u8]> = None;
+    // How many arrays are open, counted from the list of parts inwards.
+    let mut parts = 0u32;
     let mut at = 0;
     while let Some(&byte) = payload.get(at) {
         at += 1;
         if byte != b'"' {
+            match byte {
+                b'[' if parts > 0 || key.is_some_and(|k| PART_LIST_KEYS.contains(&k)) => {
+                    parts += 1;
+                }
+                b']' => parts = parts.saturating_sub(1),
+                _ => {}
+            }
             // Anything but the value's own whitespace ends the key's reach.
             if !byte.is_ascii_whitespace() {
                 key = None;
@@ -1064,7 +1078,7 @@ fn output_text_len(payload: &[u8]) -> u64 {
         let text = &payload[at..at + end];
         at += end + 1;
         if let Some(key) = key.take() {
-            if OUTPUT_KEYS.contains(&key) {
+            if OUTPUT_KEYS.contains(&key) || (parts > 0 && PART_KEYS.contains(&key)) {
                 output += len;
             } else if let Some(i) = REASONING_KEYS.iter().position(|k| *k == key) {
                 reasoning[i] += len;
@@ -1695,6 +1709,21 @@ mod tests {
                 r#"{"choices":[{"delta":{"content":"\n\u00e9\ud83d\ude00"}}]}"#,
                 1 + 2 + 4,
             ),
+            // Content and thinking sent as parts, and what follows them.
+            (
+                r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}],"closed":true},{"type":"text","text":"four"}],"refusal":"no"}}]}"#,
+                3 + 4 + 2,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content" : [ {"type":"thinking","thinking":"think","signature":"abc"} ]},"text":"none"}]}"#,
+                5,
+            ),
+            // `text` outside of them is not output, whatever holds it.
+            (
+                r#"{"text":"no","choices":[{"delta":{"content":[]},"logprobs":{"text":"no"}}]}"#,
+                0,
+            ),
+            (r#"{"delta":{"content":[{"text":"ab"#, 2),
             // Neither an id, a model nor text that merely names a key.
             (
                 r#"{"id":"content","model":"arguments","choices":[{"delta":{"role":"assistant","content":null},"finish_reason":"stop"}]}"#,

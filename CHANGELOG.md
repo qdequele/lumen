@@ -100,8 +100,9 @@ All notable changes to LUMEN are documented here. The format is based on
   at that usage too, and so is an embeddings reply that holds the wrong number
   of vectors.
 - A chat stream that ends without a usage report counts all the output seen
-  (content, reasoning, refusals, tool calls) by the length of its text, and
-  uses the prompt usage the provider reported at the start of the stream.
+  (content, reasoning, refusals, tool calls) by the length of its text, parts
+  of a content list included, and uses the prompt usage the provider reported at
+  the start of the stream.
 - A chat reply made of tool calls or reasoning, from a provider that reports
   no usage, no longer counts zero output tokens.
 - Memory use of split embedding requests and of reranking through a decision
