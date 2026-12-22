@@ -608,6 +608,46 @@ async fn streaming_fails_over_before_the_first_byte_and_carries_the_route() {
 }
 
 #[tokio::test]
+async fn tools_and_earlier_tool_calls_count_toward_input_tokens_when_routing() {
+    let (a, b) = (
+        upstream(200, "model-a").await,
+        upstream(200, "model-b").await,
+    );
+    let vm = r#"
+        [[virtual_models]]
+        id = "acme/long"
+        capability = "chat"
+        strategy = "switch"
+        targets = [
+          { when = { input_tokens = { gt = 1000 } }, model = "b/model-b" },
+          { model = "a/model-a" },
+        ]
+    "#;
+    let cfg = load(&two_providers(&a.uri(), &b.uri(), vm));
+    let base = spawn(&cfg, &cfg).await;
+    let long = "lorem ipsum dolor sit amet ".repeat(220);
+    let user = json!({ "role": "user", "content": "hi" });
+    let tool = |description: &str| {
+        json!([{ "type": "function", "function": {
+            "name": "f", "description": description, "parameters": {} } }])
+    };
+    let call = json!({ "role": "assistant", "content": null, "tool_calls": [{
+        "id": "c", "type": "function",
+        "function": { "name": "f", "arguments": json!({ "q": long }).to_string() } }] });
+    let result = json!({ "role": "tool", "tool_call_id": "c", "content": "ok" });
+    for (messages, tools, served) in [
+        (json!([user]), tool("short"), "a/model-a"),
+        (json!([user]), tool(&long), "b/model-b"),
+        (json!([user, call, result]), tool("short"), "b/model-b"),
+    ] {
+        let body = json!({ "model": "acme/long", "messages": messages, "tools": tools });
+        let resp = post(&base, body, &[]).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(header(&resp, "x-lumen-model-used"), Some(served));
+    }
+}
+
+#[tokio::test]
 async fn preset_prompt_counts_toward_input_tokens_when_routing() {
     let (a, b) = (
         upstream(200, "model-a").await,

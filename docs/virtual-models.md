@@ -186,7 +186,7 @@ A `switch` target carries a `when` table. Attributes:
 | `has_images` | bool | A chat or embed request contains an image part. |
 | `has_tools` | bool | The chat request declares tools. |
 | `stream` | bool | The chat request is streaming. |
-| `input_tokens` | integer | The [token accounting](operations/token-accounting.md) input estimate. Computed only when some rule in the plan references it. For a chat preset, the preset's system prompt is applied before routing, so it counts. |
+| `input_tokens` | integer | The [token accounting](operations/token-accounting.md) input estimate. For chat it covers the messages, the tool definitions and the tool calls of earlier messages. Computed only when some rule in the plan references it. For a chat preset, the preset's system prompt is applied before routing, so it counts. |
 | `documents` | integer | The rerank document count. |
 
 The virtual key id is deliberately not an attribute. Using an attribute the

@@ -43,7 +43,10 @@ All notable changes to LUMEN are documented here. The format is based on
   a connection that failed or timed out is still retried.
 - The local input estimate of a chat request, used for admission and when the
   provider reports no usage, now counts tool definitions and earlier tool
-  calls.
+  calls. **Upgrade note:** it is also what the `input_tokens` condition of a
+  `switch` virtual model compares, so a request with large tools can match a
+  higher threshold than before, and go to another model. Check the thresholds of
+  rules that serve requests with tools.
 - At the end of the 30 s shutdown drain, the requests still running are closed
   and settled before the final accounting write. A clean stop can take up to
   8 s after the drain: set the supervisor's stop timeout to 45 s (it was
