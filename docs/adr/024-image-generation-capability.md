@@ -53,6 +53,16 @@ restarted three times: six minutes, three generations billed upstream, then a
 and proxies commonly drop a response with no header) and is **never retried
 on the same model**. Fallback targets still run.
 
+## Amendment (2026-12-22): prices by size and for image input
+
+A single `cost_per_image` cannot follow vendors that charge several times
+more for a larger image. A model may set `cost_per_image_by_size`, a map from
+requested size to price. A size it does not list is refused (`LM-1001`)
+rather than billed at a price nobody set; a request without a size costs
+`cost_per_image`. OpenAI also prices the image part of an edit's input apart
+from its text: `cost_per_1m_image_input` applies to
+`usage.input_tokens_details.image_tokens`, and defaults to the input price.
+
 ## Consequences
 
 - `GET /v1/models` can list `"capabilities": ["image_generation"]`, and the

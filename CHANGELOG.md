@@ -6,6 +6,18 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `cost_per_1m_decision_output` on a model: USD per million output tokens of
+  `/v1/decisions` calls, for a vendor that bills them.
+- `cost_per_1m_image_input` on a model: USD per million image tokens in an
+  image call's input (the images of an edit). Unset, they cost
+  `cost_per_1m_input` as before. The response's `usage` now carries the
+  upstream's `input_tokens_details`.
+- `cost_per_image_by_size` on a model: USD per generated image by requested
+  size, used by the budget reservation and the settled cost. Once set, a size
+  it does not list is refused with `LM-1001`.
+
 ### Changed
 
 - **Request limits.** Each is refused with `400 LM-1001` before any upstream
@@ -29,6 +41,10 @@ All notable changes to LUMEN are documented here. The format is based on
 - `GET /admin/config/virtual_models/{id}/plan` expands a virtual model that
   is reached several times once; its other targets carry `"repeated": true`
   instead of `plan`.
+- **Decision output is free** unless the model sets
+  `cost_per_1m_decision_output`: a model serving both chat and decisions no
+  longer applies its `cost_per_1m_output` to decisions. The output tokens are
+  still recorded.
 
 ### Fixed
 
@@ -40,6 +56,11 @@ All notable changes to LUMEN are documented here. The format is based on
 - JSON objects keep the key order the client sent, end to end: a structured
   output or tool schema reaches every provider with its `properties` in the
   order they were written, which models follow when they generate.
+- Gemini and Vertex AI: full JSON Schema works in structured outputs and tool
+  parameters. `$ref`, `const`, `["string", "null"]`, `oneOf`, `allOf` and
+  exclusive bounds are rewritten for Gemini's schema type, and keywords it has
+  no equivalent for are dropped. A schema that grows too large once its
+  references are resolved is refused with `LM-1001`.
 
 ## [0.16.0] - 2026-12-17
 

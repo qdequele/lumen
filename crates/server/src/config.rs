@@ -19,7 +19,7 @@ use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS, MAX_OCR_M
 use lumen_providers::{ModelSpec, ProviderKind, ProviderSpec};
 use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 /// Top-level gateway configuration.
@@ -786,6 +786,17 @@ pub struct ModelConfig {
     /// Price per **million output tokens**, USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_1m_output: Option<f64>,
+    /// Price per **million output tokens of a `/v1/decisions` call**, USD.
+    /// Unset: decision output is free, whatever `cost_per_1m_output` says,
+    /// because decision models bill their input only. Set apart from the
+    /// output price so one model can serve both chat and decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_1m_decision_output: Option<f64>,
+    /// Price per **million image input tokens** of an image call (the input
+    /// images of an edit), USD, for vendors that price them apart from text.
+    /// Unset: the input price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_1m_image_input: Option<f64>,
     /// Price per **thousand rerank searches**, USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_1k_searches: Option<f64>,
@@ -793,6 +804,13 @@ pub struct ModelConfig {
     /// image generation per image and not per token. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_image: Option<f64>,
+    /// Price per generated image by requested size (`"4K"`, `"1024x1536"`),
+    /// USD, for vendors whose price follows the resolution. Needs
+    /// `cost_per_image`, the price of a request that names no size. Once
+    /// set, a size it does not price is refused (`LM-1001`) before any
+    /// upstream call. Sizes are compared without regard to case.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost_per_image_by_size: BTreeMap<String, f64>,
     /// Price per **minute of audio**, USD (ADR 026), for speech-to-text
     /// vendors that bill by duration. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -860,8 +878,11 @@ impl ModelConfig {
             cost_per_1m_cached_input: None,
             cost_per_1m_cache_write: None,
             cost_per_1m_output: None,
+            cost_per_1m_decision_output: None,
+            cost_per_1m_image_input: None,
             cost_per_1k_searches: None,
             cost_per_image: None,
+            cost_per_image_by_size: BTreeMap::new(),
             cost_per_minute: None,
             cost_per_page: None,
             ocr_prompt: None,
@@ -873,6 +894,33 @@ impl ModelConfig {
             disabled: false,
         }
     }
+}
+
+/// What is wrong with a model's `cost_per_image_by_size`, if anything.
+fn image_size_price_problem(model: &ModelConfig) -> Option<String> {
+    let prices = &model.cost_per_image_by_size;
+    if prices.is_empty() {
+        return None;
+    }
+    if model.cost_per_image.is_none() {
+        return Some(
+            "cost_per_image_by_size needs cost_per_image, the price of a request that \
+             names no size"
+                .to_owned(),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (size, price) in prices {
+        if size.trim().is_empty() || !seen.insert(size.trim().to_ascii_lowercase()) {
+            return Some("cost_per_image_by_size has a blank or repeated size".to_owned());
+        }
+        if !price.is_finite() || *price < 0.0 {
+            return Some(format!(
+                "cost_per_image_by_size '{size}' must be a finite, non-negative number"
+            ));
+        }
+    }
+    None
 }
 
 /// The legacy `[providers.models.rerank]` converter block. Removed by ADR
@@ -2123,6 +2171,11 @@ impl Config {
                     ("cost_per_1m_cached_input", model.cost_per_1m_cached_input),
                     ("cost_per_1m_cache_write", model.cost_per_1m_cache_write),
                     ("cost_per_1m_output", model.cost_per_1m_output),
+                    (
+                        "cost_per_1m_decision_output",
+                        model.cost_per_1m_decision_output,
+                    ),
+                    ("cost_per_1m_image_input", model.cost_per_1m_image_input),
                     ("cost_per_1k_searches", model.cost_per_1k_searches),
                     ("cost_per_image", model.cost_per_image),
                     ("cost_per_minute", model.cost_per_minute),
@@ -2134,6 +2187,9 @@ impl Config {
                             model.id
                         )));
                     }
+                }
+                if let Some(problem) = image_size_price_problem(model) {
+                    return Err(err(format!("model '{}': {problem}", model.id)));
                 }
                 validate_ocr_fields(provider, model, &err)?;
                 self.reject_legacy_fields(provider, model, &err)?;
@@ -2494,6 +2550,40 @@ mod tests {
     fn load_str(s: &str) -> Result<Config, ConfigError> {
         let figment = Figment::new().merge(Toml::string(s));
         Config::from_figment_with_env(&figment, "test.toml", |_| None)
+    }
+
+    #[test]
+    fn image_size_prices_parse_and_need_a_base_price() {
+        let image = |prices: &str| {
+            load_str(&format!(
+                r#"
+                [[providers]]
+                name = "google"
+                kind = "google"
+                [[providers.models]]
+                id = "google/image"
+                capabilities = ["image_generation"]
+                {prices}
+                "#
+            ))
+        };
+        let cfg = image(
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = 0.24 }\n\
+             cost_per_1m_image_input = 8.0",
+        )
+        .expect("valid config");
+        let model = &cfg.providers[0].models[0];
+        assert_eq!(model.cost_per_image_by_size.get("4K"), Some(&0.24));
+        assert_eq!(model.cost_per_1m_image_input, Some(8.0));
+        for bad in [
+            "cost_per_image_by_size = { \"4K\" = 0.24 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = -1.0 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = 1.0, \"4k\" = 2.0 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"\" = 1.0 }",
+        ] {
+            let err = image(bad).unwrap_err().to_string();
+            assert!(err.contains("cost_per_image_by_size"), "{bad}: {err}");
+        }
     }
 
     #[test]

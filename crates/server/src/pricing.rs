@@ -3,7 +3,11 @@
 //! Prices come from the operator's config (`cost_per_1m_input`,
 //! `cost_per_1m_output`, `cost_per_1k_searches`, `cost_per_image`,
 //! `cost_per_minute`, `cost_per_page` on each
-//! model). A model with
+//! model). Two capabilities read their own price where a vendor sets one:
+//! decision output (`cost_per_1m_decision_output`, free when unset) and the
+//! image part of an image call's input (`cost_per_1m_image_input`, the input
+//! price when unset); a per-image price may also follow the requested size
+//! (`cost_per_image_by_size`). A model with
 //! no configured price costs 0 - budgets then only bite on priced models,
 //! which is the operator's deliberate choice.
 //!
@@ -13,6 +17,7 @@
 //! the input rate, so a config that sets neither prices exactly as before.
 
 use crate::config::Config;
+use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// Reserved output tokens for the pre-call budget estimate when the client
@@ -29,6 +34,10 @@ struct ModelPrice {
     /// Input tokens written to the provider's prompt cache.
     cache_write_token: f64,
     output_token: f64,
+    /// Output tokens of a decision call (ADR 013): free unless priced.
+    decision_output_token: f64,
+    /// Image input tokens of an image call.
+    image_input_token: f64,
     search_unit: f64,
     /// One generated image (ADR 024).
     image: f64,
@@ -42,6 +51,44 @@ struct ModelPrice {
 #[derive(Debug, Default)]
 pub struct CostTable {
     prices: HashMap<String, ModelPrice>,
+    /// Per-image prices by lowercase requested size, for the models that set
+    /// `cost_per_image_by_size`.
+    image_sizes: HashMap<String, HashMap<String, f64>>,
+}
+
+/// The request fields that choose an image's size, across vendors.
+const IMAGE_SIZE_FIELDS: &[&str] = &["image_size", "size", "resolution"];
+
+/// The sizes an image request names, lowercase: every one of
+/// [`IMAGE_SIZE_FIELDS`] it sets (at the top level or in OpenRouter's
+/// `image_config`), and `<width>x<height>` when it sets either side.
+fn requested_image_sizes(extra: &Map<String, Value>) -> Vec<String> {
+    let show = |v: &Value| match v {
+        Value::String(s) => s.trim().to_ascii_lowercase(),
+        other => other.to_string(),
+    };
+    let set = |map: &Map<String, Value>, field: &str| -> Option<String> {
+        map.get(field).filter(|v| !v.is_null()).map(show)
+    };
+    let mut sizes = Vec::new();
+    for map in [
+        Some(extra),
+        extra.get("image_config").and_then(Value::as_object),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        sizes.extend(IMAGE_SIZE_FIELDS.iter().filter_map(|f| set(map, f)));
+        let (width, height) = (set(map, "width"), set(map, "height"));
+        if width.is_some() || height.is_some() {
+            sizes.push(format!(
+                "{}x{}",
+                width.unwrap_or_default(),
+                height.unwrap_or_default()
+            ));
+        }
+    }
+    sizes
 }
 
 impl CostTable {
@@ -49,12 +96,25 @@ impl CostTable {
     #[must_use]
     pub fn from_config(config: &Config) -> Self {
         let mut prices = HashMap::new();
+        let mut image_sizes = HashMap::new();
         for provider in &config.providers {
             for model in &provider.models {
+                if !model.cost_per_image_by_size.is_empty() {
+                    image_sizes.insert(
+                        model.id.clone(),
+                        model
+                            .cost_per_image_by_size
+                            .iter()
+                            .map(|(size, price)| (size.trim().to_ascii_lowercase(), *price))
+                            .collect(),
+                    );
+                }
                 if model.cost_per_1m_input.is_none()
                     && model.cost_per_1m_cached_input.is_none()
                     && model.cost_per_1m_cache_write.is_none()
                     && model.cost_per_1m_output.is_none()
+                    && model.cost_per_1m_decision_output.is_none()
+                    && model.cost_per_1m_image_input.is_none()
                     && model.cost_per_1k_searches.is_none()
                     && model.cost_per_image.is_none()
                     && model.cost_per_minute.is_none()
@@ -74,6 +134,10 @@ impl CostTable {
                         cache_write_token: model.cost_per_1m_cache_write.unwrap_or(input)
                             / 1_000_000.0,
                         output_token: model.cost_per_1m_output.unwrap_or(0.0) / 1_000_000.0,
+                        decision_output_token: model.cost_per_1m_decision_output.unwrap_or(0.0)
+                            / 1_000_000.0,
+                        image_input_token: model.cost_per_1m_image_input.unwrap_or(input)
+                            / 1_000_000.0,
                         search_unit: model.cost_per_1k_searches.unwrap_or(0.0) / 1_000.0,
                         image: model.cost_per_image.unwrap_or(0.0),
                         audio_second: model.cost_per_minute.unwrap_or(0.0) / 60.0,
@@ -82,7 +146,10 @@ impl CostTable {
                 );
             }
         }
-        Self { prices }
+        Self {
+            prices,
+            image_sizes,
+        }
     }
 
     /// Cost of a chat call (also correct for embeddings with
@@ -152,13 +219,59 @@ impl CostTable {
             .map_or(0.0, |p| to_f64(search_units) * p.search_unit)
     }
 
-    /// The per-image part of an image generation's cost (ADR 024): zero for a
-    /// model priced by token only.
+    /// Cost of a `/v1/decisions` call. Decision models bill their input, so
+    /// the output costs nothing unless the model sets
+    /// `cost_per_1m_decision_output`; its chat output price never applies.
     #[must_use]
-    pub fn image_cost(&self, model: &str, images: u64) -> f64 {
-        self.prices
-            .get(model)
-            .map_or(0.0, |p| to_f64(images) * p.image)
+    pub fn decision_cost(&self, model: &str, tokens_in: u64, tokens_out: u64) -> f64 {
+        self.prices.get(model).map_or(0.0, |p| {
+            to_f64(tokens_in) * p.input_token + to_f64(tokens_out) * p.decision_output_token
+        })
+    }
+
+    /// The token part of an image call's cost: `image_tokens_in` of its
+    /// `tokens_in` (clamped to them) at the image input rate, the rest at the
+    /// input rate.
+    #[must_use]
+    pub fn image_token_cost(
+        &self,
+        model: &str,
+        tokens_in: u64,
+        image_tokens_in: u64,
+        tokens_out: u64,
+    ) -> f64 {
+        let image = image_tokens_in.min(tokens_in);
+        self.prices.get(model).map_or(0.0, |p| {
+            to_f64(tokens_in - image) * p.input_token
+                + to_f64(image) * p.image_input_token
+                + to_f64(tokens_out) * p.output_token
+        })
+    }
+
+    /// The price of one image of a request whose other body fields are
+    /// `extra` (ADR 024): `cost_per_image`, or the price of the size it names
+    /// when the model prices sizes (the highest, if it names several).
+    ///
+    /// # Errors
+    /// The sizes the model prices, when the request names another one:
+    /// serving it would bill a price the operator never set.
+    pub fn image_unit_price(&self, model: &str, extra: &Map<String, Value>) -> Result<f64, String> {
+        let base = self.prices.get(model).map_or(0.0, |p| p.image);
+        let Some(priced) = self.image_sizes.get(model) else {
+            return Ok(base);
+        };
+        let mut price: Option<f64> = None;
+        for size in requested_image_sizes(extra) {
+            match priced.get(&size) {
+                Some(p) => price = Some(price.map_or(*p, |q| q.max(*p))),
+                None => {
+                    let mut offered: Vec<&str> = priced.keys().map(String::as_str).collect();
+                    offered.sort_unstable();
+                    return Err(offered.join(", "));
+                }
+            }
+        }
+        Ok(price.unwrap_or(base))
     }
 
     /// The duration part of a speech-to-text call's cost (ADR 026): zero for
@@ -398,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn image_cost_is_per_image_and_zero_when_unpriced() {
+    fn image_price_is_per_image_and_zero_when_unpriced() {
         let t = table(
             r#"
             [[providers]]
@@ -415,10 +528,11 @@ mod tests {
             cost_per_1m_input = 1.0
             "#,
         );
-        assert!((t.image_cost("xai/img", 3) - 0.12).abs() < 1e-12);
+        let unit = |model: &str| t.image_unit_price(model, &Map::new()).expect("a price");
+        assert!((unit("xai/img") - 0.04).abs() < 1e-12);
         assert!(t.token_cost("xai/img", 1000, 1000).abs() < f64::EPSILON);
-        assert!(t.image_cost("xai/chat", 3).abs() < f64::EPSILON);
-        assert!(t.image_cost("unknown", 3).abs() < f64::EPSILON);
+        assert!(unit("xai/chat").abs() < f64::EPSILON);
+        assert!(unit("unknown").abs() < f64::EPSILON);
     }
 
     #[test]

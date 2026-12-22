@@ -29,7 +29,7 @@
 
 use async_trait::async_trait;
 use lumen_core::{
-    ImageData, ImageEditRequest, ImageInput, ImageProvider, ImageRequest, ImageResponse,
+    ImageData, ImageEditRequest, ImageInput, ImageInputTokensDetails, ImageProvider, ImageRequest, ImageResponse,
     ImageUsage, ProviderError,
 };
 use serde::{Deserialize, Serialize};
@@ -240,6 +240,9 @@ struct UpstreamUsage {
     input_tokens: u64,
     #[serde(default, alias = "completion_tokens")]
     output_tokens: u64,
+    /// OpenAI: the text and image parts of `input_tokens`.
+    #[serde(default)]
+    input_tokens_details: Option<ImageInputTokensDetails>,
 }
 
 #[async_trait]
@@ -377,6 +380,7 @@ impl OpenAiImageProvider {
                 .map(|u| ImageUsage {
                     input_tokens: u.input_tokens,
                     output_tokens: u.output_tokens,
+                    input_tokens_details: u.input_tokens_details,
                     total_tokens: u.input_tokens.saturating_add(u.output_tokens),
                     estimated: None,
                 }),

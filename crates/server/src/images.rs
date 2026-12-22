@@ -89,6 +89,14 @@ impl ImageJob {
         }
     }
 
+    /// The part of [`estimated_input`](Self::estimated_input) that is images.
+    fn estimated_image_input(&self) -> u64 {
+        match self {
+            Self::Generate(_) => 0,
+            Self::Edit(r) => tokens::estimate_image_edit_images(r),
+        }
+    }
+
     fn facts<'a>(&'a self, headers: &'a HeaderMap, key: Option<&AuthedKey>) -> Facts<'a> {
         match self {
             Self::Generate(r) => Facts::image(headers, key, r),
@@ -200,6 +208,20 @@ async fn run(
     // output, so the reservation covers it: the request's own cap per image,
     // or a default, times `n`. Settled to the real count below.
     let pricing = state.pricing();
+    // A target that prices images by size refuses a size it does not price,
+    // before any upstream call: the vendor would bill it at an unknown price.
+    let image_prices = chain
+        .iter()
+        .map(|link| {
+            let model = &link.model_id;
+            pricing.image_unit_price(model, job.extra()).map_err(|sizes| {
+                lumen_core::GatewayError::InvalidRequest(format!(
+                    "the requested image size is not available on model '{model}' \
+                     (available: {sizes})"
+                ))
+            })
+        })
+        .collect::<Result<Vec<f64>, _>>()?;
     let estimated_input = job.estimated_input();
     let reserved_output = reserved_output_tokens(job.extra(), job.count());
     // A primary served by the group's own keys (BYOK) reserves no cost.
@@ -212,8 +234,12 @@ async fn run(
     let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
         0.0
     } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.image_cost(&primary, u64::from(job.count()))
+        pricing.image_token_cost(
+            &primary,
+            estimated_input,
+            job.estimated_image_input(),
+            reserved_output,
+        ) + image_prices.first().copied().unwrap_or_default() * f64::from(job.count())
     };
     let mut accounting = Accounting::begin(
         &state,
@@ -277,13 +303,22 @@ async fn run(
     let usage = settle_usage(&response, estimated_input);
     response.usage = Some(usage);
     // Tokens at the token prices, plus the per-image price for vendors that
-    // bill by image (a model sets whichever its vendor uses).
-    let images = u64::try_from(response.data.len()).unwrap_or(u64::MAX);
-    let cost = pricing.token_cost(
+    // bill by image (a model sets whichever its vendor uses). Without the
+    // upstream's own split, the image part of the input is the estimate.
+    let images = u32::try_from(response.data.len()).unwrap_or(u32::MAX);
+    let image_input = usage
+        .input_tokens_details
+        .map_or_else(|| job.estimated_image_input(), |d| d.image_tokens);
+    let image_price = image_prices
+        .get(executed.index)
+        .copied()
+        .unwrap_or_default();
+    let cost = pricing.image_token_cost(
         &executed.model_used,
         usage.input_tokens,
+        image_input,
         usage.output_tokens,
-    ) + pricing.image_cost(&executed.model_used, images);
+    ) + image_price * f64::from(images);
     accounting.finish(&Outcome {
         tokens_in: usage.input_tokens,
         tokens_out: usage.output_tokens,
@@ -332,6 +367,7 @@ fn settle_usage(response: &ImageResponse, estimated_input: u64) -> ImageUsage {
     ImageUsage {
         input_tokens,
         output_tokens,
+        input_tokens_details: upstream.input_tokens_details.filter(|_| !input_estimated),
         total_tokens: input_tokens.saturating_add(output_tokens),
         estimated: (input_estimated || output_estimated).then_some(true),
     }
@@ -361,8 +397,7 @@ mod tests {
             &response(Some(ImageUsage {
                 input_tokens: 10,
                 output_tokens: 90,
-                total_tokens: 0,
-                estimated: None,
+                ..ImageUsage::default()
             })),
             3,
         );

@@ -191,14 +191,21 @@ pub fn estimate_image_edit_prompt(req: &crate::image::ImageEditRequest) -> u64 {
         .get("instructions")
         .and_then(serde_json::Value::as_str)
         .map_or(0, estimate_text);
-    let images = u64::try_from(req.images.len() + usize::from(req.mask.is_some()))
-        .unwrap_or(u64::MAX)
-        .saturating_mul(estimate_image_tokens(None));
     req.prompt
         .as_deref()
         .map_or(0, estimate_text)
         .saturating_add(instructions)
-        .saturating_add(images)
+        .saturating_add(estimate_image_edit_images(req))
+}
+
+/// The part of [`estimate_image_edit_prompt`] that is images: the flat
+/// per-image estimate for every input image and the mask. Priced apart from
+/// text by vendors that bill image input at its own rate.
+#[must_use]
+pub fn estimate_image_edit_images(req: &crate::image::ImageEditRequest) -> u64 {
+    u64::try_from(req.images.len() + usize::from(req.mask.is_some()))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(estimate_image_tokens(None))
 }
 
 /// Output tokens assumed for one raster image when the upstream reports no

@@ -307,6 +307,7 @@ impl GoogleProvider {
             usage: (input_tokens > 0 || output_tokens > 0).then_some(ImageUsage {
                 input_tokens,
                 output_tokens,
+                input_tokens_details: None,
                 total_tokens: input_tokens.saturating_add(output_tokens),
                 estimated: None,
             }),

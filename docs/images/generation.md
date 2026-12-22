@@ -106,6 +106,19 @@ capabilities = ["image_generation"]
 cost_per_image = 0.04
 ```
 
+When the price follows the resolution, add `cost_per_image_by_size`:
+
+```toml
+cost_per_image = 0.0336
+cost_per_image_by_size = { "1K" = 0.0336, "4K" = 0.113 }
+```
+
+The size is what the request puts in `image_size`, `size`, `resolution`, or
+`width` and `height` (as `1024x1536`), in any case. A request that names none
+costs `cost_per_image`. A size that is not listed is refused with `LM-1001`
+before any upstream call, on every target of a virtual model. Without
+`cost_per_image_by_size`, every size costs `cost_per_image`.
+
 Without upstream usage, an SVG is estimated from the size of its markup and
 any other format at a flat 1290 tokens per image.
 

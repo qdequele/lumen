@@ -91,6 +91,10 @@ fallbacks and metrics in front of it.
    `cost_per_1m_input` / `cost_per_1m_output` model prices (Jev: `0.042` /
    `0`), so hard budgets bite with no new pricing field.
 
+   Amendment (2026-12-22): one model can serve both chat and decisions, so a
+   decision call no longer reads `cost_per_1m_output`. Its output is free
+   unless the model sets `cost_per_1m_decision_output`.
+
 6. **Privacy.** `state`, questions and answers are request content: never
    logged, never in `usage_log`, never in errors, exactly like prompts.
 

@@ -322,6 +322,7 @@ impl QuiverProvider {
                     total_tokens: u
                         .total_tokens
                         .max(u.input_tokens.saturating_add(u.output_tokens)),
+                    input_tokens_details: None,
                     estimated: None,
                 }),
         })

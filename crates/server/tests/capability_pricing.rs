@@ -1,0 +1,304 @@
+//! Prices read by one capability only: decision output
+//! (`cost_per_1m_decision_output`, free when unset), the image part of an
+//! image edit's input (`cost_per_1m_image_input`) and per-size image prices
+//! (`cost_per_image_by_size`). Each test reads the cost settled in
+//! `usage_log`.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use figment::providers::{Format, Toml};
+use figment::Figment;
+use lumen_auth::crypto::MasterKey;
+use lumen_auth::key::hash_key;
+use lumen_auth::state::AuthState;
+use lumen_auth::store::{KeyStore, NewKey};
+use lumen_auth::usage::{spawn_usage_writer, UsageWriterConfig};
+use lumen_providers::{http, Registry};
+use lumen_server::auth::AuthRuntime;
+use lumen_server::config::Config;
+use lumen_server::pricing::CostTable;
+use lumen_server::AppState;
+use lumen_telemetry::{LatencyMetrics, Metrics, TokenMetrics};
+use serde_json::{json, Value};
+use sqlx::Row;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const LIMIT: usize = 10 * 1024 * 1024;
+
+/// One model per case, at prices that read as token counts ($1 per input
+/// token, $5 per output token).
+fn config(upstream: &str) -> Config {
+    let toml = format!(
+        r#"
+        [[providers]]
+        name = "openai"
+        kind = "openai"
+        base_url = "{upstream}"
+        [[providers.models]]
+        id = "openai/luna"
+        capabilities = ["chat", "decisions"]
+        cost_per_1m_input = 1000000.0
+        cost_per_1m_output = 5000000.0
+        [[providers.models]]
+        id = "openai/luna-priced"
+        capabilities = ["decisions"]
+        cost_per_1m_input = 1000000.0
+        cost_per_1m_decision_output = 2000000.0
+        [[providers.models]]
+        id = "openai/image"
+        capabilities = ["image_generation"]
+        cost_per_1m_input = 1000000.0
+        cost_per_1m_image_input = 3000000.0
+        cost_per_1m_output = 5000000.0
+        [[providers.models]]
+        id = "openai/flat-image"
+        capabilities = ["image_generation"]
+        cost_per_1m_input = 1000000.0
+
+        [[providers]]
+        name = "google"
+        kind = "google"
+        base_url = "{upstream}"
+        [[providers.models]]
+        id = "google/image"
+        capabilities = ["image_generation"]
+        cost_per_image = 1.0
+        cost_per_image_by_size = {{ "1K" = 1.0, "4K" = 4.0 }}
+        [[providers.models]]
+        id = "google/one-price"
+        capabilities = ["image_generation"]
+        cost_per_image = 1.0
+        "#
+    );
+    Figment::new()
+        .merge(Toml::string(&toml))
+        .extract()
+        .expect("valid config")
+}
+
+struct Harness {
+    base: String,
+    store: KeyStore,
+    key: String,
+    upstream: MockServer,
+}
+
+impl Harness {
+    async fn post(&self, route: &str, body: Value) -> (u16, Value) {
+        let resp = reqwest::Client::new()
+            .post(format!("{}{route}", self.base))
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await
+            .expect("send");
+        (resp.status().as_u16(), resp.json().await.expect("json"))
+    }
+
+    /// `(tokens_in, tokens_out, cost)` of the single usage row.
+    async fn usage_row(&self) -> (i64, i64, f64) {
+        for _ in 0..200 {
+            if self.store.count_usage().await.expect("count") >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let row = sqlx::query("SELECT tokens_in, tokens_out, cost FROM usage_log")
+            .fetch_one(self.store.pool())
+            .await
+            .expect("one usage row");
+        (row.get("tokens_in"), row.get("tokens_out"), row.get("cost"))
+    }
+}
+
+async fn spawn() -> Harness {
+    let upstream = MockServer::start().await;
+    let config = config(&upstream.uri());
+    let mut specs = config.provider_specs();
+    for spec in &mut specs {
+        spec.api_key = Some("sk-test-xxx".to_owned());
+    }
+    let registry = Registry::build(specs, http::build_client(), Duration::from_secs(300))
+        .expect("registry builds");
+
+    let master = "a".repeat(64);
+    let store = KeyStore::in_memory().await.expect("open store");
+    let runtime = Arc::new(AuthRuntime {
+        keys: AuthState::load(Vec::new(), Vec::new()),
+        store: store.clone(),
+        admin_token_hash: hash_key(&master),
+        master: Some(MasterKey::from_env_value(&master).expect("master key")),
+    });
+    let (plaintext, record) = store
+        .create_key(NewKey {
+            name: "k".to_owned(),
+            budget_max: Some(1_000_000_000.0),
+            ..NewKey::default()
+        })
+        .await
+        .expect("create key");
+    runtime.keys.upsert(hash_key(plaintext.reveal()), &record);
+    let (logger, _writer) = spawn_usage_writer(
+        store.clone(),
+        UsageWriterConfig {
+            capacity: 64,
+            batch_max: 500,
+            flush_interval: Duration::from_millis(25),
+        },
+    );
+    let metrics = Metrics::new();
+    let tokens = TokenMetrics::register(&metrics, &[]).expect("token metrics");
+    let latency = LatencyMetrics::register(&metrics).expect("latency metrics");
+    let state = AppState::new(metrics, Arc::new(registry), tokens, latency)
+        .with_pricing(CostTable::from_config(&config))
+        .with_auth(runtime)
+        .with_usage(logger);
+    Harness {
+        base: common::spawn_state(state, LIMIT).await,
+        store,
+        key: plaintext.reveal().to_owned(),
+        upstream,
+    }
+}
+
+async fn mount(h: &Harness, route: &str, body: Value) {
+    Mock::given(method("POST"))
+        .and(path(route))
+        .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        .mount(&h.upstream)
+        .await;
+}
+
+async fn decide(model: &str) -> (i64, i64, f64) {
+    let h = spawn().await;
+    mount(
+        &h,
+        "/decisions",
+        json!({
+            "model": model,
+            "answers": [{ "type": "predicate", "name": "urgent", "probability": 0.9 }],
+            "usage": { "input_tokens": 1000, "output_tokens": 300, "total_tokens": 1300 }
+        }),
+    )
+    .await;
+    let (status, body) = h
+        .post(
+            "/v1/decisions",
+            json!({
+                "model": model,
+                "input": "the site is down",
+                "questions": [{ "type": "predicate", "name": "urgent", "instructions": "Is it urgent?" }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    h.usage_row().await
+}
+
+#[tokio::test]
+async fn decision_output_is_free_on_a_model_with_a_chat_output_price() {
+    // The output count is still recorded; only its price is zero.
+    assert_eq!(decide("openai/luna").await, (1000, 300, 1000.0));
+}
+
+#[tokio::test]
+async fn decision_output_is_charged_at_its_own_price_when_set() {
+    assert_eq!(decide("openai/luna-priced").await, (1000, 300, 1600.0));
+}
+
+async fn edit(model: &str) -> (Value, (i64, i64, f64)) {
+    let h = spawn().await;
+    mount(
+        &h,
+        "/images/edits",
+        json!({
+            "created": 1,
+            "data": [{ "b64_json": "iVBORw0KGgo=" }],
+            "usage": {
+                "input_tokens": 1010, "output_tokens": 100, "total_tokens": 1110,
+                "input_tokens_details": { "text_tokens": 10, "image_tokens": 1000 }
+            }
+        }),
+    )
+    .await;
+    let (status, body) = h
+        .post(
+            "/v1/images/edits",
+            json!({
+                "model": model,
+                "prompt": "make it blue",
+                "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo=" }]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    (body, h.usage_row().await)
+}
+
+#[tokio::test]
+async fn image_input_tokens_are_charged_at_the_image_input_price() {
+    let (body, row) = edit("openai/image").await;
+    // 10 text at $1, 1000 image at $3, 100 out at $5.
+    assert_eq!(row, (1010, 100, 10.0 + 3000.0 + 500.0));
+    assert_eq!(body["usage"]["input_tokens_details"]["image_tokens"], 1000);
+    assert_eq!(body["usage"]["input_tokens_details"]["text_tokens"], 10);
+}
+
+#[tokio::test]
+async fn image_input_costs_the_input_price_when_no_image_price_is_set() {
+    let (_, row) = edit("openai/flat-image").await;
+    assert_eq!(row, (1010, 100, 1010.0));
+}
+
+async fn generate(model: &str, size: Option<&str>) -> Result<f64, Value> {
+    let h = spawn().await;
+    mount(
+        &h,
+        "/v1beta/interactions",
+        json!({
+            "steps": [{
+                "type": "model_output",
+                "content": [{ "type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo=" }]
+            }]
+        }),
+    )
+    .await;
+    let mut body = json!({ "model": model, "prompt": "a fox", "n": 2 });
+    if let Some(size) = size {
+        body["image_size"] = json!(size);
+    }
+    let (status, body) = h.post("/v1/images/generations", body).await;
+    if status != 200 {
+        assert_eq!(status, 400, "{body}");
+        assert!(h
+            .upstream
+            .received_requests()
+            .await
+            .expect("recorded")
+            .is_empty());
+        return Err(body);
+    }
+    Ok(h.usage_row().await.2)
+}
+
+#[tokio::test]
+async fn an_image_is_charged_at_the_price_of_the_requested_size() {
+    assert_eq!(generate("google/image", None).await, Ok(2.0));
+    assert_eq!(generate("google/image", Some("1K")).await, Ok(2.0));
+    assert_eq!(generate("google/image", Some("4k")).await, Ok(8.0));
+    // Without size prices, every size costs the one price.
+    assert_eq!(generate("google/one-price", Some("4K")).await, Ok(2.0));
+}
+
+#[tokio::test]
+async fn a_size_without_a_price_is_refused_before_any_upstream_call() {
+    let err = generate("google/image", Some("8K")).await.unwrap_err();
+    assert_eq!(err["error"]["code"], "LM-1001");
+    let message = err["error"]["message"].as_str().expect("message");
+    assert!(message.contains("google/image"), "{message}");
+    assert!(message.contains("4k"), "{message}");
+}
