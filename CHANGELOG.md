@@ -6,6 +6,16 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+First published release of the 0.17 line: 0.17.0 was tagged but never
+published, so everything listed under 0.17.0 below ships here. Read its upgrade
+notes when coming from 0.16.
+
+### Changed
+
+- Release binaries may be up to 35 MB (was 25 MB). The x86_64 one is now about
+  31 MB: image rescaling brings the image decoders, and unwinding on panic adds
+  code throughout. CI checks the size on every pull request.
+
 ## [0.17.0] - 2026-12-22
 
 ### Added
