@@ -71,7 +71,9 @@ the tokens it billed, the client still gets the error, and the reported tokens
 are settled. A generation the provider reports as failed, or an answer the
 gateway cannot use, is settled the same way when it carries usage, a chat
 stream that opens on the failure included. Such a call may be retried: each one
-that reported usage is settled.
+that reported usage is settled. A chat call is priced as an answered one with
+the same usage, tokens read from or written to the provider's cache at their own
+prices, and its `usage_log` row has the same breakdown.
 
 ### 4. Interrupted chat streams
 

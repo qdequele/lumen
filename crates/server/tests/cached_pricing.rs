@@ -134,6 +134,7 @@ fn pricing() -> CostTable {
         capabilities = ["chat"]
         cost_per_1m_input = 1000000.0
         cost_per_1m_output = 1000000.0
+        cost_per_1m_cached_input = 100000.0
     "#;
     let config: Config = Figment::new()
         .merge(Toml::string(toml))
@@ -161,8 +162,13 @@ struct Row5 {
 
 impl Harness {
     async fn chat(&self, model: &str, stream: bool) -> reqwest::Response {
-        let resp = self
-            .client
+        let resp = self.send(model, stream).await;
+        assert_eq!(resp.status(), 200, "{model}");
+        resp
+    }
+
+    async fn send(&self, model: &str, stream: bool) -> reqwest::Response {
+        self.client
             .post(format!("{}/v1/chat/completions", self.base))
             .bearer_auth(&self.key)
             .json(&json!({
@@ -173,32 +179,36 @@ impl Harness {
             }))
             .send()
             .await
-            .expect("send");
-        assert_eq!(resp.status(), 200, "{model}");
-        resp
+            .expect("send")
     }
 
     /// The single usage row, once the writer has flushed it.
     async fn usage_row(&self) -> Row5 {
+        self.usage_rows(1).await.remove(0)
+    }
+
+    /// The usage rows, once the writer has flushed `expected` of them.
+    async fn usage_rows(&self, expected: usize) -> Vec<Row5> {
         for _ in 0..200 {
-            if self.store.count_usage().await.expect("count") >= 1 {
+            if self.store.count_usage().await.expect("count") >= i64::try_from(expected).unwrap() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        let row = sqlx::query(
+        let rows = sqlx::query(
             "SELECT tokens_in, tokens_out, cached_tokens, cache_write_tokens, cost FROM usage_log",
         )
-        .fetch_one(self.store.pool())
+        .fetch_all(self.store.pool())
         .await
-        .expect("one usage row");
-        Row5 {
+        .expect("usage rows");
+        let rows = rows.iter().map(|row| Row5 {
             tokens_in: row.get("tokens_in"),
             tokens_out: row.get("tokens_out"),
             cached: row.get("cached_tokens"),
             cache_write: row.get("cache_write_tokens"),
             cost: row.get("cost"),
-        }
+        });
+        rows.collect()
     }
 }
 
@@ -540,5 +550,72 @@ async fn a_stream_that_fails_after_content_settles_on_the_reported_usage() {
         let row = h.usage_row().await;
         assert_eq!((row.tokens_in, row.tokens_out), (900, 400), "{model}");
         assert!((row.cost - 1300.0).abs() < 1e-9, "{model}: {row:?}");
+    }
+}
+
+/// A generation the provider reports as failed costs, on each attempt, what
+/// the same usage costs on an answered call, and its row has the breakdown.
+#[tokio::test]
+async fn a_failed_generation_costs_what_an_answered_one_does() {
+    let gemini = json!({
+        "candidates": [{ "content": { "parts": [] }, "finishReason": "MALFORMED_FUNCTION_CALL" }],
+        "usageMetadata": { "promptTokenCount": 1000, "cachedContentTokenCount": 1000,
+            "candidatesTokenCount": 5, "totalTokenCount": 1005 }
+    });
+    let claude = json!({
+        "id": "m", "model": "claude", "content": [], "stop_reason": "schema_enforcement_failed",
+        "usage": { "input_tokens": 0, "cache_read_input_tokens": 1000,
+            "cache_creation_input_tokens": 100, "output_tokens": 5 }
+    });
+    // A stream that opens on the failure.
+    let openai = json!({
+        "error": { "code": 503, "message": "x" },
+        "usage": { "prompt_tokens": 1000, "completion_tokens": 5,
+            "prompt_tokens_details": { "cached_tokens": 1000 } }
+    });
+    let sse = format!("data: {openai}\n\n");
+    let json_body = |body| ResponseTemplate::new(200).set_body_json(body);
+    let cases = [
+        ("google/g", false, json_body(gemini), (1000, None, 105.0)),
+        (
+            "anthropic/claude",
+            false,
+            json_body(claude),
+            (1100, Some(100), 230.0),
+        ),
+        (
+            "openai/gpt",
+            true,
+            ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream"),
+            (1000, None, 255.0),
+        ),
+    ];
+    for (model, stream, answer, (tokens_in, cache_write, cost)) in cases {
+        let upstream = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(answer)
+            .mount(&upstream)
+            .await;
+        let h = spawn(&upstream).await;
+        let resp = h.send(model, stream).await;
+        assert!(resp.status().is_server_error(), "{model}");
+        let attempts = upstream.received_requests().await.expect("recorded").len();
+        let rows = h.usage_rows(attempts).await;
+        assert_eq!(rows.len(), attempts, "{model}");
+        for row in rows {
+            assert_eq!(
+                (row.tokens_in, row.tokens_out, row.cached, row.cache_write),
+                (tokens_in, 5, Some(1000), cache_write),
+                "{model}"
+            );
+            assert!((row.cost - cost).abs() < 1e-9, "{model}: {row:?}");
+        }
+        let metrics = h.client.get(format!("{}/metrics", h.base)).send().await;
+        let metrics = metrics.expect("send").text().await.expect("body");
+        let cached = metrics
+            .lines()
+            .find(|line| line.contains(r#"kind="cached""#) && line.contains(model));
+        let count = (attempts * 1000).to_string();
+        assert!(cached.is_some_and(|l| l.ends_with(&count)), "{cached:?}");
     }
 }

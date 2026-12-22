@@ -616,13 +616,7 @@ fn settle_reported(
     // Issue #99: carry the upstream-reported breakdown through to Prometheus
     // and usage_log. The response body already holds it.
     let breakdown = TokenBreakdown::from_usage(usage);
-    let cost = accounting.pricing().token_cost_with_cache(
-        client_model,
-        tokens_in,
-        tokens_out,
-        breakdown.cached_tokens,
-        breakdown.cache_write_tokens,
-    );
+    let cost = breakdown.chat_cost(accounting.pricing(), client_model, tokens_in, tokens_out);
     accounting.finish(&Outcome {
         tokens_in,
         tokens_out,

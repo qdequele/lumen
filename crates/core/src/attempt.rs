@@ -35,6 +35,13 @@ pub struct Spent {
     pub image_tokens_in: u64,
     /// Output tokens.
     pub tokens_out: u64,
+    /// The part of `tokens_in` read from the provider's prompt cache; `None`
+    /// when the provider reported none.
+    pub cached_tokens: Option<u64>,
+    /// The part of `tokens_in` written to that cache; `None` as above.
+    pub cache_write_tokens: Option<u64>,
+    /// The part of `tokens_out` that is reasoning; `None` as above.
+    pub reasoning_tokens: Option<u64>,
     /// Units the model may be priced by (images); 0 for a call that has none.
     pub units: u64,
     /// Whether any of it is a local estimate (ADR 003).
@@ -47,19 +54,31 @@ impl Spent {
             tokens_in: self.tokens_in.saturating_add(other.tokens_in),
             image_tokens_in: self.image_tokens_in.saturating_add(other.image_tokens_in),
             tokens_out: self.tokens_out.saturating_add(other.tokens_out),
+            cached_tokens: sum(self.cached_tokens, other.cached_tokens),
+            cache_write_tokens: sum(self.cache_write_tokens, other.cache_write_tokens),
+            reasoning_tokens: sum(self.reasoning_tokens, other.reasoning_tokens),
             units: self.units.saturating_add(other.units),
             estimated: self.estimated || other.estimated,
         }
     }
 
+    /// Take the estimate `other` back out: an estimate has no breakdown.
     fn minus(self, other: Self) -> Self {
         Self {
             tokens_in: self.tokens_in.saturating_sub(other.tokens_in),
             image_tokens_in: self.image_tokens_in.saturating_sub(other.image_tokens_in),
             tokens_out: self.tokens_out.saturating_sub(other.tokens_out),
             units: self.units.saturating_sub(other.units),
-            estimated: self.estimated,
+            ..self
         }
+    }
+}
+
+/// The sum of two counts, absent only when neither was reported.
+fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (one, None) | (None, one) => one,
     }
 }
 
@@ -228,7 +247,8 @@ pub fn note_refused_usage(tokens_in: u64, tokens_out: u64) {
     });
 }
 
-/// [`note_refused_usage`] for a call whose input holds images.
+/// [`note_refused_usage`] for a call whose input holds images, or whose
+/// provider reported a breakdown of its tokens.
 pub fn note_refused(refused: Spent) {
     if refused.tokens_in == 0 && refused.tokens_out == 0 {
         return;
@@ -279,7 +299,7 @@ impl SubCall {
                 image_tokens_in: self.estimate.image_tokens_in.min(tokens_in),
                 tokens_out,
                 units: self.estimate.units,
-                estimated: false,
+                ..Spent::default()
             },
             _ => self.estimate,
         };

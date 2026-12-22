@@ -86,6 +86,24 @@ impl TokenBreakdown {
         }
     }
 
+    /// The cost of a chat call that used these tokens, whether it was
+    /// answered, cut or failed.
+    pub(crate) fn chat_cost(
+        &self,
+        pricing: &CostTable,
+        model: &str,
+        tokens_in: u64,
+        tokens_out: u64,
+    ) -> f64 {
+        pricing.token_cost_with_cache(
+            model,
+            tokens_in,
+            tokens_out,
+            self.cached_tokens,
+            self.cache_write_tokens,
+        )
+    }
+
     /// The breakdown as `usage_log` column values (`i64`, saturating).
     fn to_i64(value: Option<u64>) -> Option<i64> {
         value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
@@ -184,16 +202,24 @@ impl Expected {
             Units::Searches(n) => pricing.search_cost(model, n),
         };
         // The same prices as an answered call: decision output and image input
-        // have their own.
-        let token_cost = if capability == "decisions" {
-            pricing.decision_cost(model, spent.tokens_in, spent.tokens_out)
-        } else {
-            pricing.image_token_cost(
+        // have their own, and so has the cached part of a chat prompt.
+        let mut breakdown = TokenBreakdown::default();
+        let token_cost = match capability {
+            "decisions" => pricing.decision_cost(model, spent.tokens_in, spent.tokens_out),
+            "chat" => {
+                breakdown = TokenBreakdown {
+                    cached_tokens: spent.cached_tokens,
+                    reasoning_tokens: spent.reasoning_tokens,
+                    cache_write_tokens: spent.cache_write_tokens,
+                };
+                breakdown.chat_cost(pricing, model, spent.tokens_in, spent.tokens_out)
+            }
+            _ => pricing.image_token_cost(
                 model,
                 spent.tokens_in,
                 spent.image_tokens_in,
                 spent.tokens_out,
-            )
+            ),
         };
         Outcome {
             tokens_in: spent.tokens_in,
@@ -203,7 +229,7 @@ impl Expected {
                 Units::Searches(n) => Some(n),
                 _ => None,
             },
-            breakdown: TokenBreakdown::default(),
+            breakdown,
             media: lumen_core::MediaUsage::default(),
             cost: units_cost + token_cost,
             status,
@@ -636,7 +662,12 @@ impl Accounting {
     /// reported kind (issue #99). A `None` (absent) kind adds nothing and a
     /// zero count is a no-op inside `add_token_breakdown` - never a fabricated
     /// series (ADR 003).
-    fn record_token_breakdown(&self, breakdown: &TokenBreakdown, values: &[&str]) {
+    fn record_token_breakdown(
+        &self,
+        served: ServedBy<'_>,
+        breakdown: &TokenBreakdown,
+        values: &[&str],
+    ) {
         for (kind, count) in [
             (BreakdownKind::Cached, breakdown.cached_tokens),
             (BreakdownKind::Reasoning, breakdown.reasoning_tokens),
@@ -646,8 +677,8 @@ impl Accounting {
                 self.tokens.add_token_breakdown(
                     &BreakdownSample {
                         capability: self.capability,
-                        model: &self.model_used,
-                        provider: &self.provider,
+                        model: served.model,
+                        provider: served.provider,
                         kind,
                     },
                     values,
@@ -726,7 +757,6 @@ impl Accounting {
             .iter()
             .map(std::convert::AsRef::as_ref)
             .collect();
-        self.record_token_breakdown(&outcome.breakdown, &values);
         // M9: media count + decoded bytes, one Prometheus sample per top-level
         // media type, attributed to the served model/provider.
         for ty in &outcome.media.by_type {
@@ -772,8 +802,8 @@ impl Accounting {
         }
     }
 
-    /// Add the outcome's tokens and search units to the Prometheus counters,
-    /// under the model and provider that were called.
+    /// Add the outcome's tokens, their breakdown and its search units to the
+    /// Prometheus counters, under the model and provider that were called.
     fn count_tokens(&self, served: ServedBy<'_>, outcome: &Outcome) {
         let owned_values = self.label_values();
         let values: Vec<&str> = owned_values
@@ -805,6 +835,7 @@ impl Accounting {
             &values,
             outcome.tokens_out,
         );
+        self.record_token_breakdown(served, &outcome.breakdown, &values);
         if let Some(units) = outcome.search_units {
             self.tokens
                 .add_search_units(served.model, served.provider, &values, units);
@@ -926,12 +957,11 @@ impl StreamAccounting {
         // Bill at the model that actually served the stream (a fallback may
         // differ from the requested model) - consistent with the non-streaming,
         // embed and rerank paths.
-        let cost = accounting.pricing().token_cost_with_cache(
+        let cost = measured.breakdown.chat_cost(
+            accounting.pricing(),
             accounting.model_used(),
             measured.tokens_in,
             measured.tokens_out,
-            measured.breakdown.cached_tokens,
-            measured.breakdown.cache_write_tokens,
         );
         accounting.finish(&Outcome {
             tokens_in: measured.tokens_in,

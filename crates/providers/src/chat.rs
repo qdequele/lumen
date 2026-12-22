@@ -15,6 +15,7 @@
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
+use lumen_core::attempt::Spent;
 use lumen_core::{
     ChatChunk, ChatChunkChoice, ChatDelta, ChatRequest, ChatResponse, ProviderError, Usage,
 };
@@ -202,12 +203,16 @@ pub fn single_shot_stream(
 }
 
 /// Settle the tokens a provider reported for an answer that is served as an
-/// error (ADR 030): there is no response to carry them.
+/// error (ADR 030), with their breakdown: there is no response to carry them.
 pub(crate) fn note_failed_usage(usage: &Usage) {
-    lumen_core::attempt::note_refused_usage(
-        u64::from(usage.prompt_tokens),
-        u64::from(usage.completion_tokens),
-    );
+    lumen_core::attempt::note_refused(Spent {
+        tokens_in: u64::from(usage.prompt_tokens),
+        tokens_out: u64::from(usage.completion_tokens),
+        cached_tokens: usage.cached_tokens().map(u64::from),
+        cache_write_tokens: usage.cache_write_tokens().map(u64::from),
+        reasoning_tokens: usage.reasoning_tokens().map(u64::from),
+        ..Spent::default()
+    });
 }
 
 /// The tokens an attempt owes once `answer` turned out to be an error.
