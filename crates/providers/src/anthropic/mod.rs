@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
-    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, ImageUrl,
-    MessageContent, ProviderError, Usage,
+    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, EmbeddedJson,
+    ImageUrl, MessageContent, ProviderError, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -279,7 +279,15 @@ fn map_finish_reason(
 /// Build the Anthropic request body from an OpenAI-shaped [`ChatRequest`].
 /// `stream` is set explicitly by the calling path, never taken from the
 /// client's request (the gateway decides which upstream mode it needs).
-fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
+///
+/// # Errors
+/// [`EmbeddedJson::arguments`]'s, for the arguments of earlier tool calls:
+/// `input` is the object OpenAI's `arguments` holds as a string.
+fn translate_request(
+    req: &ChatRequest,
+    provider: &str,
+    stream: bool,
+) -> Result<AnthropicRequest, ProviderError> {
     // System messages (and OpenAI `developer` ones, which Anthropic has no
     // role for) are hoisted into the top-level `system` field, in order,
     // joined by blank lines; every other message keeps its role. Tool traffic maps to
@@ -288,6 +296,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
     // matching Anthropic's role-alternation expectations).
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<AnthropicMessage> = Vec::new();
+    let mut embedded = EmbeddedJson::new(req, provider);
     for m in &req.messages {
         let text = m
             .content
@@ -331,12 +340,14 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
                 }
                 if let Some(calls) = m.extra.get("tool_calls").and_then(|v| v.as_array()) {
                     for call in calls {
-                        blocks.push(json!({
+                        let mut block = json!({
                             "type": "tool_use",
                             "id": call.get("id").cloned().unwrap_or_default(),
                             "name": call.pointer("/function/name").cloned().unwrap_or_default(),
-                            "input": parse_tool_arguments(call.pointer("/function/arguments")),
-                        }));
+                        });
+                        // Moved in: `json!` would copy it.
+                        block["input"] = embedded.arguments(call.pointer("/function/arguments"))?;
+                        blocks.push(block);
                     }
                 }
                 messages.push(AnthropicMessage {
@@ -360,7 +371,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
     let tools = translate_tools(req);
     let tool_choice = request_tool_choice(req, !tools.is_empty());
 
-    AnthropicRequest {
+    Ok(AnthropicRequest {
         model: req.model.clone(),
         max_tokens: req.effective_max_tokens().unwrap_or(DEFAULT_MAX_TOKENS),
         messages,
@@ -379,7 +390,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
             .get("response_format")
             .and_then(translate_response_format),
         stream,
-    }
+    })
 }
 
 /// The `temperature` to send: none for a model that takes no sampling
@@ -518,15 +529,6 @@ fn anthropic_image_block(image: &ImageUrl) -> serde_json::Value {
             "source": { "type": "url", "url": image.url },
         })
     }
-}
-
-/// OpenAI tool-call `arguments` is a JSON *string*; Anthropic `input` is the
-/// object itself. Unparseable arguments degrade to an empty object.
-fn parse_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
-    arguments
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}))
 }
 
 /// The Anthropic `tool_choice` for a request: the translated OpenAI
@@ -830,8 +832,9 @@ pub mod fuzzing {
     /// Translate an arbitrary `ChatRequest` and serialize the result; must
     /// never panic regardless of message shape, tool traffic, or `extra`.
     pub fn fuzz_translate_request(req: &ChatRequest, stream: bool) {
-        let translated = translate_request(req, stream);
-        let _ = serde_json::to_vec(&translated);
+        if let Ok(translated) = translate_request(req, "fuzz", stream) {
+            let _ = serde_json::to_vec(&translated);
+        }
     }
 
     /// Deserialize arbitrary bytes as an Anthropic response and translate
@@ -861,7 +864,7 @@ impl AnthropicProvider {
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
         check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
-        let body = translate_request(&req, true);
+        let body = translate_request(&req, &self.provider_name, true)?;
         let headers = [
             ("x-api-key", self.api_key.as_deref().unwrap_or("")),
             ("anthropic-version", ANTHROPIC_VERSION),
@@ -900,7 +903,7 @@ impl ChatProvider for AnthropicProvider {
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
         check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
-        let body = translate_request(&req, false);
+        let body = translate_request(&req, &self.provider_name, false)?;
         let headers = [
             ("x-api-key", self.api_key.as_deref().unwrap_or("")),
             ("anthropic-version", ANTHROPIC_VERSION),
@@ -991,7 +994,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.max_tokens, DEFAULT_MAX_TOKENS);
         assert!(!out.stream);
         assert_eq!(out.system.as_deref(), Some("be brief\n\nalso polite"));
@@ -1018,7 +1021,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.system.as_deref(), Some("answer in French"));
         assert_eq!(out.messages.len(), 1);
         assert_eq!(out.messages[0].role, "user");
@@ -1043,7 +1046,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.system.as_deref(), Some("one\n\ntwo\n\nthree\n\nfour"));
         let roles: Vec<&str> = out.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user"]);
@@ -1226,7 +1229,7 @@ mod tests {
             extra,
         };
 
-        let out = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         assert_eq!(
             out,
             json!({
@@ -1288,7 +1291,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         // user text + ONE merged tool-result user message with two blocks.
         assert_eq!(out.messages.len(), 2);
         let blocks = out.messages[1].content.as_array().unwrap();
@@ -1405,7 +1408,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let blocks = &body["messages"][0]["content"];
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["text"], "describe");
@@ -1442,7 +1445,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let block = &body["messages"][0]["content"][0];
         assert_eq!(block["type"], "image");
         assert_eq!(block["source"]["type"], "url");
@@ -1479,7 +1482,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let block = &body["messages"][0]["content"][0];
         assert_eq!(block["type"], "image");
         assert_eq!(block["source"]["type"], "file");
@@ -1518,7 +1521,7 @@ mod tests {
             stream: false,
             extra,
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(
             out.tool_choice,
             Some(json!({ "type": "auto", "disable_parallel_tool_use": true }))
@@ -1527,7 +1530,7 @@ mod tests {
         // With an explicit tool_choice, the flag merges into it.
         req.extra
             .insert("tool_choice".to_owned(), json!("required"));
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(
             out.tool_choice,
             Some(json!({ "type": "any", "disable_parallel_tool_use": true }))
@@ -1551,12 +1554,18 @@ mod tests {
             stream: false,
             extra,
         };
-        assert_eq!(translate_request(&req, false).tool_choice, None);
+        assert_eq!(
+            translate_request(&req, "p", false).unwrap().tool_choice,
+            None
+        );
 
         req.extra = serde_json::Map::new();
         req.extra
             .insert("parallel_tool_calls".to_owned(), json!(false));
-        assert_eq!(translate_request(&req, false).tool_choice, None);
+        assert_eq!(
+            translate_request(&req, "p", false).unwrap().tool_choice,
+            None
+        );
     }
 
     /// Issue #72: in strict mode, a field the Messages API cannot honor is an
@@ -1640,7 +1649,7 @@ mod tests {
             stream: false,
             extra,
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         for field in ["response_format", "seed", "logprobs"] {
             assert!(body.get(field).is_none(), "{field} must not reach the wire");
         }
@@ -1793,7 +1802,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         assert_eq!(body["messages"][0]["content"], "hello");
     }
 
@@ -1811,10 +1820,10 @@ mod tests {
             extra: serde_json::Map::new(),
         };
         req.extra.insert("max_completion_tokens".into(), json!(500));
-        assert_eq!(translate_request(&req, false).max_tokens, 500);
-        assert_eq!(translate_request(&req, true).max_tokens, 500);
+        assert_eq!(translate_request(&req, "p", false).unwrap().max_tokens, 500);
+        assert_eq!(translate_request(&req, "p", true).unwrap().max_tokens, 500);
         // `max_tokens` wins when both are set.
         req.max_tokens = Some(100);
-        assert_eq!(translate_request(&req, false).max_tokens, 100);
+        assert_eq!(translate_request(&req, "p", false).unwrap().max_tokens, 100);
     }
 }

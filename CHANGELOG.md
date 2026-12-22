@@ -25,7 +25,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - **Request limits.** Each is refused with `400 LM-1001` before any upstream
   call:
   - on every route, a JSON body of more than 100,000 objects and arrays or
-    1,000,000 values (checked before it is parsed);
+    1,000,000 values (checked before it is parsed). On Anthropic, Bedrock,
+    Gemini and Vertex AI the JSON inside tool call arguments counts with it,
+    and so do the tool results sent as objects to Gemini and Vertex AI;
   - `/v1/embeddings`: more than 2048 inputs (new
     `server.max_embedding_inputs`) or a `user` over 4096 bytes. A client that
     sends longer lists must split them, or the operator raise the setting;

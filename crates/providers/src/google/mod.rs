@@ -41,7 +41,8 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
     ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse,
-    CompletionTokensDetails, MessageContent, PromptTokensDetails, ProviderError, Usage,
+    CompletionTokensDetails, EmbeddedJson, MessageContent, PromptTokensDetails, ProviderError,
+    Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -252,29 +253,31 @@ impl GeminiPart {
     /// An assistant tool-call part (`functionCall`), with the thought
     /// signature the call was originally returned with, if the history
     /// carries one.
-    fn function_call(
-        name: &str,
-        args: &serde_json::Value,
-        thought_signature: Option<&str>,
-    ) -> Self {
+    fn function_call(name: &str, args: serde_json::Value, thought_signature: Option<&str>) -> Self {
+        let mut call = json!({ "name": name });
+        // Moved in: `json!` would copy it.
+        call["args"] = args;
         Self {
             text: None,
             inline_data: None,
             file_data: None,
-            function_call: Some(json!({ "name": name, "args": args })),
+            function_call: Some(call),
             function_response: None,
             thought_signature: thought_signature.map(str::to_owned),
         }
     }
 
     /// A tool-result part (`functionResponse`). `response` must be a JSON object.
-    fn function_response(name: &str, response: &serde_json::Value) -> Self {
+    fn function_response(name: &str, response: serde_json::Value) -> Self {
+        let mut result = json!({ "name": name });
+        // Moved in: `json!` would copy it.
+        result["response"] = response;
         Self {
             text: None,
             inline_data: None,
             file_data: None,
             function_call: None,
-            function_response: Some(json!({ "name": name, "response": response })),
+            function_response: Some(result),
             thought_signature: None,
         }
     }
@@ -596,6 +599,7 @@ fn translate_request(
         std::collections::HashMap::new();
     let mut system_parts: Vec<GeminiPart> = Vec::new();
     let mut contents: Vec<GeminiContent> = Vec::new();
+    let mut embedded = EmbeddedJson::new(req, provider_name);
     for m in &req.messages {
         let text = m
             .content
@@ -611,13 +615,13 @@ fn translate_request(
             continue;
         }
         match m.role.as_str() {
-            "tool" => push_tool_result(&mut contents, &tool_names, m, &text),
+            "tool" => push_tool_result(&mut contents, &tool_names, m, &text, &mut embedded)?,
             "assistant"
                 if m.extra
                     .get("tool_calls")
                     .is_some_and(serde_json::Value::is_array) =>
             {
-                push_assistant_tool_calls(&mut contents, &mut tool_names, m, &text);
+                push_assistant_tool_calls(&mut contents, &mut tool_names, m, &text, &mut embedded)?;
             }
             // OpenAI's `assistant` is Gemini's `model`; everything else → user.
             role => contents.push(GeminiContent {
@@ -682,12 +686,16 @@ fn translate_request(
 /// Append a role-`tool` message as a Gemini `functionResponse` part, merging
 /// into the previous user content when it already holds tool results (Gemini
 /// expects strict user/model alternation).
+///
+/// # Errors
+/// [`EmbeddedJson::parse`]'s.
 fn push_tool_result(
     contents: &mut Vec<GeminiContent>,
     tool_names: &std::collections::HashMap<String, String>,
     m: &ChatMessage,
     text: &str,
-) {
+    embedded: &mut EmbeddedJson<'_>,
+) -> Result<(), ProviderError> {
     let call_id = m
         .extra
         .get("tool_call_id")
@@ -700,7 +708,7 @@ fn push_tool_result(
         .cloned()
         .or_else(|| m.name.clone())
         .unwrap_or_else(|| call_id.to_owned());
-    let part = GeminiPart::function_response(&name, &tool_response_value(text));
+    let part = GeminiPart::function_response(&name, tool_response_value(text, embedded)?);
     match contents.last_mut() {
         Some(prev)
             if prev.role == "user" && prev.parts.iter().any(|p| p.function_response.is_some()) =>
@@ -712,17 +720,23 @@ fn push_tool_result(
             parts: vec![part],
         }),
     }
+    Ok(())
 }
 
 /// Append an assistant message carrying `tool_calls` as a Gemini `model`
 /// content with `functionCall` parts (preceded by a text part when present),
 /// recording each call id -> name so a later `functionResponse` can name it.
+/// Gemini's `args` is the object OpenAI's `arguments` holds as a string.
+///
+/// # Errors
+/// [`EmbeddedJson::arguments`]'s.
 fn push_assistant_tool_calls(
     contents: &mut Vec<GeminiContent>,
     tool_names: &mut std::collections::HashMap<String, String>,
     m: &ChatMessage,
     text: &str,
-) {
+    embedded: &mut EmbeddedJson<'_>,
+) -> Result<(), ProviderError> {
     let mut parts = Vec::new();
     if !text.is_empty() {
         parts.push(GeminiPart::text(text.to_owned()));
@@ -738,7 +752,7 @@ fn push_assistant_tool_calls(
             }
             parts.push(GeminiPart::function_call(
                 name,
-                &parse_tool_arguments(call.pointer("/function/arguments")),
+                embedded.arguments(call.pointer("/function/arguments"))?,
                 call.pointer(THOUGHT_SIGNATURE_POINTER)
                     .and_then(|v| v.as_str()),
             ));
@@ -748,25 +762,25 @@ fn push_assistant_tool_calls(
         role: "model".to_owned(),
         parts,
     });
-}
-
-/// OpenAI tool-call `arguments` is a JSON *string*; Gemini `args` is the object
-/// itself. Unparseable or absent arguments degrade to an empty object.
-fn parse_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
-    arguments
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}))
+    Ok(())
 }
 
 /// A tool result is an opaque string to OpenAI, but Gemini's `functionResponse`
 /// `response` must be a JSON *object*. A result that already is a JSON object
 /// passes through; anything else is wrapped as `{ "result": <text> }`.
-fn tool_response_value(text: &str) -> serde_json::Value {
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(v @ serde_json::Value::Object(_)) => v,
-        _ => json!({ "result": text }),
-    }
+///
+/// # Errors
+/// [`EmbeddedJson::parse`]'s.
+fn tool_response_value(
+    text: &str,
+    embedded: &mut EmbeddedJson<'_>,
+) -> Result<serde_json::Value, ProviderError> {
+    let object = if text.trim_start().starts_with('{') {
+        embedded.parse(text)?
+    } else {
+        None
+    };
+    Ok(object.unwrap_or_else(|| json!({ "result": text })))
 }
 
 /// OpenAI `tools` (`{type: "function", function: {name, description,
@@ -2278,6 +2292,24 @@ mod tests {
             let settled =
                 crate::chat::settled_on_error(|| translate_response(resp, "g", "google")).await;
             assert_eq!(settled, (25, 5));
+        }
+    }
+
+    #[test]
+    fn a_tool_result_that_is_no_object_is_sent_as_text_whatever_it_holds() {
+        let list = format!("[{}]", vec!["{}"; 150_000].join(","));
+        for text in [list.as_str(), "[1]", "{ not json", " {\"a\":1}"] {
+            let mut tool = msg("tool", text);
+            tool.extra.insert("tool_call_id".into(), json!("c"));
+            let body = translate_request(&request(vec![tool]), "google").unwrap();
+            let body = serde_json::to_value(body).unwrap();
+            let sent = &body["contents"][0]["parts"][0]["functionResponse"]["response"];
+            let expected = if text == " {\"a\":1}" {
+                json!({ "a": 1 })
+            } else {
+                json!({ "result": text })
+            };
+            assert_eq!(*sent, expected);
         }
     }
 }

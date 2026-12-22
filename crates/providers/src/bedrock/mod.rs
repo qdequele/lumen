@@ -48,8 +48,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
-    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, ImageUrl,
-    MessageContent, ProviderError, Usage,
+    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, EmbeddedJson,
+    ImageUrl, MessageContent, ProviderError, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -544,7 +544,7 @@ fn serialize_body(
 ) -> Result<Vec<u8>, ProviderError> {
     check_images(req, provider)?;
     check_tool_choice(req, provider, strict)?;
-    serde_json::to_vec(&translate_request(req))
+    serde_json::to_vec(&translate_request(req, provider)?)
         .map_err(|e| ProviderError::Translation(format!("bedrock request: {e}")))
 }
 
@@ -682,9 +682,14 @@ fn shown_media_type(media_type: &str) -> &str {
 
 /// Build the Converse request body from an OpenAI-shaped [`ChatRequest`]. The
 /// model id is NOT part of the body (it is in the URL path).
-fn translate_request(req: &ChatRequest) -> ConverseRequest {
+///
+/// # Errors
+/// [`EmbeddedJson::arguments`]'s, for the arguments of earlier tool calls:
+/// `input` is the object OpenAI's `arguments` holds as a string.
+fn translate_request(req: &ChatRequest, provider: &str) -> Result<ConverseRequest, ProviderError> {
     let mut system: Vec<serde_json::Value> = Vec::new();
     let mut messages: Vec<ConverseMessage> = Vec::new();
+    let mut embedded = EmbeddedJson::new(req, provider);
 
     for m in &req.messages {
         let text = m
@@ -727,13 +732,16 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
                 }
                 if let Some(calls) = m.extra.get("tool_calls").and_then(|v| v.as_array()) {
                     for call in calls {
-                        content.push(json!({
+                        let mut block = json!({
                             "toolUse": {
                                 "toolUseId": call.get("id").cloned().unwrap_or_default(),
                                 "name": call.pointer("/function/name").cloned().unwrap_or_default(),
-                                "input": parse_tool_arguments(call.pointer("/function/arguments")),
                             }
-                        }));
+                        });
+                        // Moved in: `json!` would copy it.
+                        block["toolUse"]["input"] =
+                            embedded.arguments(call.pointer("/function/arguments"))?;
+                        content.push(block);
                     }
                 }
                 push_message(&mut messages, "assistant", content);
@@ -757,7 +765,7 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
             .unwrap_or_default(),
     };
 
-    ConverseRequest {
+    Ok(ConverseRequest {
         messages,
         system,
         inference_config: if inference.is_empty() {
@@ -766,7 +774,7 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
             Some(inference)
         },
         tool_config: translate_tool_config(req),
-    }
+    })
 }
 
 /// What a tool result with no text says, Converse refusing blank text blocks.
@@ -840,15 +848,6 @@ fn converse_image_block(image: &ImageUrl) -> Option<serde_json::Value> {
     Some(json!({
         "image": { "format": format, "source": { "bytes": data.base64_data } }
     }))
-}
-
-/// OpenAI tool-call `arguments` is a JSON *string*; Converse `input` is the
-/// object itself. Unparseable arguments degrade to an empty object.
-fn parse_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
-    arguments
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}))
 }
 
 /// OpenAI `tools` + `tool_choice` -> Converse `toolConfig`, or `None` if the
@@ -1224,7 +1223,7 @@ mod tests {
         req.max_tokens = Some(256);
         req.stop = Some(json!(["STOP"]));
 
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         // Model id is NOT in the body.
         assert!(out.get("model").is_none());
         assert_eq!(
@@ -1247,7 +1246,7 @@ mod tests {
             msg("user", "hi"),
             msg("system", "two"),
         ]);
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         assert_eq!(out["system"], json!([{ "text": "one" }, { "text": "two" }]));
         assert_eq!(
             out["messages"],
@@ -1258,7 +1257,7 @@ mod tests {
     #[test]
     fn plain_request_omits_inference_and_tool_config() {
         let req = request(vec![msg("user", "hi")]);
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         assert!(out.get("inferenceConfig").is_none());
         assert!(out.get("toolConfig").is_none());
         assert!(out.get("system").is_none());
@@ -1328,7 +1327,7 @@ mod tests {
         req.extra.insert("logprobs".to_owned(), json!(true));
         req.extra
             .insert("parallel_tool_calls".to_owned(), json!(false));
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         for field in UNSUPPORTED_CHAT_FIELDS {
             assert!(out.get(*field).is_none(), "{field} must not reach the wire");
         }
@@ -1378,7 +1377,7 @@ mod tests {
         ]);
         req.extra = extra;
 
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         assert_eq!(
             out["messages"][1]["content"][0]["toolUse"],
             json!({ "toolUseId": "call_1", "name": "get_weather", "input": { "city": "Paris" } })
@@ -1428,7 +1427,7 @@ mod tests {
             // Converse user message (tool results first, then the text).
             msg("user", "and now summarise"),
         ]);
-        let out = translate_request(&req);
+        let out = translate_request(&req, "p").unwrap();
         let roles: Vec<&str> = out.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant", "user"]);
         let last = &out.messages[2].content;
@@ -1449,7 +1448,7 @@ mod tests {
             msg("assistant", "two"),
             msg("user", "third"),
         ]);
-        let out = translate_request(&req);
+        let out = translate_request(&req, "p").unwrap();
         let roles: Vec<&str> = out.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user", "assistant", "user"]);
         assert_eq!(
@@ -1486,7 +1485,7 @@ mod tests {
             name: None,
             extra: serde_json::Map::new(),
         }]);
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         let blocks = &out["messages"][0]["content"];
         assert_eq!(blocks[0], json!({ "text": "describe" }));
         assert_eq!(
@@ -1760,7 +1759,7 @@ mod tests {
     fn bedrock_maps_max_completion_tokens() {
         let mut req = request(vec![msg("user", "hi")]);
         req.extra.insert("max_completion_tokens".into(), json!(500));
-        let out = serde_json::to_value(translate_request(&req)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p").unwrap()).unwrap();
         assert_eq!(out["inferenceConfig"]["maxTokens"], 500);
     }
 
