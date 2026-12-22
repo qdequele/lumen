@@ -407,11 +407,14 @@ impl<'a> Converter<'a, '_> {
     }
 }
 
-/// Whether converting the keyword copies a list or an object as it is.
+/// Whether converting the keyword copies, as it is, a value a reference can
+/// point into. A list of plain values (`required`, `enum`) holds none.
 fn copied_whole(key: &str, value: &Value) -> bool {
     match value {
         Value::Object(_) => key == "type" || KEPT.contains(&key),
-        Value::Array(_) => KEPT.contains(&key),
+        Value::Array(items) => {
+            KEPT.contains(&key) && items.iter().any(|v| v.is_object() || v.is_array())
+        }
         _ => false,
     }
 }
@@ -885,6 +888,29 @@ mod tests {
                 let small = nested(key, in_list, &json!("x"));
                 assert!(gemini_schema(&small, "google", &mut SchemaBudget::default()).is_ok());
             }
+        }
+    }
+
+    #[test]
+    fn definitions_used_once_with_required_names_are_accepted() {
+        // 64 tools of 40 definitions of 8 required fields, about 1 MB.
+        let names: Vec<String> = (0..8).map(|i| format!("field_{i}")).collect();
+        let fields: Map<String, Value> = names
+            .iter()
+            .map(|name| (name.clone(), json!({ "type": "string" })))
+            .collect();
+        let definition = json!({ "type": "object", "properties": fields, "required": names });
+        let defs: Map<String, Value> = (0..40)
+            .map(|i| (format!("D{i}"), definition.clone()))
+            .collect();
+        let props: Map<String, Value> = (0..40)
+            .map(|i| (format!("p{i}"), json!({ "$ref": format!("#/$defs/D{i}") })))
+            .collect();
+        let tool = json!({ "type": "object", "$defs": defs, "properties": props });
+        let mut budget = SchemaBudget::default();
+        let tools = vec![tool; 64];
+        for tool in &tools {
+            assert!(gemini_schema(tool, "google", &mut budget).is_ok());
         }
     }
 

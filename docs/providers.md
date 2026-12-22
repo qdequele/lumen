@@ -1502,8 +1502,8 @@ no equivalent for is dropped. A request whose schemas, every
 tool and the `response_format` together, grow by more than about 4 MiB once
 their references are inlined is refused (400 `LM-1001`). What the client
 wrote itself does not count, nor does the first use of a definition, except
-for the lists and objects it carries as values (`default`, `example`,
-`required`). Note that `additionalProperties: false` is
+for the objects, and lists of objects or lists, it carries as values
+(`default`, `example`). Note that `additionalProperties: false` is
 therefore **dropped, not enforced**, on Gemini: the model may still emit
 extra keys (each strip is logged at `debug` level, naming JSON Schema keywords only).
 
