@@ -203,7 +203,6 @@ async fn run(
     // or a default, times `n`. Settled to the real count below.
     let pricing = state.pricing();
     let estimated_input = job.estimated_input();
-    let reserved_output = reserved_output_tokens(job.extra(), job.count());
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -211,10 +210,14 @@ async fn run(
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
     // The dearest target the platform's keys may serve (BYOK: `reserve`).
-    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
-        tokens: estimated_input.saturating_add(reserved_output),
-        cost: pricing.token_cost(model, estimated_input, reserved_output)
-            + pricing.image_cost(model, u64::from(job.count())),
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let honoured = chain[i].route.provider.honours_max_output_tokens();
+        let output = reserved_output_tokens(job.extra(), job.count(), honoured);
+        Estimate {
+            tokens: estimated_input.saturating_add(output),
+            cost: pricing.token_cost(model, estimated_input, output)
+                + pricing.image_cost(model, u64::from(job.count())),
+        }
     });
     let mut accounting = Accounting::begin(
         &state,
@@ -306,16 +309,21 @@ async fn run(
     Ok((routing_headers(&executed.model_used, route), Json(response)).into_response())
 }
 
-/// The output tokens to reserve before the call: the request's
-/// `max_output_tokens` per image when it sets one, else
-/// [`DEFAULT_RESERVED_OUTPUT_TOKENS`], times the image count.
-fn reserved_output_tokens(extra: &Map<String, Value>, count: u32) -> u64 {
-    extra
+/// The output tokens to reserve before the call, times the image count: the
+/// request's `max_output_tokens` per image on a provider that stops there
+/// (`honoured`), else at least [`DEFAULT_RESERVED_OUTPUT_TOKENS`]. A cap of 0
+/// is no cap.
+fn reserved_output_tokens(extra: &Map<String, Value>, count: u32, honoured: bool) -> u64 {
+    let cap = extra
         .get("max_output_tokens")
         .and_then(Value::as_u64)
-        .filter(|v| u32::try_from(*v).is_ok())
-        .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
-        .saturating_mul(u64::from(count))
+        .filter(|v| *v > 0 && u32::try_from(*v).is_ok());
+    let per_image = match cap {
+        Some(cap) if honoured => cap,
+        Some(cap) => cap.max(DEFAULT_RESERVED_OUTPUT_TOKENS),
+        None => DEFAULT_RESERVED_OUTPUT_TOKENS,
+    };
+    per_image.saturating_mul(u64::from(count))
 }
 
 /// ADR 003: upstream-reported usage wins; a count the upstream left at zero
@@ -413,19 +421,30 @@ mod tests {
     fn the_reservation_covers_every_image() {
         let reserved = |json: &str| {
             let r = serde_json::from_str::<ImageRequest>(json).unwrap();
-            reserved_output_tokens(&r.extra, r.count())
+            let of = |honoured| reserved_output_tokens(&r.extra, r.count(), honoured);
+            (of(true), of(false))
         };
+        let default = DEFAULT_RESERVED_OUTPUT_TOKENS;
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p"}"#),
-            DEFAULT_RESERVED_OUTPUT_TOKENS
+            (default, default)
         );
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p","n":4}"#),
-            4 * DEFAULT_RESERVED_OUTPUT_TOKENS
+            (4 * default, 4 * default)
+        );
+        assert_eq!(
+            reserved(r#"{"model":"m","prompt":"p","max_output_tokens":0}"#),
+            (default, default)
+        );
+        assert_eq!(
+            reserved(r#"{"model":"m","prompt":"p","max_output_tokens":20000}"#),
+            (20_000, 20_000)
         );
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p","n":2,"max_output_tokens":1000}"#),
-            2000
+            (2000, 2 * default),
+            "a small cap counts only where the upstream stops at it"
         );
     }
 

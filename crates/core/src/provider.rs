@@ -218,6 +218,14 @@ pub trait ImageProvider: Send + Sync {
         })
     }
 
+    /// Whether the upstream is known to stop at the client's
+    /// `max_output_tokens`. Admission then reserves that value; otherwise a
+    /// value below the default allowance is not relied on. `false` unless the
+    /// vendor documents the field.
+    fn honours_max_output_tokens(&self) -> bool {
+        false
+    }
+
     /// The configured provider name, for errors.
     fn image_provider_name(&self) -> &str;
 }

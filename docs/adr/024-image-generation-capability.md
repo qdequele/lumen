@@ -76,3 +76,11 @@ on the same model**. Fallback targets still run.
   name in the same model entry.
 - Returning the SVG as a raw string in a new `svg` field: every OpenAI SDK
   client would need special handling for one vendor.
+
+## Amendment 2026-12-22 - `max_output_tokens` in the reservation
+
+D6 reserved the request's `max_output_tokens` whatever the provider did with
+it, and most ignore it or never receive it. The provider now says whether its
+upstream stops there (`ImageProvider::honours_max_output_tokens`, QuiverAI
+only). Elsewhere a value under the 8192 default does not lower the
+reservation; a larger one still raises it. 0 is no cap.

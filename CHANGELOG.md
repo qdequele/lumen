@@ -72,6 +72,9 @@ All notable changes to LUMEN are documented here. The format is based on
   refused: name the `pages`, or lower the setting ([OCR](docs/ocr.md)).
 - `/v1/ocr` refuses an inline `image_url` that does not hold an image with
   `400 LM-1001` for every provider, not only for chat-backed models.
+- An image request reserves at least 8192 output tokens per image, unless its
+  `max_output_tokens` is lower and the provider is known to stop there
+  (QuiverAI).
 
 ### Fixed
 

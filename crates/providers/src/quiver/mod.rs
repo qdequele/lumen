@@ -249,6 +249,10 @@ impl ImageProvider for QuiverProvider {
         self.send("svgs/generations", &body, &cancel).await
     }
 
+    fn honours_max_output_tokens(&self) -> bool {
+        true
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }
