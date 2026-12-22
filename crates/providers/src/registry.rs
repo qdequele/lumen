@@ -501,16 +501,23 @@ struct BuiltProviders {
     ocr: Option<Arc<dyn OcrProvider>>,
 }
 
+/// The HTTP client every provider without its own connect timeout shares.
+struct SharedHttp {
+    client: reqwest::Client,
+    /// The connect timeout `client` was built with, `None` when the caller
+    /// built it.
+    connect: Option<Duration>,
+    /// Overall-timeout backstop, also given to any dedicated per-provider
+    /// client (built when a spec overrides its connect timeout), so an
+    /// overriding provider only changes its connect timeout, nothing else.
+    overall_backstop: Duration,
+}
+
 /// The process-wide provider registry.
 pub struct Registry {
     inner: ArcSwap<Inner>,
-    /// Shared HTTP client, retained for hot-reload rebuilds (M7).
-    client: reqwest::Client,
-    /// Overall-timeout backstop applied to any dedicated per-provider client
-    /// (built when a spec overrides its connect timeout). Kept identical to the
-    /// shared client's backstop so an overriding provider only changes its
-    /// connect timeout, nothing else. Retained for hot-reload rebuilds.
-    overall_backstop: Duration,
+    /// The shared HTTP client, retained for hot-reload rebuilds (M7).
+    http: ArcSwap<SharedHttp>,
     /// Bumped on every successful [`reload`](Self::reload), so a cache of
     /// [`rekeyed`](Self::rekeyed) instances can tell it is stale.
     generation: AtomicU64,
@@ -529,11 +536,42 @@ impl Registry {
         client: reqwest::Client,
         overall_backstop: Duration,
     ) -> Result<Self, RegistryError> {
-        let inner = build_inner(&specs, &client, overall_backstop)?;
+        Self::build_shared(
+            &specs,
+            SharedHttp {
+                client,
+                connect: None,
+                overall_backstop,
+            },
+        )
+    }
+
+    /// [`build`](Self::build), with the shared client built here from its two
+    /// timeouts, so that [`reload_with_timeouts`](Self::reload_with_timeouts)
+    /// knows when they change.
+    ///
+    /// # Errors
+    /// The specs do not describe a routing table that can be built.
+    pub fn build_with_timeouts(
+        specs: &[ProviderSpec],
+        connect: Duration,
+        overall_backstop: Duration,
+    ) -> Result<Self, RegistryError> {
+        Self::build_shared(
+            specs,
+            SharedHttp {
+                client: crate::http::build_client_with(connect, overall_backstop),
+                connect: Some(connect),
+                overall_backstop,
+            },
+        )
+    }
+
+    fn build_shared(specs: &[ProviderSpec], http: SharedHttp) -> Result<Self, RegistryError> {
+        let inner = build_inner(specs, &http.client, http.overall_backstop)?;
         Ok(Self {
             inner: ArcSwap::from_pointee(inner),
-            client,
-            overall_backstop,
+            http: ArcSwap::from_pointee(http),
             generation: AtomicU64::new(0),
         })
     }
@@ -543,7 +581,36 @@ impl Registry {
     /// newly added/removed) `connect_timeout_ms` override takes effect on reload.
     #[allow(clippy::needless_pass_by_value)]
     pub fn reload(&self, specs: Vec<ProviderSpec>) -> Result<(), RegistryError> {
-        let inner = build_inner(&specs, &self.client, self.overall_backstop)?;
+        let http = self.http.load_full();
+        self.swap(&specs, http)
+    }
+
+    /// [`reload`](Self::reload) under these timeouts. The shared client, and
+    /// its warm connections, are kept unless one of them changed.
+    ///
+    /// # Errors
+    /// The specs do not describe a routing table that can be built; the
+    /// running table and client are kept.
+    pub fn reload_with_timeouts(
+        &self,
+        specs: &[ProviderSpec],
+        connect: Duration,
+        overall_backstop: Duration,
+    ) -> Result<(), RegistryError> {
+        let mut http = self.http.load_full();
+        if http.connect != Some(connect) || http.overall_backstop != overall_backstop {
+            http = Arc::new(SharedHttp {
+                client: crate::http::build_client_with(connect, overall_backstop),
+                connect: Some(connect),
+                overall_backstop,
+            });
+        }
+        self.swap(specs, http)
+    }
+
+    fn swap(&self, specs: &[ProviderSpec], http: Arc<SharedHttp>) -> Result<(), RegistryError> {
+        let inner = build_inner(specs, &http.client, http.overall_backstop)?;
+        self.http.store(http);
         self.inner.store(Arc::new(inner));
         self.generation.fetch_add(1, Ordering::SeqCst);
         Ok(())
@@ -588,13 +655,14 @@ impl Registry {
     /// Build the provider named `provider_name` again with `api_key` in place
     /// of its configured key: same kind, base URL, options and HTTP client.
     /// `None` when no provider has that name, when its kind does not take a
-    /// team key ([`ProviderKind::byok_eligible`]), or when the build fails.
+    /// team key ([`ProviderKind::byok_eligible`]), when `api_key` is blank (a
+    /// stored key that could not be decrypted), or when the build fails.
     /// Not cached here: callers cache it against [`generation`](Self::generation).
     #[must_use]
     pub fn rekeyed(&self, provider_name: &str, api_key: &str) -> Option<Arc<ProviderSet>> {
         let inner = self.inner.load();
         let (spec, client) = inner.specs.get(provider_name)?;
-        if !spec.kind.byok_eligible() {
+        if !spec.kind.byok_eligible() || api_key.trim().is_empty() {
             return None;
         }
         let mut spec = spec.clone();

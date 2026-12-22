@@ -56,10 +56,11 @@ EnvironmentFile=/etc/lumen/env
 # SIGTERM, which is the graceful-drain path.
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
-# The gateway drains in-flight requests for up to 30 s on SIGTERM, then
-# runs a final accounting flush with a bounded wait of up to 5 s; give the
-# whole clean path headroom before systemd escalates to SIGKILL.
-TimeoutStopSec=40
+# The gateway drains in-flight requests for up to 30 s on SIGTERM, closes
+# what is still open, then writes its final accounting (up to 8 s more in
+# all); give the whole clean path headroom before systemd escalates to
+# SIGKILL.
+TimeoutStopSec=45
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/lumen
@@ -177,7 +178,13 @@ read error keeps the previous snapshot rather than stripping a working key.
 In-flight requests are unaffected. If the new config is invalid, it is
 **rejected** - the old config keeps serving, and
 `lumen_config_reload_failures_total` increments so the failed reload is
-visible in your dashboards.
+visible in your dashboards. Team and platform provider keys are not part of
+the document, so their changes apply even then.
+
+The file watch follows a config path that is a symlink: swapping a link on the
+way (what a Kubernetes ConfigMap update does) or editing the file it leads to
+both reload. If the file cannot be watched at all, the gateway logs it at boot
+and keeps reloading on `SIGHUP` and on admin writes.
 
 The **boot layer** stays boot-time only and needs a real restart:
 `[server]` (bind address, body limit, stream timeouts), `log_format`,
@@ -227,28 +234,34 @@ What each signal does:
 
 | Signal | Effect |
 |---|---|
-| `SIGTERM` / `SIGINT` | Graceful shutdown: stop accepting, drain in-flight requests (SSE streams included) for up to **30 seconds**, then exit. |
+| `SIGTERM` / `SIGINT` | Graceful shutdown: stop accepting, drain in-flight requests (SSE streams included) for up to **30 seconds**, close the ones still open, write the final accounting, then exit. |
 | `SIGHUP` | Config hot reload (above). **Not** a shutdown. |
 
-The drain window is a built-in constant, not configurable, and a clean
-stop can spend up to 5 more seconds on the final accounting flush below.
-Tune your supervisor against the whole path: systemd `TimeoutStopSec=40`
-(the unit above), Kubernetes `terminationGracePeriodSeconds: 40`. A
+The drain window is a built-in constant, not configurable. A request still
+running when it ends is cut: its connection is closed, its provider call is
+cancelled, and what it used so far is settled and logged with status `499`
+([ADR 030](../adr/030-settling-unfinished-calls.md)). A clean stop can then
+spend up to 8 more seconds settling and writing the final accounting below.
+That is 38 seconds at most, and 45 leaves some headroom.
+Tune your supervisor against the whole path: systemd `TimeoutStopSec=45`
+(the unit above), Kubernetes `terminationGracePeriodSeconds: 45`. A
 supervisor that kills sooner turns graceful restarts into the crash case
-below; if draining ever exceeds 30 s, the gateway logs a warning and exits
-anyway rather than hanging.
+below.
 
 Accounting across a stop, when auth is enabled:
 
 - **Clean shutdown attempts a final accounting flush with a bounded wait.**
-  After the listener drains, the gateway performs a final budget flush and
-  waits up to 5 seconds for the usage-log writer to drain its channel.
+  After the drain, the gateway waits up to 3 seconds for the requests it cut
+  and for background token recounts to settle. It then has 5 seconds, all
+  steps together, for a final budget flush, the last usage-event delivery and
+  the usage-log writer to drain its channel.
   Usage rows still in the channel when the wait expires are lost, as are
   rows from database write failures (both logged as warnings rather than
   blocking exit). In the common case, a clean shutdown loses no accounting.
 - **A crash loses at most `flush_interval_ms`** (default 10 s) of budget
   *accounting* and whatever usage-log rows were still in the bounded
-  channel. Budget enforcement itself lives in memory ahead of the flush, so
+  channel. Only settled spend is written, so the estimates reserved for
+  requests in flight at the crash are never counted as spent. Budget enforcement itself lives in memory ahead of the flush, so
   a running process never allows overruns. After a restart, however,
   budgets reload from the last persisted state: unflushed usage lost in a
   crash can permit spend beyond the intended budget until the gap closes.
@@ -284,7 +297,8 @@ nothing to back up.
 - **Restore needs the matching `LUMEN_MASTER_KEY`.** Stored provider keys
   are encrypted under it; a restored database without the same master key
   serves virtual keys and history fine, but every stored provider key is
-  undecryptable (re-enter them via the admin API). Per
+  undecryptable (re-enter them via the admin API; pool keys are listed as
+  `failing`, and a platform pool with no other key answers `LM-5002`). Per
   [SECURITY.md](https://github.com/qdequele/lumen/blob/main/SECURITY.md),
   the key and the database are a pair: back up and protect them together,
   but never in the same place.

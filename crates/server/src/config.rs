@@ -19,8 +19,9 @@ use lumen_providers::ocr_chat::{ChatOcrConfig, DEFAULT_OCR_MAX_TOKENS, MAX_OCR_M
 use lumen_providers::{ModelSpec, ProviderKind, ProviderSpec};
 use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// Top-level gateway configuration.
 ///
@@ -598,6 +599,11 @@ pub struct ServerConfig {
     /// provider's own batch size. Defaults to 2048 (OpenAI's limit).
     #[serde(default = "default_max_embedding_inputs")]
     pub max_embedding_inputs: usize,
+    /// Pages reserved against a budget for a remote `/v1/ocr` document whose
+    /// request names no `pages`: its length is unknown until it is processed.
+    /// Defaults to 50.
+    #[serde(default = "default_ocr_remote_document_pages")]
+    pub ocr_remote_document_pages: u32,
     /// How long to wait for the upstream's first sign of life before failing
     /// with LM-3011 (504), in milliseconds. Streaming: time to the first SSE
     /// frame; non-streaming: the whole upstream call. Defaults to 30 000.
@@ -607,6 +613,11 @@ pub struct ServerConfig {
     /// streams (keep-alive for proxies), in milliseconds. Defaults to 15 000.
     #[serde(default = "default_sse_heartbeat_ms")]
     pub sse_heartbeat_ms: u64,
+    /// How long a chat stream that has started may go without a byte from the
+    /// upstream before the gateway ends it with an LM-3005 error frame.
+    /// Defaults to 300 000 (five minutes).
+    #[serde(default = "default_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
 }
 
 /// Guarded server-side image fetching for multimodal embeddings (M9).
@@ -851,6 +862,17 @@ pub struct ModelConfig {
     /// Price per **million output tokens**, USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_1m_output: Option<f64>,
+    /// Price per **million output tokens of a `/v1/decisions` call**, USD.
+    /// Unset: decision output is free, whatever `cost_per_1m_output` says,
+    /// because decision models bill their input only. Set apart from the
+    /// output price so one model can serve both chat and decisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_1m_decision_output: Option<f64>,
+    /// Price per **million image input tokens** of an image call (the input
+    /// images of an edit), USD, for vendors that price them apart from text.
+    /// Unset: the input price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_per_1m_image_input: Option<f64>,
     /// Price per **thousand rerank searches**, USD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_1k_searches: Option<f64>,
@@ -858,6 +880,13 @@ pub struct ModelConfig {
     /// image generation per image and not per token. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_image: Option<f64>,
+    /// Price per generated image by requested size (`"4K"`, `"1024x1536"`),
+    /// USD, for vendors whose price follows the resolution. Needs
+    /// `cost_per_image`, the price of a request that names no size. Once
+    /// set, a size it does not price is refused (`LM-1001`) before any
+    /// upstream call. Sizes are compared without regard to case.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cost_per_image_by_size: BTreeMap<String, f64>,
     /// Price per **minute of audio**, USD (ADR 026), for speech-to-text
     /// vendors that bill by duration. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -932,8 +961,11 @@ impl ModelConfig {
             cost_per_1m_cached_input: None,
             cost_per_1m_cache_write: None,
             cost_per_1m_output: None,
+            cost_per_1m_decision_output: None,
+            cost_per_1m_image_input: None,
             cost_per_1k_searches: None,
             cost_per_image: None,
+            cost_per_image_by_size: BTreeMap::new(),
             cost_per_minute: None,
             cost_per_page: None,
             image_max_side: None,
@@ -946,6 +978,33 @@ impl ModelConfig {
             disabled: false,
         }
     }
+}
+
+/// What is wrong with a model's `cost_per_image_by_size`, if anything.
+fn image_size_price_problem(model: &ModelConfig) -> Option<String> {
+    let prices = &model.cost_per_image_by_size;
+    if prices.is_empty() {
+        return None;
+    }
+    if model.cost_per_image.is_none() {
+        return Some(
+            "cost_per_image_by_size needs cost_per_image, the price of a request that \
+             names no size"
+                .to_owned(),
+        );
+    }
+    let mut seen = HashSet::new();
+    for (size, price) in prices {
+        if size.trim().is_empty() || !seen.insert(size.trim().to_ascii_lowercase()) {
+            return Some("cost_per_image_by_size has a blank or repeated size".to_owned());
+        }
+        if !price.is_finite() || *price < 0.0 {
+            return Some(format!(
+                "cost_per_image_by_size '{size}' must be a finite, non-negative number"
+            ));
+        }
+    }
+    None
 }
 
 /// The legacy `[providers.models.rerank]` converter block. Removed by ADR
@@ -1284,6 +1343,11 @@ pub const DEFAULT_MAX_EMBEDDING_INPUTS: usize = 2048;
 const fn default_max_embedding_inputs() -> usize {
     DEFAULT_MAX_EMBEDDING_INPUTS
 }
+/// Default of `server.ocr_remote_document_pages`.
+pub const DEFAULT_OCR_REMOTE_DOCUMENT_PAGES: u32 = 50;
+const fn default_ocr_remote_document_pages() -> u32 {
+    DEFAULT_OCR_REMOTE_DOCUMENT_PAGES
+}
 const fn default_body_limit() -> usize {
     10 * 1024 * 1024
 }
@@ -1313,6 +1377,9 @@ fn default_image_schemes() -> Vec<String> {
 }
 const fn default_first_token_timeout_ms() -> u64 {
     30_000
+}
+const fn default_stream_idle_timeout_ms() -> u64 {
+    300_000
 }
 const fn default_sse_heartbeat_ms() -> u64 {
     15_000
@@ -1356,6 +1423,12 @@ const fn default_circuit_cooldown_ms() -> u64 {
 const fn default_connect_timeout_ms() -> u64 {
     5_000
 }
+/// The provider key held by the environment variable `var`. A blank value
+/// counts as unset, so a key stored in the database still applies.
+pub(crate) fn provider_key_from_env(var: &str) -> Option<String> {
+    std::env::var(var).ok().filter(|key| !key.trim().is_empty())
+}
+
 const fn default_total_timeout_ms() -> u64 {
     600_000
 }
@@ -1370,8 +1443,10 @@ impl Default for ServerConfig {
             port: default_port(),
             body_limit: default_body_limit(),
             max_embedding_inputs: default_max_embedding_inputs(),
+            ocr_remote_document_pages: default_ocr_remote_document_pages(),
             first_token_timeout_ms: default_first_token_timeout_ms(),
             sse_heartbeat_ms: default_sse_heartbeat_ms(),
+            stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
         }
     }
 }
@@ -2151,11 +2226,19 @@ impl Config {
         if self.server.max_embedding_inputs == 0 {
             return Err(err("server.max_embedding_inputs must not be 0".to_owned()));
         }
+        if self.server.ocr_remote_document_pages == 0 {
+            return Err(err(
+                "server.ocr_remote_document_pages must not be 0".to_owned()
+            ));
+        }
         if self.server.first_token_timeout_ms == 0 {
             return Err(err("server.first_token_timeout_ms must not be 0".to_owned()));
         }
         if self.server.sse_heartbeat_ms == 0 {
             return Err(err("server.sse_heartbeat_ms must not be 0".to_owned()));
+        }
+        if self.server.stream_idle_timeout_ms == 0 {
+            return Err(err("server.stream_idle_timeout_ms must not be 0".to_owned()));
         }
 
         if self.auth.enabled {
@@ -2240,6 +2323,11 @@ impl Config {
                     ("cost_per_1m_cached_input", model.cost_per_1m_cached_input),
                     ("cost_per_1m_cache_write", model.cost_per_1m_cache_write),
                     ("cost_per_1m_output", model.cost_per_1m_output),
+                    (
+                        "cost_per_1m_decision_output",
+                        model.cost_per_1m_decision_output,
+                    ),
+                    ("cost_per_1m_image_input", model.cost_per_1m_image_input),
                     ("cost_per_1k_searches", model.cost_per_1k_searches),
                     ("cost_per_image", model.cost_per_image),
                     ("cost_per_minute", model.cost_per_minute),
@@ -2251,6 +2339,9 @@ impl Config {
                             model.id
                         )));
                     }
+                }
+                if let Some(problem) = image_size_price_problem(model) {
+                    return Err(err(format!("model '{}': {problem}", model.id)));
                 }
                 validate_ocr_fields(provider, model, &err)?;
                 validate_image_max_side(model, &err)?;
@@ -2448,6 +2539,23 @@ impl Config {
         map
     }
 
+    /// The connect timeout and the overall cap of the shared provider HTTP
+    /// client. The cap is a backstop behind the executor's total timeout, so
+    /// it sits 30 s above the longest total any provider may use, the global
+    /// one or its own override.
+    #[must_use]
+    pub fn http_timeouts(&self) -> (Duration, Duration) {
+        let longest = self
+            .providers
+            .iter()
+            .filter_map(|p| p.total_timeout_ms)
+            .fold(self.resilience.total_timeout_ms, u64::max);
+        (
+            Duration::from_millis(self.resilience.connect_timeout_ms),
+            Duration::from_millis(longest.saturating_add(30_000)),
+        )
+    }
+
     /// Build the provider specs used to construct the registry, resolving each
     /// `api_key_env` to its value from the environment.
     ///
@@ -2464,7 +2572,7 @@ impl Config {
                 api_key: p
                     .api_key_env
                     .as_ref()
-                    .and_then(|var| std::env::var(var).ok()),
+                    .and_then(|var| provider_key_from_env(var)),
                 base_url: p.base_url.clone(),
                 api_version: p.api_version.clone(),
                 decisions_path: p.decisions_path.clone(),
@@ -2612,6 +2720,40 @@ mod tests {
     fn load_str(s: &str) -> Result<Config, ConfigError> {
         let figment = Figment::new().merge(Toml::string(s));
         Config::from_figment_with_env(&figment, "test.toml", |_| None)
+    }
+
+    #[test]
+    fn image_size_prices_parse_and_need_a_base_price() {
+        let image = |prices: &str| {
+            load_str(&format!(
+                r#"
+                [[providers]]
+                name = "google"
+                kind = "google"
+                [[providers.models]]
+                id = "google/image"
+                capabilities = ["image_generation"]
+                {prices}
+                "#
+            ))
+        };
+        let cfg = image(
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = 0.24 }\n\
+             cost_per_1m_image_input = 8.0",
+        )
+        .expect("valid config");
+        let model = &cfg.providers[0].models[0];
+        assert_eq!(model.cost_per_image_by_size.get("4K"), Some(&0.24));
+        assert_eq!(model.cost_per_1m_image_input, Some(8.0));
+        for bad in [
+            "cost_per_image_by_size = { \"4K\" = 0.24 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = -1.0 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"4K\" = 1.0, \"4k\" = 2.0 }",
+            "cost_per_image = 0.1\ncost_per_image_by_size = { \"\" = 1.0 }",
+        ] {
+            let err = image(bad).unwrap_err().to_string();
+            assert!(err.contains("cost_per_image_by_size"), "{bad}: {err}");
+        }
     }
 
     #[test]
@@ -4264,6 +4406,48 @@ mod tests {
             load_str("[tokenizer]\nmode = \"exact\"\n").unwrap_err(),
             ConfigError::Parse { .. }
         ));
+    }
+
+    #[test]
+    fn the_http_cap_follows_the_longest_total_timeout() {
+        let base = "[resilience]\nconnect_timeout_ms = 700\ntotal_timeout_ms = 60000\n";
+        let config = load_str(base).unwrap();
+        let connect = Duration::from_millis(700);
+        assert_eq!(config.http_timeouts(), (connect, Duration::from_secs(90)));
+        // One provider allowed more time than the others lifts the cap.
+        let config = load_str(&format!(
+            "{base}[[providers]]\nname = \"slow\"\nkind = \"openai\"\ntotal_timeout_ms = 1800000\n"
+        ))
+        .unwrap();
+        assert_eq!(config.http_timeouts(), (connect, Duration::from_secs(1830)));
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_blank_key_variable_counts_as_unset() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("TEST_BLANK_PROVIDER_KEY", "  ");
+            jail.set_env("TEST_SET_PROVIDER_KEY", "sk-set");
+            let keys: Vec<Option<String>> = load_str(
+                r#"
+                [[providers]]
+                name = "blank"
+                kind = "openai"
+                api_key_env = "TEST_BLANK_PROVIDER_KEY"
+                [[providers]]
+                name = "set"
+                kind = "openai"
+                api_key_env = "TEST_SET_PROVIDER_KEY"
+                "#,
+            )
+            .unwrap()
+            .provider_specs()
+            .into_iter()
+            .map(|spec| spec.api_key)
+            .collect();
+            assert_eq!(keys, [None, Some("sk-set".to_owned())]);
+            Ok(())
+        });
     }
 
     #[test]

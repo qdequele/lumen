@@ -230,8 +230,7 @@ async fn spawn_admin_with_reloader() -> Harness {
         health: Some(Arc::clone(&health)),
         team_pools: None,
     };
-    spawn_config_reloader(Arc::clone(&ctx), targets, Arc::clone(&trigger))
-        .expect("arm the reloader");
+    spawn_config_reloader(Arc::clone(&ctx), targets, Arc::clone(&trigger));
 
     let state = admin_state(registry)
         .await
@@ -2167,3 +2166,47 @@ async fn a_rejected_config_write_never_logs_document_content() {
         "the position is still logged: {logs}"
     );
 }
+
+/// A credential the provider's kind cannot parse is refused before it is
+/// stored: it would fail every reload and the next start.
+#[tokio::test]
+async fn put_provider_key_refuses_a_credential_the_kind_cannot_use() {
+    let h = spawn_admin_with_config(registry(), &format!("{CONFIG_TOML}\n{VERTEX_TOML}")).await;
+    let refused = put_provider_key(&h, "vertex", "/etc/secret-path.json").await;
+    assert_eq!(refused.status(), 400);
+    let body = refused.text().await.expect("body");
+    assert!(body.contains("LM-1001"), "{body}");
+    assert!(!body.contains("secret-path"), "{body}");
+    let listed: Value = h.get("/admin/config").await.json().await.expect("json");
+    assert_eq!(listed["key_sources"]["vertex"], "missing");
+}
+
+/// A document is validated with the stored keys a restart would give it.
+#[tokio::test]
+async fn put_config_refuses_a_kind_that_cannot_use_the_stored_key() {
+    let plain = VERTEX_TOML.replace("vertex_ai", "openai");
+    let h = spawn_admin_with_config(registry(), &format!("{CONFIG_TOML}\n{plain}")).await;
+    let stored = put_provider_key(&h, "vertex", "sk-plain-key").await;
+    assert_eq!(stored.status(), 204);
+    let refused = h
+        .put_config(
+            &format!("{CONFIG_TOML}\n{VERTEX_TOML}"),
+            &h.current_hash().await,
+        )
+        .await;
+    assert_eq!(refused.status(), 400);
+    let body = refused.text().await.expect("body");
+    assert!(body.contains("LM-1001"), "{body}");
+    assert!(!body.contains("sk-plain-key"), "{body}");
+}
+
+const VERTEX_TOML: &str = r#"
+[[providers]]
+name = "vertex"
+kind = "vertex_ai"
+base_url = "https://europe-west1-aiplatform.googleapis.com"
+
+[[providers.models]]
+id = "vertex/m"
+capabilities = ["chat"]
+"#;

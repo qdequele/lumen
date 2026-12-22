@@ -33,13 +33,15 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
 use crate::image_rescale::{self, RescalePlan};
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -116,35 +118,42 @@ async fn run(
     // the page price, the image token estimate and an output allowance (a
     // chat-backed primary's own token cap when it asks for more).
     let pricing = state.pricing();
-    // Capped at what the primary can process and bill in one call (a
-    // Textract target reads one page whatever `pages` asks for).
     let expected_pages = first.route.provider.ocr_input().expected_pages(&req);
     // Rescaling (ADR 031): an image document, when the request asks for it.
     let models = decision.attempts.iter().map(|a| a.model_id.as_str());
     let plan = RescalePlan::new(&state, rescale.as_ref(), models, &req);
     let req = Arc::new(req);
-    let estimated_input = plan.reserve(tokens::estimate_ocr_pages(expected_pages));
-    let reserved_output = tokens::reserve_ocr_output_capped(
-        expected_pages,
-        first
-            .route
-            .chat_ocr
-            .as_deref()
-            .map(|config| config.max_tokens),
-    );
-    // A primary served by the group's own keys (BYOK) reserves no cost.
+    let flat_estimate = tokens::estimate_ocr_pages(expected_pages);
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.page_cost(&primary, expected_pages)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`),
+    // each for the pages it can process and bill in one call (a Textract
+    // target reads one page whatever `pages` asks for).
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let route = &chain[i].route;
+        let input = route.provider.ocr_input();
+        let cap = route.chat_ocr.as_deref().map(|config| config.max_tokens);
+        let tokens = |pages| {
+            (
+                plan.reserve(i, tokens::estimate_ocr_pages(pages)),
+                tokens::reserve_ocr_output_capped(pages, cap),
+            )
+        };
+        // The TPM quota is a rate limit, corrected at settlement: it counts
+        // the pages known of, not the guess made for the budget.
+        let (known_in, known_out) = tokens(input.expected_pages(&req));
+        let pages = input.reserved_pages(&req, u64::from(state.ocr_remote_document_pages));
+        let (tokens_in, tokens_out) = tokens(pages);
+        Estimate {
+            tokens: known_in.saturating_add(known_out),
+            cost: pricing.token_cost(model, tokens_in, tokens_out)
+                + pricing.page_cost(model, pages),
+        }
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -155,10 +164,14 @@ async fn run(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input.saturating_add(reserved_output),
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    // A call that never answers is settled at the pages known of: a customer
+    // does not pay for the length assumed at admission.
+    accounting.expect(flat_estimate, Units::Pages(expected_pages));
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -166,11 +179,17 @@ async fn run(
     let _guard = cancel.clone().drop_guard();
 
     plan.run(0, &req, &cancel).await;
+    plan.expect(&mut accounting, &links, flat_estimate, None);
     let executed =
         lumen_router::executor::execute(&links, &state.resilience.breakers, &exec, &cancel, |i| {
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let (keys, registry, req, plan, cancel) =
                 (&keys, &*state.registry, &req, &plan, &cancel);
             async move {
@@ -192,7 +211,7 @@ async fn run(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     // A chat-backed model's adapter is rebuilt over the
                     // set's chat provider with the route's prompt (D6).
@@ -204,7 +223,6 @@ async fn run(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     // The document services (Azure, Textract, Document AI) name no model:

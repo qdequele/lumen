@@ -4,9 +4,10 @@
 //! multipart upload authenticated with the `xi-api-key` header. It names the
 //! model `model_id` and the language `language_code`, and answers
 //! `{ language_code, language_probability, text, words }`, where `words`
-//! holds the timed words, the spacing between them and tagged audio events.
-//! It reports no usage: the duration is read from the end of the last timed
-//! item, and the gateway estimates the tokens (ADR 003).
+//! holds the timed words, the spacing between them and tagged audio events,
+//! plus the length of the audio in `audio_duration_secs`. It reports no
+//! tokens: the gateway estimates them (ADR 003). An answer without the length
+//! falls back to the end of the last timed item.
 //!
 //! The ElevenLabs options in [`FORWARDED_FIELDS`] are forwarded when the
 //! client sends them; `prompt` and every other field are dropped. In
@@ -96,6 +97,9 @@ struct UpstreamResponse {
     language_code: Option<String>,
     #[serde(default)]
     words: Vec<UpstreamWord>,
+    /// Length of the transcribed audio, silence included.
+    #[serde(default, deserialize_with = "lenient_f64")]
+    audio_duration_secs: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -156,13 +160,17 @@ impl TranscriptionProvider for ElevenLabsProvider {
         let parsed: UpstreamResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("speech-to-text response: {e}")))?;
 
-        let duration = parsed
+        let last_word_end = parsed
             .words
             .iter()
             .filter_map(|w| w.end)
             .fold(None, |max: Option<f64>, end| {
                 Some(max.map_or(end, |m| m.max(end)))
-            })
+            });
+        let duration = parsed
+            .audio_duration_secs
+            .filter(|d| *d > 0.0)
+            .or(last_word_end)
             .filter(|d| *d > 0.0);
         let words: Vec<Value> = parsed
             .words

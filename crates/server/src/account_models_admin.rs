@@ -19,6 +19,7 @@
 use axum::http::StatusCode;
 use axum::Json;
 use lumen_auth::store::AccountModelsCas;
+use lumen_auth::AuthError;
 use lumen_core::GatewayError;
 use lumen_router::virtual_models::{Problem, ProblemKind, RoutingTable, VirtualModelConfig};
 
@@ -65,10 +66,11 @@ async fn require_project_group(state: &AppState, owner: Owner<'_>) -> Result<(),
         .await
         .map_err(|e| internal(&e))?
         .map(|_| ())
-        .ok_or_else(|| {
-            GatewayError::NotFound(format!("no project group for project '{}'", owner.project))
-                .into()
-        })
+        .ok_or_else(|| no_project_group(owner))
+}
+
+fn no_project_group(owner: Owner<'_>) -> ApiError {
+    GatewayError::NotFound(format!("no project group for project '{}'", owner.project)).into()
 }
 
 /// The owner's stored configs and hash (`[]` and the empty hash when it
@@ -327,7 +329,11 @@ async fn save(
             &empty_hash(),
         )
         .await
-        .map_err(|e| internal(&e))?;
+        .map_err(|error| match error {
+            // Its group was deleted while this call was waiting.
+            AuthError::UnknownGroup(_) => no_project_group(owner),
+            other => internal(&other),
+        })?;
     let generation = match outcome {
         AccountModelsCas::Applied { generation } => generation,
         AccountModelsCas::Stale { .. } => return Err(stale()),

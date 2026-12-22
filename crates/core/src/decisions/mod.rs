@@ -339,7 +339,8 @@ pub enum Answer {
     Choice {
         /// The most likely option.
         choice: ChoiceValue,
-        /// `(option, probability)` per request option.
+        /// `(option, probability)` per request option; empty when the upstream
+        /// gave none for the chosen option.
         probabilities: Vec<(ChoiceValue, f64)>,
         /// Upstream confidence, if reported.
         confidence: Option<f64>,

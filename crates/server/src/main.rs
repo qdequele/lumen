@@ -46,6 +46,15 @@ const MASTER_KEY_ENV: &str = "LUMEN_MASTER_KEY";
 /// How long to drain in-flight requests after a shutdown signal.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long shutdown waits for the requests cut at the drain deadline, and for
+/// background token recounts, to settle before the final flush (ADR 030).
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the final accounting write may take, all its steps together. With
+/// the drain, [`lifecycle::CUT_TIMEOUT`] and [`SETTLE_TIMEOUT`] a shutdown
+/// takes at most 38 s, under the 45 s stop timeout the docs advise.
+const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const HELP: &str = "\
 lumen - universal LLM gateway
 
@@ -717,6 +726,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         let guards = lumen_server::StreamGuards {
             first_token_timeout: Duration::from_millis(config.server.first_token_timeout_ms),
             heartbeat_interval: Duration::from_millis(config.server.sse_heartbeat_ms),
+            idle_timeout: Duration::from_millis(config.server.stream_idle_timeout_ms),
         };
         let RegisteredMetrics {
             metrics,
@@ -750,23 +760,22 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
                 (None, None, None, HashMap::new(), None, None)
             };
 
-        let (client, registry) = build_http_stack(&config, provider_specs)?;
+        let (client, registry) = build_http_stack(&config, &provider_specs)?;
 
         // Team key pools (BYOK): loaded once here, then rebuilt by the
-        // reloader after every pool write and config reload. A load failure
-        // boots with empty pools (platform keys only) rather than refusing
-        // to start; the next reload retries.
+        // reloader after every pool write and config reload. A key that
+        // cannot be decrypted keeps its place in its pool and serves nothing;
+        // tables that cannot be read at all refuse the start, because a team
+        // that turned the fallback off must never be served on the platform's
+        // key.
         let team_pools = Arc::new(lumen_server::byok::TeamPools::default());
         let boot_pool_targets = auth_runtime
             .as_ref()
             .and_then(|runtime| runtime.master.as_ref().map(|master| (runtime, master)));
         if let Some((runtime, master)) = boot_pool_targets {
-            if let Err(error) =
-                lumen_server::byok::refresh_pools(&team_pools, &runtime.store, master, &registry)
-                    .await
-            {
-                tracing::warn!(%error, "team key pools could not be loaded at boot");
-            }
+            lumen_server::byok::refresh_pools(&team_pools, &runtime.store, master, &registry)
+                .await
+                .context("failed to load the team and platform provider keys")?;
         }
 
         // Account virtual models (ADR 022): every stored document loaded and
@@ -830,12 +839,16 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             health: Some(Arc::clone(&health)),
             team_pools: auth_runtime.as_ref().map(|_| Arc::clone(&team_pools)),
         };
-        // Cloned before the move into `arm_config_reload`: the admin config
+        // Cloned before the move into the reloader: the admin config
         // routes read and write through the same context the reloader
         // watches, so a `PUT` (file mode) or a granular DB write is exactly
         // what a SIGHUP or file-watch reload would re-read.
         let ctx_for_state = Arc::clone(&ctx);
-        let reload_armed = arm_config_reload(ctx, reload_targets, &reload_trigger);
+        drop(spawn_config_reloader(
+            ctx,
+            reload_targets,
+            Arc::clone(&reload_trigger),
+        ));
 
         let state = AppState::new(metrics, registry, tokens, latency)
             .with_guards(guards)
@@ -844,19 +857,20 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .with_health(health)
             .with_body_limit(config.server.body_limit)
             .with_max_embedding_inputs(config.server.max_embedding_inputs)
+            .with_ocr_remote_document_pages(config.server.ocr_remote_document_pages)
             .with_image_fetch_cell(image_fetch)
             .with_image_rescale_cell(image_rescale)
             .with_token_counter_cell(token_counter)
             .with_config_context(ctx_for_state)
             .with_team_pools(team_pools);
-        // Expose the reload trigger only when the reloader is actually armed.
         let state = attach_optional(
             state,
-            reload_armed.then(|| Arc::clone(&reload_trigger)),
+            Some(reload_trigger),
             auth_runtime.clone(),
             usage_logger,
             webhooks,
         );
+        let open_accounting = state.open_accounting.clone();
         let app = build_app(state);
 
         lifecycle::serve(listener, app, DRAIN_TIMEOUT, lifecycle::shutdown_signal())
@@ -868,6 +882,9 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         // shutdown must never wait on a sick receiver (ADR 011 §2).
         webhook_cancel.cancel();
 
+        // Requests cut at the drain deadline and background recounts settle
+        // first, so the final flush holds all of them.
+        lifecycle::settle_open_accounting(&open_accounting, SETTLE_TIMEOUT).await;
         drain_on_shutdown(
             auth_runtime,
             usage_writer,
@@ -979,84 +996,66 @@ async fn boot_usage_events(
     Ok((sender, handle))
 }
 
-/// Clean-shutdown drain: a final budget flush (so a clean shutdown loses zero
-/// accounting), one bounded delivery of the usage events that flush may have
-/// written, then a bounded wait for the usage writer to flush and exit.
-/// `serve` returning dropped the app (and every `UsageLogger` clone), closing
-/// the channel; the waits are bounded so shutdown never hangs on a sick
-/// database or receiver.
+/// Clean-shutdown drain, once every request is settled: a final budget flush
+/// (so a clean shutdown loses zero accounting), then, side by side, one
+/// delivery of the usage events that flush may have written and the usage
+/// writer's last rows. `serve` returning and the last accounting record
+/// closing dropped every `UsageLogger` clone, which closes the writer's
+/// channel. The steps share one deadline ([`FINAL_WRITE_TIMEOUT`]), so
+/// shutdown never hangs on a sick database or receiver.
 async fn drain_on_shutdown(
     auth_runtime: Option<Arc<AuthRuntime>>,
     usage_writer: Option<tokio::task::JoinHandle<()>>,
     usage_events: Option<UsageEventsHandle>,
     usage_events_cancel: CancellationToken,
 ) {
-    if let Some(runtime) = &auth_runtime {
-        // The flush outcome only matters to the admin pre-change path; at
-        // shutdown there is nothing left to do with a failure.
-        let _ = lumen_server::budget_flush::flush_budgets(runtime).await;
+    let flush = async {
+        if let Some(runtime) = &auth_runtime {
+            // The flush outcome only matters to the admin pre-change path; at
+            // shutdown there is nothing left to do with a failure.
+            let _ = lumen_server::budget_flush::flush_budgets(runtime).await;
+        }
+    };
+    final_write(flush, usage_writer, usage_events, usage_events_cancel).await;
+}
+
+/// The steps of [`drain_on_shutdown`], `flush` being the budget flush.
+async fn final_write(
+    flush: impl std::future::Future<Output = ()>,
+    usage_writer: Option<tokio::task::JoinHandle<()>>,
+    usage_events: Option<UsageEventsHandle>,
+    usage_events_cancel: CancellationToken,
+) {
+    let deadline = tokio::time::Instant::now() + FINAL_WRITE_TIMEOUT;
+    if tokio::time::timeout_at(deadline, flush).await.is_err() {
+        tracing::warn!("the final budget flush did not finish in time; giving up");
     }
-    if let Some((sender, handle)) = usage_events {
+    let deliver = async {
+        let Some((sender, handle)) = usage_events else {
+            return;
+        };
         // The final flush above may have written events: one bounded
         // delivery attempt now, the rest is durable and goes out next boot.
         usage_events_cancel.cancel();
-        let _ = handle.await;
-        if tokio::time::timeout(
-            Duration::from_secs(5),
-            sender.deliver_once(lumen_auth::now_unix_ms()),
-        )
-        .await
-        .is_err()
-        {
+        let delivery = async {
+            let _ = handle.await;
+            sender.deliver_once(lumen_auth::now_unix_ms()).await
+        };
+        if tokio::time::timeout_at(deadline, delivery).await.is_err() {
             tracing::warn!(
-                "usage events: final delivery did not finish within 5s; pending events go out next boot"
+                "usage events: final delivery did not finish in time; pending events go out next boot"
             );
         }
-    }
-    if let Some(writer) = usage_writer {
-        if tokio::time::timeout(Duration::from_secs(5), writer)
-            .await
-            .is_err()
-        {
-            tracing::warn!("usage writer did not drain within 5s; giving up");
+    };
+    let write = async {
+        let Some(writer) = usage_writer else {
+            return;
+        };
+        if tokio::time::timeout_at(deadline, writer).await.is_err() {
+            tracing::warn!("usage writer did not drain in time; giving up");
         }
-    }
-}
-
-/// Arm the config hot reloader (SIGHUP + file watch (file mode only) + admin
-/// trigger). A watcher-setup failure only disables reload - the server still
-/// runs - so it is logged, not fatal. Returns whether the reloader is armed,
-/// so the caller only exposes the admin reload trigger when a reload can
-/// actually happen.
-fn arm_config_reload(
-    ctx: Arc<ConfigContext>,
-    targets: ReloadTargets,
-    trigger: &Arc<tokio::sync::Notify>,
-) -> bool {
-    // Captured before `ctx` moves into `spawn_config_reloader`, so the log
-    // line below can name what actually got armed: the file watcher never
-    // exists in DB mode (`ctx.source.watch_path()` is `None` there), and
-    // claiming otherwise would mislead an operator debugging why an external
-    // edit to the boot file (DB mode has no dynamic file to watch anyway)
-    // never triggered a reload.
-    let watch_armed = ctx.kind == ConfigSourceKind::File;
-    match spawn_config_reloader(ctx, targets, Arc::clone(trigger)) {
-        Ok(_handle) => {
-            if watch_armed {
-                tracing::info!("config hot reload armed (SIGHUP + file watch + admin trigger)");
-            } else {
-                tracing::info!(
-                    "config hot reload armed (SIGHUP + admin trigger; no file watch in \
-                     config_source = \"db\" mode)"
-                );
-            }
-            true
-        }
-        Err(error) => {
-            tracing::warn!(%error, "config hot reload unavailable");
-            false
-        }
-    }
+    };
+    tokio::join!(deliver, write);
 }
 
 /// Seed the provider-health registry (every provider `unknown`) and, when
@@ -1096,8 +1095,8 @@ fn boot_health(
 ///
 /// The shared provider client sets the default (process-wide) connect
 /// timeout and an overall cap that backstops the executor's total timeout
-/// (M6 §6.4), and never follows redirects (a 3xx would forward custom
-/// provider auth headers to another host). A provider that sets
+/// (M6 §6.4; see [`Config::http_timeouts`]), and never follows redirects (a
+/// 3xx would forward custom provider auth headers to another host). A provider that sets
 /// `connect_timeout_ms` gets its own client with the same overall backstop
 /// (ADR 005, 2026-07-15 amendment). The returned client has the same
 /// timeouts but keeps reqwest's default redirect policy: the health probe
@@ -1105,14 +1104,11 @@ fn boot_health(
 /// redirecting liveness endpoint or webhook receiver must keep working.
 fn build_http_stack(
     config: &Config,
-    provider_specs: Vec<lumen_providers::ProviderSpec>,
+    provider_specs: &[lumen_providers::ProviderSpec],
 ) -> anyhow::Result<(reqwest::Client, Arc<lumen_providers::Registry>)> {
-    let overall_backstop =
-        Duration::from_millis(config.resilience.total_timeout_ms.saturating_add(30_000));
-    let connect = Duration::from_millis(config.resilience.connect_timeout_ms);
-    let provider_client = lumen_providers::http::build_client_with(connect, overall_backstop);
+    let (connect, overall_backstop) = config.http_timeouts();
     let registry = Arc::new(
-        lumen_providers::Registry::build(provider_specs, provider_client, overall_backstop)
+        lumen_providers::Registry::build_with_timeouts(provider_specs, connect, overall_backstop)
             .context("failed to build provider registry")?,
     );
     let credential_free =
@@ -1217,11 +1213,11 @@ async fn boot_webhooks(
                 .live_settings()
                 .unwrap_or_else(|| unreachable!("an applied source always has live settings"));
             let events: Vec<&str> = settings.events.iter().map(|e| e.as_str()).collect();
-            // The URL is operator-configured and secret-free; the signing
-            // secret and even its resolved value never appear here.
+            // Only where the events go: the rest of the URL may identify or
+            // authenticate the receiver. The signing secret never appears.
             tracing::info!(
                 ?source,
-                url = %settings.url,
+                receiver = %lumen_server::webhooks::receiver_origin(&settings.url),
                 ?events,
                 thresholds = ?settings.thresholds,
                 signed = controller.is_signed(),
@@ -1648,6 +1644,45 @@ async fn migrate_db_config(
 mod tests {
     use super::*;
 
+    /// docs/operations/deployment.md states these times, and tells the
+    /// operator to set the supervisor's stop timeout to 45 s.
+    #[test]
+    fn a_shutdown_leaves_headroom_under_the_documented_stop_timeout() {
+        let after_drain = lifecycle::CUT_TIMEOUT + SETTLE_TIMEOUT + FINAL_WRITE_TIMEOUT;
+        assert_eq!(after_drain, Duration::from_secs(8));
+        assert!(DRAIN_TIMEOUT + after_drain <= Duration::from_secs(40));
+    }
+
+    /// Every step of the final write is stuck: together they still take one
+    /// `FINAL_WRITE_TIMEOUT`.
+    #[tokio::test]
+    async fn the_final_accounting_write_has_one_deadline_for_all_its_steps() {
+        let metrics = lumen_telemetry::Metrics::new();
+        let sender = lumen_server::usage_events::UsageEventsSender::new(
+            lumen_auth::store::KeyStore::in_memory().await.unwrap(),
+            reqwest::Client::new(),
+            "http://127.0.0.1:1/internal/events".to_owned(),
+            "instance".to_owned(),
+            lumen_server::webhooks::SigningKey::new(b"secret".to_vec()),
+            10,
+            lumen_telemetry::usage_events::UsageEventMetrics::register(&metrics).unwrap(),
+        );
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let slow_flush = tokio::time::sleep(FINAL_WRITE_TIMEOUT * 10);
+        let write = final_write(
+            slow_flush,
+            Some(stuck()),
+            Some((Arc::new(sender), stuck())),
+            CancellationToken::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(60), write)
+            .await
+            .expect("the write is bounded");
+        assert!(start.elapsed() <= FINAL_WRITE_TIMEOUT + Duration::from_millis(100));
+    }
+
     /// The client `build_http_stack` hands to the health probe and the
     /// webhook sender carries no provider credential, so it must keep
     /// following redirects (the registry's provider client never does).
@@ -1672,8 +1707,7 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        let (client, _registry) =
-            build_http_stack(&Config::default(), Vec::new()).expect("stack builds");
+        let (client, _registry) = build_http_stack(&Config::default(), &[]).expect("stack builds");
         let response = client
             .get(format!("{}/health", upstream.uri()))
             .send()

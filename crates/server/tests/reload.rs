@@ -396,8 +396,7 @@ async fn spawn_config_reloader_survives_a_rename_replace_of_a_bare_filename_conf
     let metrics = ReloadMetrics::register(&Metrics::new()).expect("reload metrics");
     let t = reload_targets(Arc::clone(&registry), metrics);
     let trigger = Arc::new(Notify::new());
-    let handle = spawn_config_reloader(ctx(&PathBuf::from("lumen.toml")), t, trigger)
-        .expect("spawn reloader");
+    let handle = spawn_config_reloader(ctx(&PathBuf::from("lumen.toml")), t, trigger);
 
     // Give the watcher a moment to be fully armed before the replace.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -743,8 +742,7 @@ async fn armed_reloader() -> (
     let metrics = Metrics::new();
     let reload_metrics = ReloadMetrics::register(&metrics).expect("reload metrics");
     let targets = reload_targets(Arc::clone(&registry), reload_metrics);
-    let handle = spawn_config_reloader(ctx(&config_path), targets, Arc::new(Notify::new()))
-        .expect("spawn reloader");
+    let handle = spawn_config_reloader(ctx(&config_path), targets, Arc::new(Notify::new()));
     // Let the watcher finish arming before anything touches the file.
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
@@ -845,4 +843,124 @@ async fn a_real_config_change_still_triggers_exactly_one_reload() {
         "the reload count must stay at one, not climb after the change"
     );
     handle.abort();
+}
+
+/// Wait until `ready` holds, or fail with `what` after 10 s.
+async fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !ready() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// A config directory laid out like a Kubernetes `ConfigMap` mount
+/// (`config.toml -> ..data/config.toml`, `..data -> ..v1`): swapping `..data`
+/// reloads, and so does a later edit of the file it now points at.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_symlinked_config_is_followed() {
+    use std::os::unix::fs::symlink;
+    let dir = tempdir();
+    for (version, body) in [("..v1", ONE_MODEL_CHAT), ("..v2", TWO_MODELS_CHAT_EMBED)] {
+        std::fs::create_dir(dir.join(version)).expect("version dir");
+        std::fs::write(dir.join(version).join("config.toml"), body).expect("write config");
+    }
+    symlink("..v1", dir.join("..data")).expect("link data");
+    let config_path = dir.join("config.toml");
+    symlink("..data/config.toml", &config_path).expect("link config");
+    let registry = registry_from_chat_config(&config_path);
+    let metrics = ReloadMetrics::register(&Metrics::new()).expect("reload metrics");
+    let handle = spawn_config_reloader(
+        ctx(&config_path),
+        reload_targets(Arc::clone(&registry), metrics),
+        Arc::new(Notify::new()),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    symlink("..v2", dir.join("..data_tmp")).expect("stage the swap");
+    std::fs::rename(dir.join("..data_tmp"), dir.join("..data")).expect("swap");
+    wait_until("the link swap must reload", || {
+        registry.embedding_route("openai/embed").is_some()
+    })
+    .await;
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    std::fs::write(dir.join("..v2/config.toml"), ONE_MODEL_CHAT).expect("edit the target");
+    wait_until("an edit of the linked file must reload", || {
+        registry.embedding_route("openai/embed").is_none()
+    })
+    .await;
+    handle.abort();
+}
+
+/// A file watch that cannot start leaves the admin trigger and SIGHUP armed.
+#[tokio::test]
+async fn an_unwatchable_config_still_reloads_on_the_admin_trigger() {
+    let dir = tempdir();
+    let boot = dir.join("boot.toml");
+    std::fs::write(&boot, ONE_MODEL_CHAT).expect("write boot config");
+    let registry = registry_from_chat_config(&boot);
+    let late = dir.join("late");
+    let config_path = late.join("config.toml");
+    let trigger = Arc::new(Notify::new());
+    let metrics = ReloadMetrics::register(&Metrics::new()).expect("reload metrics");
+    // The directory to watch does not exist yet, so the watch is refused.
+    let handle = spawn_config_reloader(
+        ctx(&config_path),
+        reload_targets(Arc::clone(&registry), metrics),
+        Arc::clone(&trigger),
+    );
+    std::fs::create_dir(&late).expect("create config dir");
+    std::fs::write(&config_path, TWO_MODELS_CHAT_EMBED).expect("write config");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(registry.embedding_route("openai/embed").is_none());
+
+    trigger.notify_one();
+    wait_until("the trigger must reload", || {
+        registry.embedding_route("openai/embed").is_some()
+    })
+    .await;
+    handle.abort();
+}
+
+/// A total timeout raised in the config is honoured by the next reload: the
+/// HTTP client's own cap follows it.
+#[tokio::test]
+async fn a_raised_total_timeout_applies_on_reload() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v2/rerank"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(1500))
+                .set_body_json(json!({
+                    "results": [{ "index": 0, "relevance_score": 0.9 }],
+                    "meta": { "billed_units": { "search_units": 1 } }
+                })),
+        )
+        .mount(&upstream)
+        .await;
+    let dir = tempdir();
+    let path = write_config(&dir, &upstream.uri());
+    let specs = Config::load(&path).expect("config").provider_specs();
+    // Booted with a 300 ms cap.
+    let registry = Arc::new(
+        Registry::build_with_timeouts(&specs, Duration::from_secs(5), Duration::from_millis(300))
+            .expect("registry"),
+    );
+    let base = common::spawn_state(common::base_state(Arc::clone(&registry)), LIMIT).await;
+    let client = reqwest::Client::new();
+    let refused = client
+        .post(format!("{base}/v1/rerank"))
+        .json(&json!({ "model": "cohere/rr", "query": "q", "documents": ["a"] }))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(refused.status(), 504);
+
+    let metrics = ReloadMetrics::register(&Metrics::new()).expect("reload metrics");
+    let targets = Arc::new(reload_targets(registry, metrics));
+    reload_once(&ctx(&path), &targets).await;
+    send_rerank(&base, &client).await;
 }

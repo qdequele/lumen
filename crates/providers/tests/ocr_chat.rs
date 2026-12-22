@@ -594,10 +594,25 @@ async fn the_clients_detail_is_forwarded() {
 async fn a_document_that_is_not_an_image_is_refused_with_no_upstream_call() {
     let mock = MockServer::start().await;
     mount_chat(&mock, completion(&json!("never"), "stop", None)).await;
-    let pdf = "data:application/pdf;base64,JVBERi0xLjcKSECRETPAYLOAD";
+    let document = |url: &str| {
+        OcrRequest::from_json(json!({
+            "model": "vllm/ocr",
+            "document": { "type": "image_url", "image_url": url }
+        }))
+        .expect("parses")
+    };
+    // Refused with the request, before any provider.
+    let refused = document("data:application/pdf;base64,JVBERi0xLjcKSECRETPAYLOAD")
+        .validate()
+        .expect_err("not an image");
+    assert_eq!(refused.code(), "LM-1001");
+    let message = refused.to_string();
+    assert!(message.contains("application/pdf"), "{message}");
+    assert!(!message.contains("SECRETPAYLOAD"), "{message}");
+    // The adapter refuses a type no chat API can be sent.
     let err = adapter(openai(&mock), ChatOcrConfig::default())
         .ocr(
-            request(&json!({ "type": "image_url", "image_url": pdf })),
+            document("data:image/;base64,SECRETPAYLOAD"),
             CancellationToken::new(),
         )
         .await
@@ -605,7 +620,6 @@ async fn a_document_that_is_not_an_image_is_refused_with_no_upstream_call() {
     match &err {
         ProviderError::UnsupportedInput { provider, reason } => {
             assert_eq!(provider, "vllm");
-            assert!(reason.contains("application/pdf"), "{reason}");
             assert!(!reason.contains("SECRETPAYLOAD"), "{reason}");
         }
         other => panic!("{other:?}"),
@@ -765,4 +779,30 @@ fn the_prompt_never_shows_in_debug() {
     };
     let shown = format!("{config:?}");
     assert!(!shown.contains("SECRET"), "{shown}");
+}
+
+/// ADR 030: a filtered reply was answered and billed, so the usage it carries
+/// is reported although the client gets an error.
+#[tokio::test]
+async fn a_filtered_reply_reports_the_usage_it_carries() {
+    use lumen_core::attempt::{scope, Attempt, Spent, Unfinished};
+    let mock = MockServer::start().await;
+    let usage = json!({ "prompt_tokens": 25_000, "completion_tokens": 3, "total_tokens": 25_003 });
+    mount_chat(&mock, completion(&json!(""), "content_filter", Some(usage))).await;
+    let attempt = std::sync::Arc::new(Attempt::default());
+    let ocr = adapter(openai(&mock), ChatOcrConfig::default());
+    let error = scope(
+        std::sync::Arc::clone(&attempt),
+        ocr.ocr(image(), CancellationToken::new()),
+    )
+    .await
+    .expect_err("filtered");
+    assert_eq!(
+        attempt.unfinished(Some(&error)),
+        Unfinished::Calls(Spent {
+            tokens_in: 25_000,
+            tokens_out: 3,
+            ..Spent::default()
+        })
+    );
 }

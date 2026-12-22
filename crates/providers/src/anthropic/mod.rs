@@ -17,8 +17,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
-    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, ImageUrl,
-    MessageContent, ProviderError, Usage,
+    ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, EmbeddedJson,
+    ImageUrl, MessageContent, ProviderError, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -54,6 +54,7 @@ const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "logit_bias",
     "frequency_penalty",
     "presence_penalty",
+    "reasoning_effort",
 ];
 
 /// An Anthropic chat provider.
@@ -252,20 +253,41 @@ pub(super) fn anthropic_usage(
 }
 
 /// Translate an Anthropic `stop_reason` to an OpenAI `finish_reason`.
-fn map_finish_reason(stop_reason: Option<&str>) -> Option<String> {
-    match stop_reason {
-        Some("end_turn" | "stop_sequence") => Some("stop".to_owned()),
-        Some("max_tokens") => Some("length".to_owned()),
-        Some("tool_use") => Some("tool_calls".to_owned()),
-        Some(other) => Some(other.to_owned()),
-        None => None,
-    }
+///
+/// # Errors
+/// A retryable upstream error for `schema_enforcement_failed`: the answer
+/// does not match the requested schema and must be discarded.
+fn map_finish_reason(
+    provider: &str,
+    stop_reason: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    let Some(reason) = stop_reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        "end_turn" | "stop_sequence" => "stop".to_owned(),
+        "max_tokens" | "model_context_window_exceeded" => "length".to_owned(),
+        "tool_use" => "tool_calls".to_owned(),
+        "refusal" => "content_filter".to_owned(),
+        "schema_enforcement_failed" => {
+            return Err(crate::mapping::failed_generation(provider, reason));
+        }
+        other => crate::mapping::unknown_finish_reason(provider, other),
+    }))
 }
 
 /// Build the Anthropic request body from an OpenAI-shaped [`ChatRequest`].
 /// `stream` is set explicitly by the calling path, never taken from the
 /// client's request (the gateway decides which upstream mode it needs).
-fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
+///
+/// # Errors
+/// [`EmbeddedJson::arguments`]'s, for the arguments of earlier tool calls:
+/// `input` is the object OpenAI's `arguments` holds as a string.
+fn translate_request(
+    req: &ChatRequest,
+    provider: &str,
+    stream: bool,
+) -> Result<AnthropicRequest, ProviderError> {
     // System messages (and OpenAI `developer` ones, which Anthropic has no
     // role for) are hoisted into the top-level `system` field, in order,
     // joined by blank lines; every other message keeps its role. Tool traffic maps to
@@ -274,6 +296,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
     // matching Anthropic's role-alternation expectations).
     let mut system_parts: Vec<String> = Vec::new();
     let mut messages: Vec<AnthropicMessage> = Vec::new();
+    let mut embedded = EmbeddedJson::new(req, provider);
     for m in &req.messages {
         let text = m
             .content
@@ -317,12 +340,14 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
                 }
                 if let Some(calls) = m.extra.get("tool_calls").and_then(|v| v.as_array()) {
                     for call in calls {
-                        blocks.push(json!({
+                        let mut block = json!({
                             "type": "tool_use",
                             "id": call.get("id").cloned().unwrap_or_default(),
                             "name": call.pointer("/function/name").cloned().unwrap_or_default(),
-                            "input": parse_tool_arguments(call.pointer("/function/arguments")),
-                        }));
+                        });
+                        // Moved in: `json!` would copy it.
+                        block["input"] = embedded.arguments(call.pointer("/function/arguments"))?;
+                        blocks.push(block);
                     }
                 }
                 messages.push(AnthropicMessage {
@@ -346,7 +371,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
     let tools = translate_tools(req);
     let tool_choice = request_tool_choice(req, !tools.is_empty());
 
-    AnthropicRequest {
+    Ok(AnthropicRequest {
         model: req.model.clone(),
         max_tokens: req.effective_max_tokens().unwrap_or(DEFAULT_MAX_TOKENS),
         messages,
@@ -355,7 +380,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
         } else {
             Some(system_parts.join("\n\n"))
         },
-        temperature: req.temperature,
+        temperature: effective_temperature(req),
         top_p: effective_top_p(req),
         stop_sequences,
         tools,
@@ -365,7 +390,72 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
             .get("response_format")
             .and_then(translate_response_format),
         stream,
+    })
+}
+
+/// The `temperature` to send: none for a model that takes no sampling
+/// parameter ([`refuses_sampling`]), else at most 1 (OpenAI's range goes to
+/// 2, the Messages API answers 400 above 1).
+fn effective_temperature(req: &ChatRequest) -> Option<f32> {
+    let temperature = req.temperature?;
+    if refuses_sampling(&req.model) {
+        tracing::debug!("anthropic chat: this model takes no `temperature`; dropped");
+        return None;
     }
+    if temperature > 1.0 {
+        tracing::debug!("anthropic chat: `temperature` above 1 sent as 1");
+        return Some(1.0);
+    }
+    Some(temperature)
+}
+
+/// Whether a Claude model refuses sampling parameters: every model from
+/// version 4.7 on answers 400 to a `temperature` or `top_p` other than the
+/// default. The version is read from the id (`claude-<family>-<major>` with
+/// an optional `-<minor>` and date); an id of another shape, such as a proxy's
+/// alias or `claude-3-5-sonnet-20241022`, does not match.
+fn refuses_sampling(model: &str) -> bool {
+    let Some((_, rest)) = model.rsplit_once("claude-") else {
+        return false;
+    };
+    let mut parts = rest.split(['-', '@', ':']);
+    let is_family = parts
+        .next()
+        .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_lowercase()));
+    // Longer numbers are release dates.
+    let mut version = parts.map_while(|p| p.parse::<u32>().ok().filter(|_| p.len() <= 2));
+    let Some(major) = version.next().filter(|_| is_family) else {
+        return false;
+    };
+    (major, version.next().unwrap_or(0)) >= (4, 7)
+}
+
+/// Pre-flight for sampling parameters the model cannot honour, following the
+/// same strict rule as any unsupported field. The lenient drop happens in
+/// [`effective_temperature`] and [`effective_top_p`].
+fn check_sampling(provider: &str, strict: bool, req: &ChatRequest) -> Result<(), ProviderError> {
+    if !strict {
+        return Ok(());
+    }
+    // 1 is the default of both.
+    let set = |value: Option<f32>| value.is_some_and(|v| (v - 1.0).abs() > f32::EPSILON);
+    let refused = refuses_sampling(&req.model);
+    let field = if refused && set(req.temperature) {
+        "temperature"
+    } else if refused && set(req.top_p) {
+        "top_p"
+    } else if req.temperature.is_some_and(|t| t > 1.0) {
+        return Err(ProviderError::UnsupportedInput {
+            provider: provider.to_owned(),
+            reason: "a `temperature` above 1".to_owned(),
+        });
+    } else {
+        return Ok(());
+    };
+    Err(ProviderError::UnsupportedField {
+        provider: provider.to_owned(),
+        field: field.to_owned(),
+    })
 }
 
 /// The `top_p` to send. Current Claude models accept `temperature` or `top_p`
@@ -373,7 +463,14 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
 /// clients send routinely. When both are set `temperature` wins and `top_p`
 /// is dropped (traced), rather than turning a working OpenAI request into an
 /// upstream error.
+///
+/// Dropped too for a model that takes no sampling parameter
+/// ([`refuses_sampling`]).
 fn effective_top_p(req: &ChatRequest) -> Option<f32> {
+    if req.top_p.is_some() && refuses_sampling(&req.model) {
+        tracing::debug!("anthropic chat: this model takes no `top_p`; dropped");
+        return None;
+    }
     if req.temperature.is_some() && req.top_p.is_some() {
         tracing::debug!(
             "anthropic chat: `temperature` and `top_p` are both set; dropping `top_p` \
@@ -382,32 +479,6 @@ fn effective_top_p(req: &ChatRequest) -> Option<f32> {
         return None;
     }
     req.top_p
-}
-
-/// OpenAI `n > 1` (several completions) has no Messages API equivalent: one
-/// message is always returned. Handled like [`UNSUPPORTED_CHAT_FIELDS`]
-/// (`n` is a typed request field, not part of `extra`): rejected in strict
-/// mode (`LM-1001`), dropped with a `debug` trace otherwise. `n` of 1 (or
-/// unset) is the default and always fine.
-///
-/// # Errors
-/// Returns [`ProviderError::UnsupportedField`] in strict mode when `n > 1`.
-fn check_n(provider: &str, strict: bool, n: Option<u32>) -> Result<(), ProviderError> {
-    if n.is_some_and(|n| n > 1) {
-        if strict {
-            return Err(ProviderError::UnsupportedField {
-                provider: provider.to_owned(),
-                field: "n".to_owned(),
-            });
-        }
-        tracing::debug!(
-            provider,
-            n,
-            "anthropic chat: `n` (multiple completions) has no Messages API equivalent; \
-             only one completion will be returned"
-        );
-    }
-    Ok(())
 }
 
 /// Build an Anthropic message `content`: a plain string when there are no
@@ -458,15 +529,6 @@ fn anthropic_image_block(image: &ImageUrl) -> serde_json::Value {
             "source": { "type": "url", "url": image.url },
         })
     }
-}
-
-/// OpenAI tool-call `arguments` is a JSON *string*; Anthropic `input` is the
-/// object itself. Unparseable arguments degrade to an empty object.
-fn parse_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Value {
-    arguments
-        .and_then(|v| v.as_str())
-        .and_then(|s| serde_json::from_str(s).ok())
-        .unwrap_or_else(|| json!({}))
 }
 
 /// The Anthropic `tool_choice` for a request: the translated OpenAI
@@ -680,7 +742,21 @@ fn collect_stop_sequences(stop: &serde_json::Value) -> Vec<String> {
 }
 
 /// Build an OpenAI-shaped [`ChatResponse`] from an Anthropic response.
-fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatResponse {
+///
+/// # Errors
+/// [`map_finish_reason`]'s.
+fn translate_response(
+    resp: AnthropicResponse,
+    requested_model: &str,
+    provider_name: &str,
+) -> Result<ChatResponse, ProviderError> {
+    let usage = anthropic_usage(
+        resp.usage.input_tokens,
+        resp.usage.output_tokens,
+        anthropic_prompt_details(&resp.usage),
+    );
+    let finish_reason = map_finish_reason(provider_name, resp.stop_reason.as_deref())
+        .inspect_err(|_| crate::chat::note_failed_usage(&usage))?;
     let mut content = String::new();
     let mut tool_calls: Vec<serde_json::Value> = Vec::new();
     for block in resp.content {
@@ -719,13 +795,7 @@ fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatRes
         resp.model
     };
 
-    let usage = anthropic_usage(
-        resp.usage.input_tokens,
-        resp.usage.output_tokens,
-        anthropic_prompt_details(&resp.usage),
-    );
-
-    ChatResponse {
+    Ok(ChatResponse {
         id: resp.id,
         object: "chat.completion".to_owned(),
         created: crate::mapping::unix_timestamp(), // Anthropic returns no creation time.
@@ -738,11 +808,11 @@ fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatRes
                 name: None,
                 extra,
             },
-            finish_reason: map_finish_reason(resp.stop_reason.as_deref()),
+            finish_reason,
         }],
         usage: Some(usage),
         extra: serde_json::Map::new(),
-    }
+    })
 }
 
 /// Fuzz-only shims over the private translation functions above.
@@ -762,15 +832,16 @@ pub mod fuzzing {
     /// Translate an arbitrary `ChatRequest` and serialize the result; must
     /// never panic regardless of message shape, tool traffic, or `extra`.
     pub fn fuzz_translate_request(req: &ChatRequest, stream: bool) {
-        let translated = translate_request(req, stream);
-        let _ = serde_json::to_vec(&translated);
+        if let Ok(translated) = translate_request(req, "fuzz", stream) {
+            let _ = serde_json::to_vec(&translated);
+        }
     }
 
     /// Deserialize arbitrary bytes as an Anthropic response and translate
     /// whatever parses; must never panic on malformed or adversarial input.
     pub fn fuzz_translate_response(data: &[u8], requested_model: &str) {
         if let Ok(resp) = serde_json::from_slice::<AnthropicResponse>(data) {
-            let _ = translate_response(resp, requested_model);
+            let _ = translate_response(resp, requested_model, "fuzz");
         }
     }
 }
@@ -783,16 +854,17 @@ impl AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
-        check_n(&self.provider_name, self.strict, req.n)?;
+        check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
-        let body = translate_request(&req, true);
+        let body = translate_request(&req, &self.provider_name, true)?;
         let headers = [
             ("x-api-key", self.api_key.as_deref().unwrap_or("")),
             ("anthropic-version", ANTHROPIC_VERSION),
@@ -821,16 +893,17 @@ impl ChatProvider for AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
-        check_n(&self.provider_name, self.strict, req.n)?;
+        check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
-        let body = translate_request(&req, false);
+        let body = translate_request(&req, &self.provider_name, false)?;
         let headers = [
             ("x-api-key", self.api_key.as_deref().unwrap_or("")),
             ("anthropic-version", ANTHROPIC_VERSION),
@@ -848,7 +921,7 @@ impl ChatProvider for AnthropicProvider {
 
         let parsed: AnthropicResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("anthropic response: {e}")))?;
-        Ok(translate_response(parsed, &req.model))
+        translate_response(parsed, &req.model, &self.provider_name)
     }
 
     async fn chat_stream(
@@ -921,7 +994,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.max_tokens, DEFAULT_MAX_TOKENS);
         assert!(!out.stream);
         assert_eq!(out.system.as_deref(), Some("be brief\n\nalso polite"));
@@ -948,7 +1021,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.system.as_deref(), Some("answer in French"));
         assert_eq!(out.messages.len(), 1);
         assert_eq!(out.messages[0].role, "user");
@@ -973,7 +1046,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(out.system.as_deref(), Some("one\n\ntwo\n\nthree\n\nfour"));
         let roles: Vec<&str> = out.messages.iter().map(|m| m.role.as_str()).collect();
         assert_eq!(roles, ["user"]);
@@ -992,7 +1065,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         assert_eq!(out.object, "chat.completion");
         assert_eq!(
             out.choices[0]
@@ -1030,7 +1103,7 @@ mod tests {
                 cache_read_input_tokens: Some(80),
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let usage = out.usage.unwrap();
         assert_eq!(usage.cached_tokens(), Some(80));
         assert_eq!(usage.cache_write_tokens(), Some(20));
@@ -1061,7 +1134,7 @@ mod tests {
                 cache_read_input_tokens: Some(64),
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let usage = out.usage.unwrap();
         assert_eq!(usage.cached_tokens(), Some(64));
         assert_eq!(usage.cache_write_tokens(), None);
@@ -1089,7 +1162,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         // Sanity-bound against a fixed past instant (2024-01-01 UTC) rather
         // than pinning an exact wall-clock value.
         assert!(out.created > 1_704_067_200);
@@ -1156,7 +1229,7 @@ mod tests {
             extra,
         };
 
-        let out = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let out = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         assert_eq!(
             out,
             json!({
@@ -1218,7 +1291,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         // user text + ONE merged tool-result user message with two blocks.
         assert_eq!(out.messages.len(), 2);
         let blocks = out.messages[1].content.as_array().unwrap();
@@ -1268,7 +1341,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let message = &out.choices[0].message;
         // Pure tool-call message: content is null, tool_calls carry the call.
         assert_eq!(message.content, None);
@@ -1284,12 +1357,20 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping_covers_known_values() {
-        assert_eq!(map_finish_reason(Some("end_turn")).as_deref(), Some("stop"));
-        assert_eq!(
-            map_finish_reason(Some("tool_use")).as_deref(),
-            Some("tool_calls")
-        );
-        assert_eq!(map_finish_reason(None), None);
+        let map = |r| map_finish_reason("anthropic", Some(r));
+        for (reason, expected) in [
+            ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
+            ("tool_use", "tool_calls"),
+            ("max_tokens", "length"),
+            ("model_context_window_exceeded", "length"),
+            ("refusal", "content_filter"),
+            ("pause_turn", "stop"),
+        ] {
+            assert_eq!(map(reason).unwrap().as_deref(), Some(expected), "{reason}");
+        }
+        assert!(map("schema_enforcement_failed").is_err());
+        assert_eq!(map_finish_reason("anthropic", None).unwrap(), None);
     }
 
     #[test]
@@ -1327,7 +1408,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let blocks = &body["messages"][0]["content"];
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["text"], "describe");
@@ -1364,7 +1445,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let block = &body["messages"][0]["content"][0];
         assert_eq!(block["type"], "image");
         assert_eq!(block["source"]["type"], "url");
@@ -1401,7 +1482,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         let block = &body["messages"][0]["content"][0];
         assert_eq!(block["type"], "image");
         assert_eq!(block["source"]["type"], "file");
@@ -1440,7 +1521,7 @@ mod tests {
             stream: false,
             extra,
         };
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(
             out.tool_choice,
             Some(json!({ "type": "auto", "disable_parallel_tool_use": true }))
@@ -1449,7 +1530,7 @@ mod tests {
         // With an explicit tool_choice, the flag merges into it.
         req.extra
             .insert("tool_choice".to_owned(), json!("required"));
-        let out = translate_request(&req, false);
+        let out = translate_request(&req, "p", false).unwrap();
         assert_eq!(
             out.tool_choice,
             Some(json!({ "type": "any", "disable_parallel_tool_use": true }))
@@ -1473,12 +1554,18 @@ mod tests {
             stream: false,
             extra,
         };
-        assert_eq!(translate_request(&req, false).tool_choice, None);
+        assert_eq!(
+            translate_request(&req, "p", false).unwrap().tool_choice,
+            None
+        );
 
         req.extra = serde_json::Map::new();
         req.extra
             .insert("parallel_tool_calls".to_owned(), json!(false));
-        assert_eq!(translate_request(&req, false).tool_choice, None);
+        assert_eq!(
+            translate_request(&req, "p", false).unwrap().tool_choice,
+            None
+        );
     }
 
     /// Issue #72: in strict mode, a field the Messages API cannot honor is an
@@ -1562,7 +1649,7 @@ mod tests {
             stream: false,
             extra,
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         for field in ["response_format", "seed", "logprobs"] {
             assert!(body.get(field).is_none(), "{field} must not reach the wire");
         }
@@ -1715,7 +1802,7 @@ mod tests {
             stream: false,
             extra: serde_json::Map::new(),
         };
-        let body = serde_json::to_value(translate_request(&req, false)).unwrap();
+        let body = serde_json::to_value(translate_request(&req, "p", false).unwrap()).unwrap();
         assert_eq!(body["messages"][0]["content"], "hello");
     }
 
@@ -1733,10 +1820,10 @@ mod tests {
             extra: serde_json::Map::new(),
         };
         req.extra.insert("max_completion_tokens".into(), json!(500));
-        assert_eq!(translate_request(&req, false).max_tokens, 500);
-        assert_eq!(translate_request(&req, true).max_tokens, 500);
+        assert_eq!(translate_request(&req, "p", false).unwrap().max_tokens, 500);
+        assert_eq!(translate_request(&req, "p", true).unwrap().max_tokens, 500);
         // `max_tokens` wins when both are set.
         req.max_tokens = Some(100);
-        assert_eq!(translate_request(&req, false).max_tokens, 100);
+        assert_eq!(translate_request(&req, "p", false).unwrap().max_tokens, 100);
     }
 }

@@ -17,7 +17,10 @@ migration story and what version numbers promise.
 3. **Validate your config against the new binary** before booting it for
    real: `lumen-new --check-config --config /etc/lumen/config.toml`. A
    removed or renamed config key fails here, in the pipeline, instead of
-   at restart time.
+   at restart time. It opens no database, so it does not cover the document
+   stored in [db mode](config-modes.md) nor stored provider keys: there,
+   first start the new binary on a copy of the database and the boot file,
+   on another port.
 
 ## Upgrading to virtual models (config change)
 
@@ -58,7 +61,9 @@ no separate migrate command and nothing to run by hand.
 - **Integrity-checked.** Each applied migration's checksum is verified at
   boot; a mismatch is a hard, named error rather than a silent
   divergence.
-- **Index-only migrations change no rows.** Migration 0020 adds an index on
+- **Index-only migrations change no rows.** Migration 0024 adds a
+  `(group_id, ts)` index on `usage_log`, the largest table: allow for it on a
+  long retention window. Migration 0020 adds an index on
   `virtual_keys.group_id` (account-scoped key listings no longer scan the
   table), and migration 0021 adds `(created_at, id)` indexes on
   `virtual_keys` and `budget_groups` for the paginated listings

@@ -278,6 +278,16 @@ impl WebhookApplyError {
     }
 }
 
+/// Scheme, host and port of a receiver URL: what a log line may say about it.
+/// Its path, query and user info can carry a credential.
+#[must_use]
+pub fn receiver_origin(url: &str) -> String {
+    reqwest::Url::parse(url).map_or_else(
+        |_| "unparseable".to_owned(),
+        |url| url.origin().ascii_serialization(),
+    )
+}
+
 /// The webhook control surface: builds, retunes and tears down the delivery
 /// pipeline, and answers `GET /admin/webhooks`.
 ///
@@ -314,6 +324,8 @@ pub struct WebhookController {
     /// the race to an admin write's own refresh, and then overwrite the
     /// fresher cached row with its older read.
     refresh_lock: tokio::sync::Mutex<()>,
+    /// Serialises the admin writes: see [`write_guard`](Self::write_guard).
+    write_lock: tokio::sync::Mutex<()>,
     /// Hosts an admin-supplied receiver URL may name even though they are
     /// internal ([`ALLOWED_HOSTS_ENV`]); empty means public receivers only.
     receiver_allowlist: Vec<String>,
@@ -344,6 +356,7 @@ impl WebhookController {
             stored_secret: ArcSwapOption::empty(),
             apply_lock: std::sync::Mutex::new(()),
             refresh_lock: tokio::sync::Mutex::new(()),
+            write_lock: tokio::sync::Mutex::new(()),
             receiver_allowlist: Vec::new(),
         }
     }
@@ -379,6 +392,13 @@ impl WebhookController {
     /// A message naming `webhooks.url` and the allowlist variable.
     pub async fn check_receiver_url(&self, url: &str) -> Result<(), String> {
         check_receiver_url(url, &self.receiver_allowlist, resolve_host).await
+    }
+
+    /// The turn of one admin write, held across its database write, the cache
+    /// refresh and the apply, so the pipeline always ends on the settings of
+    /// the last row written.
+    pub async fn write_guard(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
     }
 
     /// Refresh the cached database view: the stored settings row and the
@@ -940,6 +960,8 @@ async fn deliver(
                 retryable
             }
             Err(error) => {
+                // The receiver's URL may identify or authenticate it.
+                let error = error.without_url();
                 tracing::debug!(
                     event_id = %event.id,
                     %error,

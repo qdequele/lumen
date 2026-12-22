@@ -20,13 +20,15 @@ use lumen_providers::batch;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
 use crate::image_rescale::{self, RescalePlan};
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -150,7 +152,6 @@ pub async fn embeddings(
     // label is corrected to the one that actually serves (M6) after execution.
     // One consistent price snapshot for the whole request (a mid-request hot
     // reload can't shift prices between estimate and settlement).
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -163,12 +164,14 @@ pub async fn embeddings(
     let models = || decision.attempts.iter().map(|a| a.model_id.as_str());
     let plan = RescalePlan::new(&state, rescale.as_ref(), models(), &req);
     let flat_estimate = tokens::estimate_embed_input(&req);
-    let estimated_input = plan.reserve(flat_estimate);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, 0)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let input = plan.reserve(i, flat_estimate);
+        Estimate {
+            tokens: input,
+            cost: pricing.token_cost(model, input, 0),
+        }
+    });
     let mut accounting = Accounting::begin(
         &state,
         &headers,
@@ -179,10 +182,12 @@ pub async fn embeddings(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_input,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    accounting.expect(flat_estimate, Units::None);
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), cancelling the token and aborting the in-flight upstream
@@ -200,12 +205,14 @@ pub async fn embeddings(
         &state.image_fetch(),
         &cancel,
     )
-    .await?;
+    .await
+    .map_err(|error| accounting.fail(error))?;
 
     // Fetched images are inline by now, and rescaled like the others.
     let plan = RescalePlan::new(&state, rescale.as_ref(), models(), &req);
     let req = Arc::new(req);
     plan.run(0, &req, &cancel).await;
+    plan.expect(&mut accounting, &links, flat_estimate, None);
 
     // Execute across the chain with retries, fallback, circuit breaking and the
     // per-model timeouts. The client's request is shared by reference across
@@ -217,6 +224,11 @@ pub async fn embeddings(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let attempt = &decision.attempts[i];
             let (keys, registry, mark, req, plan, cancel) =
                 (&keys, &*state.registry, &mark, &req, &plan, &cancel);
@@ -241,7 +253,7 @@ pub async fn embeddings(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.embed.clone()),
                 )
@@ -251,7 +263,6 @@ pub async fn embeddings(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (completion, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);
@@ -367,6 +378,12 @@ async fn embed_upstream(
     let completion = provider.embed_completion(req, cancel.clone()).await?;
     let returned = completion.vector_count();
     if returned != expected {
+        // The provider billed the call: what it reported is settled (ADR 030).
+        let usage = match &completion {
+            EmbedCompletion::Passthrough(upstream) => upstream.usage(),
+            EmbedCompletion::Typed(response) => &response.usage,
+        };
+        lumen_core::attempt::note_refused_usage(u64::from(usage.prompt_tokens), 0);
         return Err(ProviderError::Translation(format!(
             "embedding count {returned} != input count {expected}"
         )));

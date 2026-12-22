@@ -134,6 +134,38 @@ impl AccurateEncoders {
     }
 }
 
+/// Longest text handed to the BPE pass at once, in bytes, so that its cost
+/// stays linear and bounded whatever the input.
+const MAX_PIECE_BYTES: usize = 16 * 1024;
+
+/// The first piece of `text` to encode, at most [`MAX_PIECE_BYTES`] long, and
+/// the rest. Cut before the last space of the piece, where a token starts
+/// anyway; a piece with no space is cut at a character boundary, which can
+/// cost a token or two.
+fn split_piece(text: &str) -> (&str, &str) {
+    if text.len() <= MAX_PIECE_BYTES {
+        return (text, "");
+    }
+    let mut end = MAX_PIECE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = text[..end].rfind(' ').filter(|at| *at > 0).unwrap_or(end);
+    text.split_at(cut)
+}
+
+/// How many tokens `text` is, encoded in bounded pieces.
+fn count_tokens(bpe: &CoreBPE, text: &str) -> usize {
+    let mut tokens = 0;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (piece, tail) = split_piece(rest);
+        tokens += bpe.encode_ordinary(piece).len();
+        rest = tail;
+    }
+    tokens
+}
+
 /// Convert a `usize` token count to `u64`, saturating (a count never overflows
 /// in practice; this only avoids a lossy `as` cast under clippy pedantic).
 fn to_u64(n: usize) -> u64 {
@@ -202,11 +234,8 @@ impl TokenCounter {
         let bpe = self.encoder_for(model)?;
         let overhead = to_u64(message_texts.len()).saturating_mul(PER_MESSAGE_OVERHEAD);
         let counts = tokio::task::spawn_blocking(move || {
-            let input: usize = message_texts
-                .iter()
-                .map(|t| bpe.encode_ordinary(t).len())
-                .sum();
-            let output = bpe.encode_ordinary(&output_text).len();
+            let input: usize = message_texts.iter().map(|t| count_tokens(&bpe, t)).sum();
+            let output = count_tokens(&bpe, &output_text);
             (input, output)
         })
         .await
@@ -219,10 +248,7 @@ impl TokenCounter {
     pub async fn refine_embed(&self, model: &str, texts: Vec<String>) -> Option<u64> {
         let bpe = self.encoder_for(model)?;
         let sum = tokio::task::spawn_blocking(move || {
-            texts
-                .iter()
-                .map(|t| bpe.encode_ordinary(t).len())
-                .sum::<usize>()
+            texts.iter().map(|t| count_tokens(&bpe, t)).sum::<usize>()
         })
         .await
         .ok()?;
@@ -241,8 +267,8 @@ impl TokenCounter {
         let bpe = self.encoder_for(model)?;
         let doc_count = to_u64(documents.len());
         let (query_tokens, doc_tokens) = tokio::task::spawn_blocking(move || {
-            let query_tokens = bpe.encode_ordinary(&query).len();
-            let doc_tokens: usize = documents.iter().map(|d| bpe.encode_ordinary(d).len()).sum();
+            let query_tokens = count_tokens(&bpe, &query);
+            let doc_tokens: usize = documents.iter().map(|d| count_tokens(&bpe, d)).sum();
             (query_tokens, doc_tokens)
         })
         .await
@@ -295,6 +321,38 @@ mod tests {
         );
         assert_eq!(family_for_model("anthropic/claude-3-5-sonnet"), None);
         assert!(accurate().refines("openai/gpt-4o"));
+    }
+
+    /// Long runs of one character are counted, whatever the capability.
+    #[tokio::test]
+    async fn very_long_runs_are_counted() {
+        let counter = accurate();
+        for run in [" ", "\n", "\u{3000}", "a", "=", "\u{1f600}"] {
+            let text = format!("{}a", run.repeat(1_500_000));
+            let count = counter.refine_embed("gpt-4o", vec![text]).await;
+            assert!(count.is_some_and(|tokens| tokens > 1_000), "{run:?}");
+        }
+        let spaces = " ".repeat(1_500_000);
+        assert!(counter
+            .refine_chat("gpt-4", vec![format!("{spaces}a")], spaces.clone())
+            .await
+            .is_some());
+        assert!(counter
+            .refine_rerank("gpt-4", spaces.clone(), vec![spaces])
+            .await
+            .is_some());
+    }
+
+    #[test]
+    fn counting_in_pieces_matches_counting_whole_on_prose() {
+        let bpe = tiktoken_rs::o200k_base().unwrap();
+        let prose =
+            "The quick brown fox jumps over 13 lazy dogs, d\u{e9}j\u{e0} vu! ".repeat(2_000);
+        assert!(prose.len() > 4 * MAX_PIECE_BYTES);
+        assert_eq!(
+            count_tokens(&bpe, &prose),
+            bpe.encode_ordinary(&prose).len()
+        );
     }
 
     #[tokio::test]

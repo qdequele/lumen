@@ -29,12 +29,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -111,19 +113,18 @@ async fn run(
     let estimated_seconds = req.file.estimated_seconds();
     let estimated_input = tokens::estimate_transcription_input(&req);
     let reserved_output = tokens::reserve_transcript_tokens(estimated_seconds);
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.audio_cost(&primary, estimated_seconds)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
+        tokens: estimated_input.saturating_add(reserved_output),
+        cost: pricing.token_cost(model, estimated_input, reserved_output)
+            + pricing.audio_cost(model, estimated_seconds),
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -134,10 +135,12 @@ async fn run(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input.saturating_add(reserved_output),
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    accounting.expect(estimated_input, Units::AudioSeconds(estimated_seconds));
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -151,6 +154,11 @@ async fn run(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let (keys, registry, req, cancel) = (&keys, &*state.registry, &req, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent. The
@@ -168,7 +176,7 @@ async fn run(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.transcribe.clone()),
                 )
@@ -178,7 +186,6 @@ async fn run(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);

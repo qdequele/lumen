@@ -176,11 +176,21 @@ the flat estimate per image (ADR 003) is replaced by OpenAI's tile formula,
 the one that flat figure came from, on the dimensions sent. That estimate is
 what usage reports when the upstream gives none.
 
-Admission reserves at least that, for the attempt that counts most. Rescaling
-runs after it and may fail, and the original is then sent, so each image is
-reserved at its original size when that counts more. An embeddings image still
-to be downloaded has no known size: the highest estimate an image can have
-(1,445 tokens) is reserved. Settlement gives back the difference.
+Admission reserves at least that for each target, then keeps the dearest one
+(ADR 030). Rescaling runs after it and may fail, and the original is then sent,
+so each image is reserved at its original size when that counts more. An
+embeddings image still to be downloaded has no known size: the highest estimate
+an image can have (1,445 tokens) is reserved. Settlement gives back the difference.
+
+A call that was sent and whose outcome stays unknown (ADR 030) settles the
+same estimate, on the dimensions sent. Two cases are less exact:
+
+- A fallback with its own limit counts as planned from the image headers, even
+  when rescaling then failed and the original was sent.
+- A Google image edit, and an embeddings request split into batches, report
+  each upstream call from the provider layer, which does not know the
+  dimensions. Unanswered calls keep the flat estimate per image, which can be
+  more than was reserved for small images.
 
 Upstream usage still wins. The media bytes counted for embeddings and OCR are
 those of the image sent.

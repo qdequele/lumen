@@ -228,6 +228,18 @@ pub struct ImageData {
     pub revised_prompt: Option<String>,
 }
 
+/// How an image call's input tokens split between text and images, when the
+/// upstream says (OpenAI prices the two apart).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImageInputTokensDetails {
+    /// Input tokens of text.
+    #[serde(default)]
+    pub text_tokens: u64,
+    /// Input tokens of images.
+    #[serde(default)]
+    pub image_tokens: u64,
+}
+
 /// Token accounting for an image generation call (ADR 003).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ImageUsage {
@@ -237,6 +249,10 @@ pub struct ImageUsage {
     /// Tokens of the generated images.
     #[serde(default)]
     pub output_tokens: u64,
+    /// The text and image parts of `input_tokens`; omitted when the upstream
+    /// reported no split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens_details: Option<ImageInputTokensDetails>,
     /// `input_tokens + output_tokens`.
     #[serde(default)]
     pub total_tokens: u64,

@@ -203,6 +203,7 @@ pub(crate) async fn exchange(
     builder: reqwest::RequestBuilder,
     provider: &str,
 ) -> Result<Result<Answer, Refusal>, ProviderError> {
+    lumen_core::attempt::mark_sent();
     let response = builder
         .send()
         .await

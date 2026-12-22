@@ -58,6 +58,13 @@ body_limit = 10485760     # max request body in bytes (10 MiB). Raise to 3355443
                           # LM-1002 is the symptom).
 max_embedding_inputs = 2048   # most inputs in one /v1/embeddings request
                               # (LM-1001 above it)
+ocr_remote_document_pages = 50   # pages reserved against a budget for a
+                              # /v1/ocr document sent as an http(s) URL whose
+                              # request names no `pages` (its length is not
+                              # known before it is billed). The real count is
+                              # settled. Higher: long documents never pass a
+                              # hard budget. Lower: small budgets are refused
+                              # less often.
 
 # How long to wait for the upstream's first sign of life before failing with
 # LM-3011 (504). Streaming: time to the first SSE frame. Non-streaming: the
@@ -68,6 +75,11 @@ first_token_timeout_ms = 30000
 # Idle interval after which a `: ping` SSE comment keeps proxies from reaping
 # a silent stream.
 sse_heartbeat_ms = 15000
+
+# How long a chat stream that has started may go without a byte from the
+# upstream before the gateway ends it with an LM-3005 error frame. Raise it for
+# models that pause for minutes in the middle of an answer.
+stream_idle_timeout_ms = 300000
 
 # ---------------------------------------------------------------------------
 # Auth: virtual keys, hard budgets, quotas, usage log. Disabled by
@@ -274,15 +286,18 @@ mode = "heuristic"                # "heuristic" (default) or "accurate"
 # an upstream 429 storm can never destabilise the gateway itself.
 # ---------------------------------------------------------------------------
 [resilience]
-# Retries - applied ONLY to retryable upstream failures (5xx, connect/read
+# Retries - applied ONLY to retryable upstream failures (5xx, connect
 # timeout, 429). A client 4xx is NEVER retried (a fallback would reject it too).
 # Backoff is exponential with equal jitter, and honours an upstream wait hint
 # as a floor: a 429/503 `Retry-After`, or the `estimated_time` of a Hugging
 # Face loading 503. A hint above `retry_after_max_ms` is not waited for (the
 # error is returned or failed over at once), and no wait starts that would end
 # past the total timeout (ADR 021). While streaming, a retry happens only if
-# no chunk has yet reached the client. A retry never bills twice. All four
-# retry knobs can be overridden per provider (see the ollama-local block).
+# no chunk has yet reached the client. A call, streaming or not, that ran into
+# the first-token or read timeout is not sent again to the same target (the
+# provider may still be running and billing it); a fallback target is tried.
+# All four retry knobs can be overridden per provider (see the ollama-local
+# block).
 # An embeddings request split into several upstream calls (more inputs than
 # the provider takes per call) also retries a failed sub-batch on its own,
 # keeping the completed ones: up to min(3, retry_max_attempts) calls per
@@ -371,6 +386,23 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 optional prices (USD), the source of cost counting and hard
 #                 budgets (cost_per_minute: per minute of audio, speech to text;
 #                 cost_per_page: per OCR'd page)
+#   cost_per_1m_decision_output
+#                 optional price (USD) of the output tokens of /v1/decisions
+#                 calls. Unset: free, even when cost_per_1m_output is set, so
+#                 a model can serve both chat and decisions.
+#   cost_per_1m_image_input
+#                 optional price (USD) of the image part of an image call's
+#                 input (the images of an edit), for vendors that price it
+#                 apart from text. Defaults to cost_per_1m_input.
+#   cost_per_image_by_size
+#                 optional prices (USD) per generated image by requested size,
+#                 e.g. { "2K" = 0.134, "4K" = 0.24 }. Needs cost_per_image, the
+#                 price when a request names no size, or "auto". The size is
+#                 what the request puts in image_size, size, resolution or
+#                 width and height ("1024x1536"), in any case, among the
+#                 fields the provider sends upstream (google: image_size
+#                 only); a size not listed is refused with LM-1001 before any
+#                 upstream call.
 #   ocr_prompt / ocr_max_tokens / ocr_temperature
 #                 an "ocr" model on a kind served through its chat route
 #                 (every kind with chat but mistral): the prompt sent with
@@ -680,6 +712,7 @@ capabilities = ["rerank"]
 # upstream_id = "gpt-image-2.6-flare"
 # capabilities = ["image_generation"]
 # cost_per_1m_input = 5.0
+# cost_per_1m_image_input = 8.0    # the input images of an edit
 # cost_per_1m_output = 30.0
 #
 # [[providers.models]]            # under the `google` provider
@@ -687,6 +720,7 @@ capabilities = ["rerank"]
 # upstream_id = "gemini-nano-banana-2.1"
 # capabilities = ["image_generation"]
 # cost_per_image = 0.0336
+# cost_per_image_by_size = { "1K" = 0.0336, "4K" = 0.113 }   # refuse any other size
 
 # ElevenLabs: speech to text (Scribe models), served on
 # POST /v1/audio/transcriptions in OpenAI's multipart format (ADR 026). Auth is

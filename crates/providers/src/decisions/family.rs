@@ -645,8 +645,12 @@ fn decode_answer(
                 .value
                 .clone();
             let probs = a.probabilities.unwrap_or_default();
+            // Without the chosen option there is no distribution to report, and
+            // zeros would read as one.
+            let known = probs.contains_key(choice.wire_key().as_ref());
             let probabilities = choices
                 .iter()
+                .filter(|_| known)
                 .map(|c| {
                     (
                         c.value.clone(),
@@ -1069,6 +1073,22 @@ mod tests {
                 assert!(!m.contains("LEAKME"), "{m}");
             }
             other => panic!("expected a translation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_choice_without_its_probability_has_no_distribution() {
+        let req = three();
+        let ids = wire_ids(req.questions());
+        let p = FamilyProfile::typesafe(true);
+        for sent in ["", r#""probabilities":{"billing":0.4},"#] {
+            let body = ANSWERS.replace(r#""probabilities":{"false":0.6,"billing":0.4},"#, sent);
+            assert_ne!(body, ANSWERS);
+            let resp = decode(body.as_bytes(), &req, &ids, &p, "typesafe").unwrap();
+            assert!(
+                matches!(&resp.answers[1], Answer::Choice { probabilities, .. }
+                    if probabilities.is_empty())
+            );
         }
     }
 

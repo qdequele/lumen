@@ -5,18 +5,21 @@
 //! once with the observed outcome. Everything it does is hot-path-safe:
 //! admission is an in-memory CAS, counting is arithmetic, metadata was
 //! bounded at parse time, and the usage log is a non-blocking `try_send`.
-//! Dropping it without finishing (upstream failure, client disconnect before
-//! completion) refunds the budget reservation via [`Reservation`]'s drop.
+//! Dropping it without finishing (client disconnect before completion)
+//! settles the upstream calls that were sent and not answered, and refunds
+//! the budget reservation when there are none (ADR 030).
 
+use crate::attempts::{AttemptLog, Record};
 use crate::auth::{now_unix, AuthedKey};
 use crate::metadata::{MetadataOutcome, RequestMetadata};
 use crate::pricing::CostTable;
 use crate::state::AppState;
 use axum::http::HeaderMap;
-use lumen_auth::state::{usd_to_micro, Reservation, SettledUsage};
+use lumen_auth::state::{usd_to_micro, usd_to_nano, Reservation, SettledUsage};
 use lumen_auth::store::UsageRecord;
 use lumen_auth::usage::UsageLogger;
-use lumen_core::GatewayError;
+use lumen_core::attempt::{Attempt, Spent, Unfinished};
+use lumen_core::{tokens, GatewayError};
 use lumen_telemetry::tokens::{
     BreakdownKind, BreakdownSample, Direction, TokenMetrics, TokenSample,
 };
@@ -26,6 +29,7 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 /// The measured result of one finished request.
 #[derive(Debug, Clone)]
@@ -82,6 +86,24 @@ impl TokenBreakdown {
         }
     }
 
+    /// The cost of a chat call that used these tokens, whether it was
+    /// answered, cut or failed.
+    pub(crate) fn chat_cost(
+        &self,
+        pricing: &CostTable,
+        model: &str,
+        tokens_in: u64,
+        tokens_out: u64,
+    ) -> f64 {
+        pricing.token_cost_with_cache(
+            model,
+            tokens_in,
+            tokens_out,
+            self.cached_tokens,
+            self.cache_write_tokens,
+        )
+    }
+
     /// The breakdown as `usage_log` column values (`i64`, saturating).
     fn to_i64(value: Option<u64>) -> Option<i64> {
         value.map(|v| i64::try_from(v).unwrap_or(i64::MAX))
@@ -101,6 +123,127 @@ pub struct Target<'a> {
     /// The requested model is a virtual model owned by one account (ADR
     /// 022): its id is never a Prometheus label value, on failure included.
     pub account_model: bool,
+}
+
+/// The status recorded for an attempt cut by a gateway timeout (504).
+const CUT_STATUS: u16 = 504;
+
+/// What a model may be priced by, besides tokens.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum Units {
+    /// Tokens only.
+    #[default]
+    None,
+    /// Generated images.
+    Images(u64),
+    /// OCR pages.
+    Pages(u64),
+    /// Seconds of audio.
+    AudioSeconds(f64),
+    /// Rerank search units.
+    Searches(u64),
+}
+
+/// What a whole upstream call of the request is expected to use: the estimate
+/// settled for a call that was sent and whose outcome is unknown (ADR 030).
+/// No output token: output nobody saw is never charged.
+#[derive(Debug, Clone, Copy, Default)]
+struct Expected {
+    tokens_in: u64,
+    /// The part of `tokens_in` that is images, on an image call.
+    image_tokens_in: u64,
+    units: Units,
+    /// The price of one image at the requested size, on an image call.
+    image_price: f64,
+}
+
+impl Expected {
+    /// The measured result of an attempt of a `capability` request that owes
+    /// `owed`, priced at `model`.
+    fn outcome(
+        self,
+        pricing: &CostTable,
+        capability: &str,
+        model: &str,
+        owed: &Unfinished,
+        status: u16,
+    ) -> Outcome {
+        let (spent, units) = match *owed {
+            Unfinished::Nothing => (Spent::default(), Units::None),
+            Unfinished::Whole => {
+                let spent = Spent {
+                    tokens_in: self.tokens_in,
+                    image_tokens_in: self.image_tokens_in,
+                    estimated: true,
+                    ..Spent::default()
+                };
+                (spent, self.units)
+            }
+            Unfinished::Calls(spent) => {
+                let units = match self.units {
+                    Units::Images(_) => Units::Images(spent.units),
+                    // Units of the request, not of one call: owed once some of
+                    // it may have been served without an answer.
+                    Units::Searches(n) if spent.estimated => Units::Searches(n),
+                    _ => Units::None,
+                };
+                (spent, units)
+            }
+        };
+        let units_cost = match units {
+            Units::None => 0.0,
+            Units::Images(n) => {
+                #[allow(clippy::cast_precision_loss)]
+                let images = n as f64;
+                self.image_price * images
+            }
+            Units::Pages(n) => pricing.page_cost(model, n),
+            Units::AudioSeconds(s) => pricing.audio_cost(model, s),
+            Units::Searches(n) => pricing.search_cost(model, n),
+        };
+        // The same prices as an answered call: decision output and image input
+        // have their own, and so has the cached part of a chat prompt.
+        let mut breakdown = TokenBreakdown::default();
+        let token_cost = match capability {
+            "decisions" => pricing.decision_cost(model, spent.tokens_in, spent.tokens_out),
+            "chat" => {
+                breakdown = TokenBreakdown {
+                    cached_tokens: spent.cached_tokens,
+                    reasoning_tokens: spent.reasoning_tokens,
+                    cache_write_tokens: spent.cache_write_tokens,
+                };
+                breakdown.chat_cost(pricing, model, spent.tokens_in, spent.tokens_out)
+            }
+            _ => pricing.image_token_cost(
+                model,
+                spent.tokens_in,
+                spent.image_tokens_in,
+                spent.tokens_out,
+            ),
+        };
+        Outcome {
+            tokens_in: spent.tokens_in,
+            tokens_out: spent.tokens_out,
+            estimated: spent.estimated,
+            search_units: match units {
+                Units::Searches(n) => Some(n),
+                _ => None,
+            },
+            breakdown,
+            media: lumen_core::MediaUsage::default(),
+            cost: units_cost + token_cost,
+            status,
+            billable: true,
+        }
+    }
+}
+
+/// Who served what a usage row describes.
+#[derive(Clone, Copy)]
+struct ServedBy<'a> {
+    model: &'a str,
+    provider: &'a str,
+    route: Option<&'a str>,
 }
 
 /// Open accounting for one admitted request.
@@ -134,6 +277,17 @@ pub struct Accounting {
     /// [`mark_completed`](Accounting::mark_completed)); `None` = measure at
     /// [`finish`](Accounting::finish).
     completed: Option<Duration>,
+    /// Upstream calls that ended without an answer (ADR 030).
+    attempts: AttemptLog,
+    expected: Expected,
+    /// Expected input tokens of the targets that differ, and the image part
+    /// of them, by model id.
+    expected_on: Vec<(String, (u64, u64))>,
+    /// Price of one image at the requested size, by model id.
+    image_prices: Vec<(String, f64)>,
+    /// Held while the record is open: a shutdown waits for every token before
+    /// the final flush.
+    _open: TaskTrackerToken,
 }
 
 impl Accounting {
@@ -188,14 +342,20 @@ impl Accounting {
                         // per-key rejection analytics work, via the same
                         // non-blocking channel as successful requests (never a
                         // synchronous DB write on the request path).
-                        Self::log_rejection(
-                            state,
-                            target,
-                            entry.id(),
-                            group_id,
-                            metadata.as_ref(),
-                            error.http_status(),
-                        );
+                        // Bounded per key and minute, so refusals never
+                        // crowd served requests out of the log (ADR 007).
+                        if entry.log_refusal(now_unix()) {
+                            Self::log_rejection(
+                                state,
+                                target,
+                                entry.id(),
+                                group_id,
+                                metadata.as_ref(),
+                                error.http_status(),
+                            );
+                        } else {
+                            state.tokens.inc_refusal_unlogged();
+                        }
                         return Err(error);
                     }
                 }
@@ -220,25 +380,84 @@ impl Accounting {
             pricing,
             started: Instant::now(),
             completed: None,
+            attempts: AttemptLog::new(),
+            expected: Expected::default(),
+            expected_on: Vec::new(),
+            image_prices: Vec::new(),
+            _open: state.open_accounting.token(),
         })
+    }
+
+    /// Set what one whole upstream call is expected to use: its input tokens
+    /// and the units its model may be priced by. Settled, flagged estimated,
+    /// for a call that was sent and whose outcome is unknown (ADR 030).
+    pub fn expect(&mut self, tokens_in: u64, units: Units) {
+        self.expected.tokens_in = tokens_in;
+        self.expected.units = units;
+    }
+
+    /// Set what an image call is expected to use besides
+    /// [`expect`](Self::expect): the image part of its input tokens, and the
+    /// price of one image at the requested size on each target.
+    pub fn expect_images<'a>(
+        &mut self,
+        image_tokens_in: u64,
+        prices: impl IntoIterator<Item = (&'a str, f64)>,
+    ) {
+        self.expected.image_tokens_in = image_tokens_in;
+        let prices = prices.into_iter();
+        self.image_prices = prices.map(|(id, price)| (id.to_owned(), price)).collect();
+    }
+
+    /// Set the input tokens expected of a call to `model`, and the part of
+    /// them that is images on an image call, when they differ from the
+    /// request's own ([`expect`](Self::expect)).
+    pub fn expect_tokens_on(&mut self, model: &str, tokens_in: u64, image_tokens_in: u64) {
+        let tokens = (tokens_in, image_tokens_in);
+        self.expected_on.push((model.to_owned(), tokens));
+    }
+
+    /// What one whole call to `model` is expected to use.
+    fn expected(&self, model: &str) -> Expected {
+        let on = self.expected_on.iter().find(|(id, _)| id == model);
+        let price = self.image_prices.iter().find(|(id, _)| id == model);
+        let own = (self.expected.tokens_in, self.expected.image_tokens_in);
+        let (tokens_in, image_tokens_in) = on.map_or(own, |(_, tokens)| *tokens);
+        Expected {
+            tokens_in,
+            image_tokens_in,
+            image_price: price.map_or(0.0, |(_, price)| *price),
+            ..self.expected
+        }
+    }
+
+    /// The log the request's upstream calls report to.
+    #[must_use]
+    pub fn attempts(&self) -> &AttemptLog {
+        &self.attempts
     }
 
     /// Close the record of an admitted request that failed before anything
     /// was served (every upstream attempt failed or timed out, the chain was
     /// exhausted, or a provider refused the request before any call, e.g. a
-    /// `strict` provider's unsupported field): refund the reservation, observe
-    /// the end-to-end latency under the error status, and enqueue a
-    /// status-only usage row (zero tokens, zero cost, the client-facing
-    /// `status`), the same shape as an admission refusal, so `usage_log`
-    /// counts these failures too.
+    /// `strict` provider's unsupported field): settle the calls that were sent
+    /// and whose outcome is unknown, or that completed before the failure
+    /// (ADR 030), refund the rest of the reservation, observe the end-to-end
+    /// latency under the error status, and enqueue a usage row with that
+    /// client-facing `status`: the settled call's own row when it ended the
+    /// request, else a status-only one (zero tokens, zero cost), the same
+    /// shape as an admission refusal, so `usage_log` counts these failures too.
     /// Returns `error` so a handler can write
     /// `.await.map_err(|e| accounting.fail(e))?`. Never blocks; idempotent
     /// with respect to the budget (the reservation is taken once).
     pub fn fail(&mut self, error: GatewayError) -> GatewayError {
-        // Dropping the reservation refunds it: nothing was consumed.
+        let status = error.http_status();
+        // An attempt dropped before it failed was cut by a gateway timeout: a
+        // client that leaves drops the request instead of failing it.
+        let recorded = self.settle_unfinished(status, |_| CUT_STATUS);
+        // Dropping the reservation refunds it: nothing else was consumed.
         drop(self.reservation.take());
         let elapsed = self.completed.unwrap_or_else(|| self.started.elapsed());
-        let status = error.http_status();
         // Nothing served the request, so `model_used` is still the requested
         // id. For an account model that id is team-defined and never a label
         // value (ADR 022): the fixed label stands in for it.
@@ -254,6 +473,9 @@ impl Accounting {
             status,
             elapsed.as_secs_f64(),
         );
+        if recorded {
+            return error;
+        }
         let Some(logger) = &self.usage else {
             return error;
         };
@@ -284,6 +506,80 @@ impl Accounting {
             self.tokens.inc_usage_dropped();
         }
         error
+    }
+
+    /// Close the books on the logged attempts of a request that ends without
+    /// an answer: each is settled at what it owes, the last one closing the
+    /// reservation, so the billing units count one request. `cut_status` gives
+    /// the status of an attempt that was dropped. Returns whether the last
+    /// one's usage row also stands for the request, which ended with `status`.
+    fn settle_unfinished(&mut self, status: u16, cut_status: impl Fn(&Record) -> u16) -> bool {
+        let mut records = self.attempts.take();
+        let Some(last) = records.pop() else {
+            return false;
+        };
+        for record in &records {
+            self.charge(record, record.status.unwrap_or_else(|| cut_status(record)));
+        }
+        let ended = last.status.unwrap_or_else(|| cut_status(&last));
+        let outcome = self.expected(&last.model).outcome(
+            &self.pricing,
+            self.capability,
+            &last.model,
+            &last.owed,
+            ended,
+        );
+        if let Some(reservation) = self.reservation.take() {
+            reservation.settle_usage(settled(&outcome));
+        }
+        self.record_attempt(&last, &outcome);
+        last.last && ended == status
+    }
+
+    /// Charge an attempt the request went past, keeping the reservation for
+    /// the one that answers.
+    fn charge(&self, record: &Record, status: u16) {
+        let outcome = self.expected(&record.model).outcome(
+            &self.pricing,
+            self.capability,
+            &record.model,
+            &record.owed,
+            status,
+        );
+        if let Some(reservation) = &self.reservation {
+            reservation.charge(settled(&outcome));
+        }
+        self.record_attempt(record, &outcome);
+    }
+
+    /// Count an unfinished attempt's tokens and enqueue its own usage row.
+    fn record_attempt(&self, record: &Record, outcome: &Outcome) {
+        tracing::debug!(
+            target: "lumen::usage",
+            capability = self.capability,
+            model = %self.model,
+            model_used = %record.model,
+            provider = %record.provider,
+            key_id = self.key_id.as_deref().unwrap_or("-"),
+            tokens_in = outcome.tokens_in,
+            tokens_out = outcome.tokens_out,
+            estimated = outcome.estimated,
+            cost = outcome.cost,
+            status = outcome.status,
+            "unfinished upstream call settled"
+        );
+        let served = ServedBy {
+            model: &record.model,
+            provider: &record.provider,
+            route: None,
+        };
+        self.count_tokens(served, outcome);
+        self.enqueue_usage(
+            served,
+            outcome,
+            outcome.cost,
+            record.at.saturating_duration_since(self.started),
+        );
     }
 
     /// Enqueue a status-only usage-log row for a request refused at admission
@@ -372,7 +668,12 @@ impl Accounting {
     /// reported kind (issue #99). A `None` (absent) kind adds nothing and a
     /// zero count is a no-op inside `add_token_breakdown` - never a fabricated
     /// series (ADR 003).
-    fn record_token_breakdown(&self, breakdown: &TokenBreakdown, values: &[&str]) {
+    fn record_token_breakdown(
+        &self,
+        served: ServedBy<'_>,
+        breakdown: &TokenBreakdown,
+        values: &[&str],
+    ) {
         for (kind, count) in [
             (BreakdownKind::Cached, breakdown.cached_tokens),
             (BreakdownKind::Reasoning, breakdown.reasoning_tokens),
@@ -382,8 +683,8 @@ impl Accounting {
                 self.tokens.add_token_breakdown(
                     &BreakdownSample {
                         capability: self.capability,
-                        model: &self.model_used,
-                        provider: &self.provider,
+                        model: served.model,
+                        provider: served.provider,
                         kind,
                     },
                     values,
@@ -395,19 +696,17 @@ impl Accounting {
 
     /// Close the record: settle the budget reservation at the real cost,
     /// bump the Prometheus counters and enqueue the usage-log entry. Never
-    /// fails and never blocks (ADR 003 hot-path rule).
+    /// fails and never blocks (ADR 003 hot-path rule). Attempts the request
+    /// went past before it was answered are charged first (ADR 030).
     pub fn finish(mut self, outcome: &Outcome) {
+        for record in self.attempts.take() {
+            self.charge(&record, record.status.unwrap_or(CUT_STATUS));
+        }
         if let Some(reservation) = self.reservation.take() {
             // Settle both dimensions to the real usage: the budget to the real
             // cost, the TPM window to the real token count, and the billing
             // units to the in/out split with the estimate flag (contract v2).
-            reservation.settle_usage(SettledUsage {
-                cost_micro: usd_to_micro(outcome.cost),
-                tokens_in: i64::try_from(outcome.tokens_in).unwrap_or(i64::MAX),
-                tokens_out: i64::try_from(outcome.tokens_out).unwrap_or(i64::MAX),
-                estimated: outcome.estimated,
-                billable: outcome.billable,
-            });
+            reservation.settle_usage(settled(outcome));
         }
 
         // One clock read closes the record: the log event, the histogram and
@@ -416,7 +715,6 @@ impl Accounting {
         // handler that deferred this close to a background refinement task
         // froze the latency at response time via `mark_completed`.
         let elapsed = self.completed.unwrap_or_else(|| self.started.elapsed());
-        let metadata_json = self.metadata.as_ref().map(RequestMetadata::to_json);
         // A team (BYOK) key paid the provider: no platform cost is recorded
         // (usage log line, usage_log row); the tokens still are.
         let cost = if outcome.billable { outcome.cost } else { 0.0 };
@@ -439,7 +737,12 @@ impl Accounting {
             cost,
             latency_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             status = outcome.status,
-            metadata = metadata_json.as_deref().unwrap_or("{}"),
+            metadata = self
+                .metadata
+                .as_ref()
+                .map(RequestMetadata::to_json)
+                .as_deref()
+                .unwrap_or("{}"),
             "request usage"
         );
 
@@ -454,45 +757,12 @@ impl Accounting {
             elapsed.as_secs_f64(),
         );
 
-        let allowlist = self.tokens.metadata_labels();
-        let owned_values = match &self.metadata {
-            Some(meta) => meta.label_values(allowlist),
-            None => crate::metadata::empty_label_values(allowlist),
-        };
+        self.count_tokens(self.served(), outcome);
+        let owned_values = self.label_values();
         let values: Vec<&str> = owned_values
             .iter()
             .map(std::convert::AsRef::as_ref)
             .collect();
-
-        // Metrics attribute tokens to the model/provider that actually served
-        // the request (== requested unless a fallback fired).
-        self.tokens.add_tokens(
-            &TokenSample {
-                capability: self.capability,
-                model: &self.model_used,
-                provider: &self.provider,
-                direction: Direction::Input,
-                estimated: outcome.estimated,
-            },
-            &values,
-            outcome.tokens_in,
-        );
-        self.tokens.add_tokens(
-            &TokenSample {
-                capability: self.capability,
-                model: &self.model_used,
-                provider: &self.provider,
-                direction: Direction::Output,
-                estimated: outcome.estimated,
-            },
-            &values,
-            outcome.tokens_out,
-        );
-        if let Some(units) = outcome.search_units {
-            self.tokens
-                .add_search_units(&self.model_used, &self.provider, &values, units);
-        }
-        self.record_token_breakdown(&outcome.breakdown, &values);
         // M9: media count + decoded bytes, one Prometheus sample per top-level
         // media type, attributed to the served model/provider.
         for ty in &outcome.media.by_type {
@@ -517,18 +787,70 @@ impl Accounting {
             };
             self.tokens.inc_virtual_request(label, &self.model_used);
         }
-        self.enqueue_usage(outcome, cost, elapsed, metadata_json);
+        self.enqueue_usage(self.served(), outcome, cost, elapsed);
+    }
+
+    /// The model, provider and route that served the request.
+    fn served(&self) -> ServedBy<'_> {
+        ServedBy {
+            model: &self.model_used,
+            provider: &self.provider,
+            route: self.route.as_deref(),
+        }
+    }
+
+    /// The request's values for the allowlisted metadata labels.
+    fn label_values(&self) -> Vec<std::borrow::Cow<'_, str>> {
+        let allowlist = self.tokens.metadata_labels();
+        match &self.metadata {
+            Some(meta) => meta.label_values(allowlist),
+            None => crate::metadata::empty_label_values(allowlist),
+        }
+    }
+
+    /// Add the outcome's tokens, their breakdown and its search units to the
+    /// Prometheus counters, under the model and provider that were called.
+    fn count_tokens(&self, served: ServedBy<'_>, outcome: &Outcome) {
+        let owned_values = self.label_values();
+        let values: Vec<&str> = owned_values
+            .iter()
+            .map(std::convert::AsRef::as_ref)
+            .collect();
+
+        // Metrics attribute tokens to the model/provider that actually served
+        // the request (== requested unless a fallback fired).
+        self.tokens.add_tokens(
+            &TokenSample {
+                capability: self.capability,
+                model: served.model,
+                provider: served.provider,
+                direction: Direction::Input,
+                estimated: outcome.estimated,
+            },
+            &values,
+            outcome.tokens_in,
+        );
+        self.tokens.add_tokens(
+            &TokenSample {
+                capability: self.capability,
+                model: served.model,
+                provider: served.provider,
+                direction: Direction::Output,
+                estimated: outcome.estimated,
+            },
+            &values,
+            outcome.tokens_out,
+        );
+        self.record_token_breakdown(served, &outcome.breakdown, &values);
+        if let Some(units) = outcome.search_units {
+            self.tokens
+                .add_search_units(served.model, served.provider, &values, units);
+        }
     }
 
     /// Build and enqueue the usage-log row for a finished request. Non-blocking
     /// `try_send`; a full channel drops the row and counts it (§5.3).
-    fn enqueue_usage(
-        &self,
-        outcome: &Outcome,
-        cost: f64,
-        elapsed: std::time::Duration,
-        metadata_json: Option<String>,
-    ) {
+    fn enqueue_usage(&self, served: ServedBy<'_>, outcome: &Outcome, cost: f64, elapsed: Duration) {
         let Some(logger) = &self.usage else {
             return;
         };
@@ -536,9 +858,9 @@ impl Accounting {
             key_id: self.key_id.clone(),
             group_id: self.group_id.clone(),
             model: self.model.clone(),
-            model_used: self.model_used.clone(),
-            route: self.route.clone(),
-            provider: self.provider.clone(),
+            model_used: served.model.to_owned(),
+            route: served.route.map(str::to_owned),
+            provider: served.provider.to_owned(),
             capability: self.capability.to_owned(),
             tokens_in: i64::try_from(outcome.tokens_in).unwrap_or(i64::MAX),
             tokens_out: i64::try_from(outcome.tokens_out).unwrap_or(i64::MAX),
@@ -554,12 +876,35 @@ impl Accounting {
             cost,
             latency_ms: i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX),
             status: outcome.status,
-            metadata: metadata_json,
+            metadata: self.metadata.as_ref().map(RequestMetadata::to_json),
             ts: now_unix(),
         };
         if !logger.log(record) {
             self.tokens.inc_usage_dropped();
         }
+    }
+}
+
+impl Drop for Accounting {
+    /// The request ended before it was answered: the client left, or the
+    /// server is shutting down. What was sent is settled (ADR 030); with
+    /// nothing sent the reservation is refunded by its own drop. After
+    /// [`finish`](Accounting::finish) or [`fail`](Accounting::fail) there is
+    /// nothing left to do.
+    fn drop(&mut self) {
+        let left = GatewayError::ClientCancelled.http_status();
+        self.settle_unfinished(left, |record| if record.last { left } else { CUT_STATUS });
+    }
+}
+
+/// An outcome as the budget settles it.
+fn settled(outcome: &Outcome) -> SettledUsage {
+    SettledUsage {
+        cost_nano: usd_to_nano(outcome.cost),
+        tokens_in: i64::try_from(outcome.tokens_in).unwrap_or(i64::MAX),
+        tokens_out: i64::try_from(outcome.tokens_out).unwrap_or(i64::MAX),
+        estimated: outcome.estimated,
+        billable: outcome.billable,
     }
 }
 
@@ -573,18 +918,28 @@ pub struct StreamAccounting {
     sniffer: UsageSniffer,
     estimated_input: u64,
     billable: bool,
+    /// The upstream call that opened the stream, for what its translator
+    /// reports besides the forwarded frames (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl StreamAccounting {
     /// Wrap an open accounting record around a streaming response.
     /// `billable` is `false` when a team (BYOK) key serves the stream.
+    /// `attempt` is the call that opened it.
     #[must_use]
-    pub fn new(accounting: Accounting, estimated_input: u64, billable: bool) -> Self {
+    pub fn new(
+        accounting: Accounting,
+        estimated_input: u64,
+        billable: bool,
+        attempt: Option<Arc<Attempt>>,
+    ) -> Self {
         Self {
             accounting: Some(accounting),
             sniffer: UsageSniffer::default(),
             estimated_input,
             billable,
+            attempt,
         }
     }
 
@@ -602,24 +957,24 @@ impl StreamAccounting {
         let Some(accounting) = self.accounting.take() else {
             return;
         };
-        let (tokens_in, tokens_out, estimated) = self.sniffer.result(self.estimated_input);
-        let breakdown = self.sniffer.breakdown();
+        let measured = self
+            .sniffer
+            .measured(self.estimated_input, self.attempt.as_deref());
         // Bill at the model that actually served the stream (a fallback may
         // differ from the requested model) - consistent with the non-streaming,
         // embed and rerank paths.
-        let cost = accounting.pricing().token_cost_with_cache(
+        let cost = measured.breakdown.chat_cost(
+            accounting.pricing(),
             accounting.model_used(),
-            tokens_in,
-            tokens_out,
-            breakdown.cached_tokens,
-            breakdown.cache_write_tokens,
+            measured.tokens_in,
+            measured.tokens_out,
         );
         accounting.finish(&Outcome {
-            tokens_in,
-            tokens_out,
-            estimated,
+            tokens_in: measured.tokens_in,
+            tokens_out: measured.tokens_out,
+            estimated: measured.estimated,
             search_units: None,
-            breakdown,
+            breakdown: measured.breakdown,
             media: lumen_core::MediaUsage::default(),
             cost,
             status,
@@ -645,9 +1000,10 @@ impl Drop for StreamAccounting {
 const MAX_SNIFFED_LINE: usize = 256 * 1024;
 
 /// Scans forwarded SSE bytes, line by line, retaining ONLY the latest valid
-/// top-level usage object plus a frame count - bounded state, no response
-/// accumulation (ADR 004), and serde only on the rare candidate lines (those
-/// with a usage object), through a probe that builds nothing but the counts.
+/// top-level usage object plus the length of the output text seen - bounded
+/// state, no response accumulation (ADR 004), and serde only on the rare
+/// candidate lines (those with a usage object), through a probe that builds
+/// nothing but the counts.
 #[derive(Debug, Default)]
 struct UsageSniffer {
     partial: Vec<u8>,
@@ -658,7 +1014,9 @@ struct UsageSniffer {
     /// The token breakdown (cached / reasoning / cache-write) from that same
     /// frame (issue #99). Absent until a usage chunk carries it.
     upstream_breakdown: TokenBreakdown,
-    data_frames: u64,
+    /// Bytes of output text seen so far: content, reasoning, refusals, tool
+    /// names and arguments.
+    output_bytes: u64,
 }
 
 impl UsageSniffer {
@@ -701,7 +1059,7 @@ impl UsageSniffer {
                 payload
             };
             if payload != b"[DONE]" && !payload.is_empty() {
-                self.data_frames += 1;
+                self.output_bytes += output_text_len(payload);
                 // serde runs only on candidate lines (usually exactly one
                 // per stream): a byte check first rules out every line with
                 // no usage object, `"usage":null` included (ADR 004).
@@ -716,28 +1074,151 @@ impl UsageSniffer {
         self.partial.clear();
     }
 
-    /// `(tokens_in, tokens_out, estimated)`. Upstream usage from the last
-    /// usage-bearing chunk wins; otherwise the pre-computed input estimate
-    /// and the data-frame count (streaming deltas are roughly one token
-    /// each) - honestly flagged estimated, never a silent zero.
-    fn result(&self, estimated_input: u64) -> (u64, u64, bool) {
-        match self.upstream_usage {
-            Some((prompt, completion)) => (prompt, completion, false),
-            None => (estimated_input, self.data_frames, true),
-        }
-    }
-
-    /// The upstream-reported token breakdown from the last usage chunk (issue
-    /// #99). Empty (all `None`) when no chunk carried one, or when usage was
-    /// estimated (no upstream chunk seen) - a breakdown is only ever an
+    /// What the stream used. Upstream usage from the last usage-bearing chunk
+    /// wins. Without one the counts are flagged estimated (never a silent
+    /// zero): the input is the prompt usage the provider reported while
+    /// streaming, else `estimated_input`; the output is the completion count
+    /// it reported so far, else the length of the output text observed,
+    /// hidden reasoning included (ADR 030). A breakdown is only ever an
     /// upstream fact, never derived.
-    fn breakdown(&self) -> TokenBreakdown {
-        if self.upstream_usage.is_some() {
-            self.upstream_breakdown
-        } else {
-            TokenBreakdown::default()
+    fn measured(&self, estimated_input: u64, attempt: Option<&Attempt>) -> Measured {
+        if let Some((tokens_in, tokens_out)) = self.upstream_usage {
+            return Measured {
+                tokens_in,
+                tokens_out,
+                estimated: false,
+                breakdown: self.upstream_breakdown,
+            };
+        }
+        let hidden = attempt.map_or(0, Attempt::hidden_output);
+        let observed = tokens::estimate_text_len(self.output_bytes.saturating_add(hidden));
+        let reported = attempt
+            .and_then(Attempt::stream_usage)
+            .filter(|usage| usage.prompt_tokens > 0);
+        let Some(usage) = reported else {
+            return Measured {
+                tokens_in: estimated_input,
+                tokens_out: observed,
+                estimated: true,
+                breakdown: TokenBreakdown::default(),
+            };
+        };
+        Measured {
+            tokens_in: u64::from(usage.prompt_tokens),
+            tokens_out: match usage.completion_tokens {
+                0 => observed,
+                n => u64::from(n),
+            },
+            estimated: true,
+            breakdown: TokenBreakdown::from_usage(&usage),
         }
     }
+}
+
+/// What a stream used, as it is settled.
+#[derive(Debug)]
+struct Measured {
+    tokens_in: u64,
+    tokens_out: u64,
+    estimated: bool,
+    breakdown: TokenBreakdown,
+}
+
+/// The JSON keys whose string value is output text in a chat chunk: content,
+/// refusals, tool names and tool arguments (`input` for a custom tool).
+const OUTPUT_KEYS: [&[u8]; 5] = [b"content", b"refusal", b"name", b"arguments", b"input"];
+
+/// The keys a chunk carries reasoning under. A provider may send the same
+/// text under both.
+const REASONING_KEYS: [&[u8]; 2] = [b"reasoning_content", b"reasoning"];
+
+/// The keys whose value may be an array of parts, and the ones that carry the
+/// text of a part (`{"type":"text","text":".."}`, a thinking part).
+const PART_LIST_KEYS: [&[u8]; 2] = [b"content", b"thinking"];
+const PART_KEYS: [&[u8]; 2] = [b"text", b"thinking"];
+
+/// The decoded length, in bytes, of the output text in one chat chunk. Walks
+/// the JSON strings in place: no parse, no allocation, one pass.
+fn output_text_len(payload: &[u8]) -> u64 {
+    let mut output = 0u64;
+    let mut reasoning = [0u64; 2];
+    // The key whose value comes next, if the last token was a key.
+    let mut key: Option<&[u8]> = None;
+    // How many arrays are open, counted from the list of parts inwards.
+    let mut parts = 0u32;
+    let mut at = 0;
+    while let Some(&byte) = payload.get(at) {
+        at += 1;
+        if byte != b'"' {
+            match byte {
+                b'[' if parts > 0 || key.is_some_and(|k| PART_LIST_KEYS.contains(&k)) => {
+                    parts += 1;
+                }
+                b']' => parts = parts.saturating_sub(1),
+                _ => {}
+            }
+            // Anything but the value's own whitespace ends the key's reach.
+            if !byte.is_ascii_whitespace() {
+                key = None;
+            }
+            continue;
+        }
+        let (len, end) = string_len(&payload[at..]);
+        let text = &payload[at..at + end];
+        at += end + 1;
+        if let Some(key) = key.take() {
+            if OUTPUT_KEYS.contains(&key) || (parts > 0 && PART_KEYS.contains(&key)) {
+                output += len;
+            } else if let Some(i) = REASONING_KEYS.iter().position(|k| *k == key) {
+                reasoning[i] += len;
+            }
+            continue;
+        }
+        let colon = payload[at.min(payload.len())..]
+            .iter()
+            .position(|b| !b.is_ascii_whitespace())
+            .map(|skipped| at + skipped)
+            .filter(|&i| payload[i] == b':');
+        if let Some(colon) = colon {
+            key = Some(text);
+            at = colon + 1;
+        }
+    }
+    output + reasoning[0].max(reasoning[1])
+}
+
+/// The decoded length in bytes of the JSON string starting at `rest` (after
+/// its opening quote), and the offset of its closing quote.
+fn string_len(rest: &[u8]) -> (u64, usize) {
+    let mut len = 0u64;
+    let mut at = 0;
+    while let Some(&byte) = rest.get(at) {
+        match byte {
+            b'"' => return (len, at),
+            b'\\' if rest.get(at + 1) == Some(&b'u') => {
+                // Each half of a surrogate pair counts for half of the four
+                // bytes the character takes.
+                len += match rest.get(at + 2..at + 6) {
+                    Some([b'0', b'0', b'0'..=b'7', _]) => 1,
+                    Some(
+                        [b'0', b'0'..=b'7', ..]
+                        | [b'd' | b'D', b'8'..=b'9' | b'a'..=b'f' | b'A'..=b'F', ..],
+                    ) => 2,
+                    _ => 3,
+                };
+                at += 6;
+            }
+            b'\\' => {
+                len += 1;
+                at += 2;
+            }
+            _ => {
+                len += 1;
+                at += 1;
+            }
+        }
+    }
+    (len, rest.len())
 }
 
 /// A top-level `usage` object parsed from one SSE payload (issue #99).
@@ -934,12 +1415,28 @@ mod tests {
     use super::*;
     use lumen_telemetry::Metrics;
 
+    impl UsageSniffer {
+        fn result(&self, estimated_input: u64) -> (u64, u64, bool) {
+            let measured = self.measured(estimated_input, None);
+            (measured.tokens_in, measured.tokens_out, measured.estimated)
+        }
+
+        fn breakdown(&self) -> TokenBreakdown {
+            self.measured(0, None).breakdown
+        }
+    }
+
     /// A minimal open accounting record wired to a fresh registry, so tests
     /// can observe exactly what closing it records.
     fn open_accounting(metrics: &Metrics) -> Accounting {
         let tokens = TokenMetrics::register(metrics, &[]).expect("register token metrics");
         let latency = LatencyMetrics::register(metrics).expect("register latency metrics");
         Accounting {
+            attempts: AttemptLog::new(),
+            expected: Expected::default(),
+            expected_on: Vec::new(),
+            image_prices: Vec::new(),
+            _open: tokio_util::task::TaskTracker::new().token(),
             capability: "chat",
             model: "gpt".to_owned(),
             model_used: "gpt".to_owned(),
@@ -959,6 +1456,22 @@ mod tests {
         }
     }
 
+    /// ADR 031: a target sent smaller images has its own image part too, or
+    /// its text would be priced as images.
+    #[test]
+    fn a_target_has_its_own_expected_input_and_image_part() {
+        let mut accounting = open_accounting(&Metrics::new());
+        accounting.expect(800, Units::Images(1));
+        accounting.expect_images(765, [("small", 1.0), ("other", 2.0)]);
+        accounting.expect_tokens_on("small", 290, 255);
+        let input = |model: &str| {
+            let expected = accounting.expected(model);
+            (expected.tokens_in, expected.image_tokens_in)
+        };
+        assert_eq!(input("small"), (290, 255));
+        assert_eq!(input("other"), (800, 765));
+    }
+
     // Issue #11: the Drop safety net fires exactly when the body stream was
     // dropped BEFORE its terminal event (clean ends and in-band errors all
     // settle explicitly first) - i.e. a mid-stream client disconnect. That
@@ -967,7 +1480,7 @@ mod tests {
     #[test]
     fn dropping_an_unfinished_stream_settles_as_a_499_client_cancel() {
         let metrics = Metrics::new();
-        let mut stream = StreamAccounting::new(open_accounting(&metrics), 7, true);
+        let mut stream = StreamAccounting::new(open_accounting(&metrics), 7, true, None);
         stream.scan(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
         drop(stream);
 
@@ -986,7 +1499,7 @@ mod tests {
     #[test]
     fn explicit_settlement_wins_over_the_drop_safety_net() {
         let metrics = Metrics::new();
-        let mut stream = StreamAccounting::new(open_accounting(&metrics), 7, true);
+        let mut stream = StreamAccounting::new(open_accounting(&metrics), 7, true, None);
         stream.finalize_with_status(200);
         drop(stream);
 
@@ -1113,8 +1626,9 @@ mod tests {
         s.scan(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n");
         s.scan(b"data: {\"choices\":[{\"delta\":{\"content\":\"b\"}}]}\n\n");
         s.scan(b"data: [DONE]\n\n");
-        // 2 data frames ≈ 2 output tokens; input from the request estimate.
-        assert_eq!(s.result(42), (42, 2, true));
+        // The output is measured by its text, not by its two frames; the input
+        // is the request's estimate.
+        assert_eq!(s.result(42), (42, 1, true));
     }
 
     #[test]
@@ -1143,7 +1657,7 @@ mod tests {
     fn usage_null_is_not_upstream_usage() {
         let mut s = UsageSniffer::default();
         s.scan(b"data: {\"choices\":[],\"usage\":null}\n\n");
-        assert_eq!(s.result(10), (10, 1, true));
+        assert_eq!(s.result(10), (10, 0, true));
     }
 
     // ADR 003: an upstream that sends a usage object full of zeros reported
@@ -1158,7 +1672,7 @@ mod tests {
               \"total_tokens\":0}}\n\n",
         );
         s.scan(b"data: [DONE]\n\n");
-        assert_eq!(s.result(10), (10, 2, true));
+        assert_eq!(s.result(10), (10, 1, true));
         assert_eq!(s.breakdown().cached_tokens, None);
     }
 
@@ -1193,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn a_null_usage_chunk_still_counts_as_a_frame() {
+    fn the_text_of_a_null_usage_chunk_still_counts() {
         let mut s = UsageSniffer::default();
         s.scan(b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n");
         assert_eq!(s.result(10), (10, 1, true));
@@ -1242,7 +1756,7 @@ mod tests {
         let mut s = UsageSniffer::default();
         s.scan(b"data: {\"usage\":\"{\"}\n\n");
         s.scan(b"data: {\"usage\":[{\"prompt_tokens\":5}]}\n\n");
-        assert_eq!(s.result(10), (10, 2, true));
+        assert_eq!(s.result(10), (10, 0, true));
     }
 
     #[test]
@@ -1251,7 +1765,7 @@ mod tests {
         // position): the first item must not be taken for the usage.
         let mut s = UsageSniffer::default();
         s.scan(b"data: [{\"prompt_tokens\":5,\"completion_tokens\":3,\"usage\":{}}]\n\n");
-        assert_eq!(s.result(10), (10, 1, true));
+        assert_eq!(s.result(10), (10, 0, true));
     }
 
     #[test]
@@ -1266,9 +1780,102 @@ mod tests {
     }
 
     #[test]
-    fn done_and_comment_lines_do_not_count_as_frames() {
+    fn done_and_comment_lines_hold_no_output() {
         let mut s = UsageSniffer::default();
         s.scan(b": ping\n\ndata: [DONE]\n\n");
         assert_eq!(s.result(4), (4, 0, true));
+    }
+
+    // ADR 030: every kind of output is measured, by the length of its text.
+    #[test]
+    fn every_kind_of_output_text_counts() {
+        for (payload, bytes) in [
+            (r#"{"choices":[{"delta":{"content":"four"}}]}"#, 4),
+            (r#"{"choices":[{"delta":{"refusal":"no"}}]}"#, 2),
+            (
+                r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+                5,
+            ),
+            // The same text under both names is one text.
+            (
+                r#"{"choices":[{"delta":{"reasoning_content":"think","reasoning":"think"}}]}"#,
+                5,
+            ),
+            (
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"get","arguments":"{\"a\":1}"}}]}}]}"#,
+                3 + 7,
+            ),
+            // Two choices in one frame, spaced as some servers write them.
+            (
+                r#"{"choices": [{"delta": {"content" : "ab"}}, {"delta": {"content": "cd"}}]}"#,
+                4,
+            ),
+            // Escapes count as the characters they stand for.
+            (
+                r#"{"choices":[{"delta":{"content":"\n\u00e9\ud83d\ude00"}}]}"#,
+                1 + 2 + 4,
+            ),
+            // Content and thinking sent as parts, and what follows them.
+            (
+                r#"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hmm"}],"closed":true},{"type":"text","text":"four"}],"refusal":"no"}}]}"#,
+                3 + 4 + 2,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content" : [ {"type":"thinking","thinking":"think","signature":"abc"} ]},"text":"none"}]}"#,
+                5,
+            ),
+            // `text` outside of them is not output, whatever holds it.
+            (
+                r#"{"text":"no","choices":[{"delta":{"content":[]},"logprobs":{"text":"no"}}]}"#,
+                0,
+            ),
+            (r#"{"delta":{"content":[{"text":"ab"#, 2),
+            // Neither an id, a model nor text that merely names a key.
+            (
+                r#"{"id":"content","model":"arguments","choices":[{"delta":{"role":"assistant","content":null},"finish_reason":"stop"}]}"#,
+                0,
+            ),
+            (
+                r#"{"choices":[{"delta":{"content":"\"arguments\":\"x\""}}]}"#,
+                15,
+            ),
+            // Cut or malformed payloads never panic.
+            (r#"{"choices":[{"delta":{"content":"ab"#, 2),
+            (r#"{"content":"a\"#, 2),
+            (r#"{"content""#, 0),
+        ] {
+            assert_eq!(output_text_len(payload.as_bytes()), bytes, "{payload}");
+        }
+    }
+
+    // ADR 030: a provider that streams several tokens per frame is not
+    // under-counted, and a prompt count it reported early replaces the
+    // estimate, cache breakdown included.
+    #[test]
+    fn an_interrupted_stream_uses_what_the_provider_reported_and_what_was_seen() {
+        let mut s = UsageSniffer::default();
+        s.scan(b"data: {\"choices\":[{\"delta\":{\"content\":\"0123456789abcdef\"}}]}\n\n");
+        assert_eq!(s.result(42), (42, 4, true));
+
+        let attempt = Attempt::default();
+        attempt.note_hidden_output(8);
+        let measured = s.measured(42, Some(&attempt));
+        assert_eq!((measured.tokens_in, measured.tokens_out), (42, 6));
+
+        attempt.note_stream_usage(lumen_core::Usage {
+            prompt_tokens: 100,
+            completion_tokens: 0,
+            total_tokens: 100,
+            estimated: None,
+            prompt_tokens_details: Some(lumen_core::PromptTokensDetails {
+                cached_tokens: Some(90),
+                ..Default::default()
+            }),
+            completion_tokens_details: None,
+        });
+        let measured = s.measured(42, Some(&attempt));
+        assert_eq!((measured.tokens_in, measured.tokens_out), (100, 6));
+        assert_eq!(measured.breakdown.cached_tokens, Some(90));
+        assert!(measured.estimated);
     }
 }

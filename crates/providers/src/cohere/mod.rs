@@ -58,6 +58,7 @@ const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "top_logprobs",
     "logit_bias",
     "parallel_tool_calls",
+    "reasoning_effort",
 ];
 
 /// A Cohere provider serving embeddings and reranking.
@@ -126,11 +127,12 @@ impl CohereProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            |m| m.role == "user",
         )?;
         let url = format!("{}/v2/chat", self.base_url);
         let body = chat::translate_request(&req, true);
@@ -158,11 +160,12 @@ impl ChatProvider for CohereProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            |m| m.role == "user",
         )?;
         let url = format!("{}/v2/chat", self.base_url);
         let body = chat::translate_request(&req, false);
@@ -179,7 +182,7 @@ impl ChatProvider for CohereProvider {
 
         let parsed: chat::CohereChatResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("cohere chat response: {e}")))?;
-        Ok(chat::translate_response(parsed, &req.model))
+        chat::translate_response(parsed, &req.model, &self.provider_name)
     }
 
     async fn chat_stream(

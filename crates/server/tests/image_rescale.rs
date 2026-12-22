@@ -60,6 +60,11 @@ fn config(upstream: &str, section: &str) -> Config {
         capabilities = ["image_generation"]
         image_max_side = 512
         [[providers.models]]
+        id = "openai/slow"
+        capabilities = ["chat"]
+        modalities = ["text", "image"]
+        image_max_side = 512
+        [[providers.models]]
         id = "openai/failing"
         capabilities = ["chat"]
         modalities = ["text", "image"]
@@ -155,11 +160,14 @@ async fn mount(upstream: &MockServer) {
             if body["model"] == "failing" {
                 return ResponseTemplate::new(500);
             }
-            ResponseTemplate::new(200).set_body_json(json!({
-                "id": "x", "object": "chat.completion", "created": 1, "model": "m",
-                "choices": [{ "index": 0, "finish_reason": "stop",
-                              "message": { "role": "assistant", "content": "ok" } }]
-            }))
+            let delay = Duration::from_secs(if body["model"] == "slow" { 60 } else { 0 });
+            ResponseTemplate::new(200)
+                .set_delay(delay)
+                .set_body_json(json!({
+                    "id": "x", "object": "chat.completion", "created": 1, "model": "m",
+                    "choices": [{ "index": 0, "finish_reason": "stop",
+                                  "message": { "role": "assistant", "content": "ok" } }]
+                }))
         })
         .mount(upstream)
         .await;
@@ -547,7 +555,8 @@ async fn admitted(tpm: i64, route: &str, header: Option<&str>, body: &Value) -> 
     let status = req.send().await.unwrap().status();
     let calls = gw.upstream.received_requests().await.unwrap().len();
     assert_eq!(calls, usize::from(status == 200), "{status}");
-    assert!(status == 200 || status == 429, "{status}");
+    // More than the whole quota is a 400: waiting would not help.
+    assert!(status == 200 || status == 400, "{status}");
     status == 200
 }
 
@@ -654,4 +663,28 @@ async fn a_client_that_leaves_during_rescaling_sends_nothing_upstream() {
         .await;
     assert_eq!(resp.status(), 200);
     assert_eq!(size(&gw.sent().await[0]), (512, 256));
+}
+
+/// A call the client gave up on is settled (ADR 030) at the size that was
+/// sent: 255 tokens for the 512x256 image, not the flat 765.
+#[tokio::test]
+async fn a_call_left_unanswered_is_settled_at_the_size_sent() {
+    let gw = gateway(ON).await;
+    let url = format!("{}/v1/chat/completions", gw.base);
+    let body = chat("openai/slow", &photo(2000, 1000));
+    let call = tokio::spawn(reqwest::Client::new().post(url).json(&body).send());
+    let wait = Duration::from_millis(20);
+    while gw.upstream.received_requests().await.unwrap().is_empty() {
+        assert!(!call.is_finished(), "the call ended before it was sent");
+        tokio::time::sleep(wait).await;
+    }
+    call.abort();
+    let settled = format!("lumen_tokens_estimated_total {}", 255 + TEXT_TOKENS);
+    for _ in 0..250 {
+        if gw.metrics().await.lines().any(|line| line == settled) {
+            return;
+        }
+        tokio::time::sleep(wait).await;
+    }
+    panic!("not settled at `{settled}`:\n{}", gw.metrics().await);
 }

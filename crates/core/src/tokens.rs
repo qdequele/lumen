@@ -17,7 +17,9 @@
 //! true per-dimension tile count is out of reach here and stays a backlog
 //! item.
 
-use crate::chat::{ChatRequest, MessageContent};
+use serde_json::Value;
+
+use crate::chat::{ChatRequest, ChatResponse, MessageContent};
 use crate::embed::{EmbedInput, EmbedItem, EmbedRequest};
 use crate::rerank::RerankRequest;
 
@@ -110,13 +112,38 @@ pub fn estimate_text(text: &str) -> u64 {
 
 /// [`estimate_text`] for a text of `len` bytes, for callers that know the
 /// length without holding the text as one string.
+#[must_use]
+pub const fn estimate_text_len(len: u64) -> u64 {
+    len.div_ceil(BYTES_PER_TOKEN)
+}
+
 fn estimate_bytes(len: usize) -> u64 {
-    (len as u64).div_ceil(BYTES_PER_TOKEN)
+    estimate_text_len(len as u64)
+}
+
+/// The length of `value` as compact JSON, without building it.
+fn json_len(value: &impl serde::Serialize) -> usize {
+    struct Length(usize);
+    impl std::io::Write for Length {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut length = Length(0);
+    // Neither a JSON value nor the writer can fail; a partial length is
+    // still an estimate.
+    let _ = serde_json::to_writer(&mut length, value);
+    length.0
 }
 
 /// Estimate the prompt tokens of a chat request: content of every message
 /// (text plus the flat per-image estimate for any image parts) plus a fixed
-/// per-message overhead. Tool definitions and other `extra` payloads are
+/// per-message overhead, plus the tool definitions and the tool calls of
+/// earlier messages (see [`estimate_chat_tools`]). Other `extra` payloads are
 /// deliberately ignored - cheap and predictable beats complete.
 #[must_use]
 pub fn estimate_chat_prompt(req: &ChatRequest) -> u64 {
@@ -132,20 +159,93 @@ pub fn estimate_chat_prompt(req: &ChatRequest) -> u64 {
                         estimate_bytes(c.text_len()) + estimate_content_images(c)
                     })
         })
-        .sum()
+        .sum::<u64>()
+        .saturating_add(estimate_chat_tools(req))
+}
+
+/// The tokens of a chat request's tools: the definitions it offers (`tools`,
+/// or the older `functions`) and the calls the assistant made in earlier
+/// messages (`tool_calls`, `function_call`), all part of the prompt the
+/// provider bills. Estimated from their compact JSON length; allocates
+/// nothing.
+#[must_use]
+pub fn estimate_chat_tools(req: &ChatRequest) -> u64 {
+    let length = |extra: &serde_json::Map<String, Value>, keys: [&str; 2]| {
+        keys.iter()
+            .filter_map(|key| extra.get(*key))
+            .filter(|value| !value.is_null())
+            .map(|value| estimate_bytes(json_len(value)))
+            .sum::<u64>()
+    };
+    if req.extra.is_empty() && req.messages.iter().all(|m| m.extra.is_empty()) {
+        return 0;
+    }
+    req.messages
+        .iter()
+        .map(|m| length(&m.extra, ["tool_calls", "function_call"]))
+        .sum::<u64>()
+        .saturating_add(length(&req.extra, ["tools", "functions"]))
+}
+
+/// Call `each` with every piece of text the model wrote in `response`, choice
+/// by choice: content, refusal, reasoning (once, when it is sent under both of
+/// its names), and the name and arguments of each tool call.
+pub fn for_each_output_text(response: &ChatResponse, mut each: impl FnMut(&str)) {
+    for choice in &response.choices {
+        let message = &choice.message;
+        if let Some(content) = &message.content {
+            each(&content.text());
+        }
+        let text = |key: &str| message.extra.get(key).and_then(Value::as_str);
+        for text in [
+            text("refusal"),
+            text("reasoning_content").or_else(|| text("reasoning")),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            each(text);
+        }
+        let calls = message
+            .extra
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .flat_map(|call| [call.get("function"), call.get("custom")])
+            .chain([message.extra.get("function_call")])
+            .flatten();
+        for call in calls {
+            for key in ["name", "arguments", "input"] {
+                if let Some(text) = call.get(key).and_then(Value::as_str) {
+                    each(text);
+                }
+            }
+        }
+    }
+}
+
+/// Estimate the output tokens of a chat response from the text the model
+/// wrote (see [`for_each_output_text`]).
+#[must_use]
+pub fn estimate_chat_output(response: &ChatResponse) -> u64 {
+    let mut length = 0u64;
+    for_each_output_text(response, |text| length += text.len() as u64);
+    estimate_text_len(length)
 }
 
 /// The part of a chat prompt estimate that is not text: the flat per-image
 /// estimate (see [`estimate_image_tokens`]) for every image part of every
-/// message. A tokenizer pass over the text refines only the text, so this is
-/// added to its result unchanged.
+/// message, and the tools (see [`estimate_chat_tools`]). A tokenizer pass over
+/// the text refines only the text, so this is added to its result unchanged.
 #[must_use]
 pub fn estimate_chat_non_text(req: &ChatRequest) -> u64 {
     req.messages
         .iter()
         .filter_map(|m| m.content.as_ref())
         .map(estimate_content_images)
-        .sum()
+        .sum::<u64>()
+        .saturating_add(estimate_chat_tools(req))
 }
 
 /// Estimate the input tokens of an embeddings request (sum over the batch).
@@ -217,14 +317,21 @@ pub fn estimate_image_edit_prompt(req: &crate::image::ImageEditRequest) -> u64 {
         .get("instructions")
         .and_then(serde_json::Value::as_str)
         .map_or(0, estimate_text);
-    let images = u64::try_from(req.images.len() + usize::from(req.mask.is_some()))
-        .unwrap_or(u64::MAX)
-        .saturating_mul(estimate_image_tokens(None));
     req.prompt
         .as_deref()
         .map_or(0, estimate_text)
         .saturating_add(instructions)
-        .saturating_add(images)
+        .saturating_add(estimate_image_edit_images(req))
+}
+
+/// The part of [`estimate_image_edit_prompt`] that is images: the flat
+/// per-image estimate for every input image and the mask. Priced apart from
+/// text by vendors that bill image input at its own rate.
+#[must_use]
+pub fn estimate_image_edit_images(req: &crate::image::ImageEditRequest) -> u64 {
+    u64::try_from(req.images.len() + usize::from(req.mask.is_some()))
+        .unwrap_or(u64::MAX)
+        .saturating_mul(estimate_image_tokens(None))
 }
 
 /// Output tokens assumed for one raster image when the upstream reports no
@@ -382,6 +489,28 @@ pub fn estimate_decisions(req: &crate::decisions::DecisionRequest) -> u64 {
         })
         .sum();
     input.saturating_add(questions)
+}
+
+/// Output tokens assumed per decision question, and per option or level of it.
+const DECISION_OUTPUT_PER_QUESTION: u64 = 16;
+const DECISION_OUTPUT_PER_OPTION: u64 = 4;
+
+/// Output tokens to reserve for a decision request on a model that prices
+/// them. An answer is a value and a probability per option, so it grows with
+/// the questions and their options, not with the input.
+#[must_use]
+pub fn estimate_decision_output(req: &crate::decisions::DecisionRequest) -> u64 {
+    use crate::decisions::QuestionKind;
+    req.questions().iter().fold(0, |sum: u64, q| {
+        let options = match &q.kind {
+            QuestionKind::Predicate { .. } => 0,
+            QuestionKind::Choice { choices } => choices.len(),
+            QuestionKind::Score { levels } => levels.len(),
+        };
+        let options = u64::try_from(options).unwrap_or(u64::MAX);
+        sum.saturating_add(DECISION_OUTPUT_PER_QUESTION)
+            .saturating_add(options.saturating_mul(DECISION_OUTPUT_PER_OPTION))
+    })
 }
 
 #[cfg(test)]
@@ -716,5 +845,57 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(estimate_ocr_input(&req), 3 * estimate_image_tokens(None));
+    }
+
+    /// ADR 030: tool definitions and the tool calls of earlier messages are
+    /// part of the prompt, and an explicit null is not.
+    #[test]
+    fn tools_and_tool_history_count_in_the_prompt() {
+        let request =
+            |body: serde_json::Value| -> ChatRequest { serde_json::from_value(body).unwrap() };
+        let plain = request(serde_json::json!({
+            "model": "m", "messages": [{ "role": "user", "content": "hi" }], "tools": null
+        }));
+        assert_eq!(estimate_chat_tools(&plain), 0);
+
+        let tools = serde_json::json!([{ "type": "function", "function": { "name": "get" } }]);
+        let calls =
+            serde_json::json!([{ "id": "t", "function": { "name": "get", "arguments": "{}" } }]);
+        let expected = estimate_text(&tools.to_string()) + estimate_text(&calls.to_string());
+        let with_tools = request(serde_json::json!({
+            "model": "m", "tools": tools,
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": null, "tool_calls": calls }
+            ]
+        }));
+        assert_eq!(estimate_chat_tools(&with_tools), expected);
+        assert_eq!(
+            estimate_chat_prompt(&with_tools),
+            estimate_chat_prompt(&plain) + PER_MESSAGE_OVERHEAD + expected
+        );
+        assert_eq!(estimate_chat_non_text(&with_tools), expected);
+    }
+
+    /// Everything the model wrote counts, and reasoning sent under both of
+    /// its names counts once.
+    #[test]
+    fn every_kind_of_output_counts_in_a_response() {
+        let response: ChatResponse = serde_json::from_value(serde_json::json!({
+            "id": "c", "object": "chat.completion", "created": 1, "model": "m",
+            "choices": [{ "index": 0, "finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": "ab", "refusal": "no",
+                "reasoning_content": "think", "reasoning": "think",
+                "tool_calls": [
+                    { "id": "1", "type": "function", "function": { "name": "get", "arguments": "{}" } },
+                    { "id": "2", "type": "custom", "custom": { "name": "run", "input": "ls" } }
+                ]
+            } }]
+        }))
+        .unwrap();
+        let mut text = String::new();
+        for_each_output_text(&response, |piece| text.push_str(piece));
+        assert_eq!(text, "abnothinkget{}runls");
+        assert_eq!(estimate_chat_output(&response), estimate_text(&text));
     }
 }

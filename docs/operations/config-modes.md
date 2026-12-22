@@ -38,7 +38,7 @@ the admin API without a restart.
 
 | Boot layer (restart-only) | Dynamic layer (hot-reloadable, admin-API editable) |
 |---|---|
-| `[server]`: `host`, `port`, `body_limit`, `max_embedding_inputs`, `first_token_timeout_ms`, `sse_heartbeat_ms` | `[[providers]]` (routing, foundation models, pricing) |
+| `[server]`: `host`, `port`, `body_limit`, `max_embedding_inputs`, `ocr_remote_document_pages`, `first_token_timeout_ms`, `sse_heartbeat_ms`, `stream_idle_timeout_ms` | `[[providers]]` (routing, foundation models, pricing) |
 | `log_format` | `[[virtual_models]]` (fallback, split, switch, presets, Jev remaps; see [Virtual models](../virtual-models.md)) |
 | `[telemetry]` (the label allowlist becomes the Prometheus label set, fixed at startup) | `[resilience]` |
 | `auth.enabled`, `auth.db_path` | `[tokenizer]` |

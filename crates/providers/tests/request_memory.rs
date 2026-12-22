@@ -10,14 +10,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use lumen_core::decisions::{Answer, DecisionLimits, DecisionRequest, DecisionResponse};
 use lumen_core::{
-    DecisionProvider, EmbedData, EmbedInput, EmbedRequest, EmbedResponse, EmbedUsage,
-    EmbeddingEncoding, EmbeddingProvider, ProviderError, RerankDocument, RerankProvider,
-    RerankRequest,
+    ChatProvider, ChatRequest, DecisionProvider, EmbedData, EmbedInput, EmbedRequest,
+    EmbedResponse, EmbedUsage, EmbeddingEncoding, EmbeddingProvider, ProviderError, RerankDocument,
+    RerankProvider, RerankRequest,
 };
+use lumen_providers::anthropic::AnthropicProvider;
 use lumen_providers::batch::embed_batched;
+use lumen_providers::bedrock::{BedrockProvider, Credentials};
 use lumen_providers::decisions::rerank::{
     CompositeQuestion, DecisionRerankProvider, RerankStrategy, RerankTemplate,
 };
+use lumen_providers::google::GoogleProvider;
+use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 struct Counting;
@@ -183,6 +187,48 @@ async fn a_split_request_only_holds_the_sub_requests_in_flight() {
             let grown = PEAK.load(Ordering::Relaxed) - before;
             println!("{item} embed={is_embed}: {} MiB", grown / MIB);
             assert!(grown < 160 * MIB, "parsing grew by {} MiB", grown / MIB);
+        }
+    }
+
+    json_inside_strings_is_refused_before_it_is_parsed().await;
+}
+
+/// The JSON a request carries in strings counts as a whole: each of these is
+/// within the limits, the two together are not.
+async fn json_inside_strings_is_refused_before_it_is_parsed() {
+    let client = reqwest::Client::new;
+    let url = || Some("http://127.0.0.1:1".to_owned());
+    let credentials = Credentials::new("id", "secret", None);
+    let google: Arc<dyn ChatProvider> = Arc::new(GoogleProvider::new(client(), "p", url(), None));
+    let anthropic = Arc::new(AnthropicProvider::new(client(), "p", url(), None));
+    let bedrock = BedrockProvider::new(client(), "p", "us-east-1", url(), Some(credentials));
+    let providers = [google.clone(), anthropic, Arc::new(bedrock)];
+
+    for (item, count) in [(r#"{"a":1}"#, 60_000), ("1", 600_000)] {
+        let text = format!(r#"{{"a":[{}]}}"#, vec![item; count].join(","));
+        let call = |id: &str| {
+            json!({ "id": id, "type": "function",
+                "function": { "name": "f", "arguments": text } })
+        };
+        let calls = json!([{ "role": "assistant", "tool_calls": [call("1"), call("2")] }]);
+        let result = json!([
+            { "role": "assistant", "tool_calls": [call("1")] },
+            { "role": "tool", "tool_call_id": "1", "content": text },
+        ]);
+        let cases = providers.iter().map(|p| (p, &calls));
+        for (provider, messages) in cases.chain([(&google, &result)]) {
+            let req = json!({ "model": "m", "messages": messages });
+            let req: ChatRequest = serde_json::from_value(req).unwrap();
+            let before = LIVE.load(Ordering::Relaxed);
+            PEAK.store(before, Ordering::Relaxed);
+            let answer = provider.chat(req, CancellationToken::new()).await;
+            let grown = PEAK.load(Ordering::Relaxed) - before;
+            assert!(
+                matches!(answer, Err(ProviderError::UnsupportedInput { .. })),
+                "{answer:?}"
+            );
+            // The first one, parsed, as for a body at the limits.
+            assert!(grown < 160 * MIB, "{item} grew by {} MiB", grown / MIB);
         }
     }
 }

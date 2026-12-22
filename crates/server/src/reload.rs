@@ -9,7 +9,8 @@
 //! and the previous configuration is kept (criterion 3).
 //!
 //! Scope of a reload (all swapped atomically, off the request path):
-//! - the **routing table** (providers, models, aliases);
+//! - the **routing table** (providers, models, aliases), and the HTTP client
+//!   behind it when a connect or total timeout changed;
 //! - the **price table** (DEBT-1);
 //! - the **resilience policy** (retry/timeouts/virtual models), circuit-breaker
 //!   state preserved;
@@ -64,7 +65,7 @@
 //! error keeps the previous snapshot so a reload never strips a working key.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,7 +76,7 @@ use lumen_auth::store::KeyStore;
 use lumen_providers::image_fetch::ImageFetchPolicy;
 use lumen_providers::{Registry, RegistryError};
 use lumen_telemetry::ReloadMetrics;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
 use crate::config::{Config, ConfigError, TokenizerMode};
 use crate::config_source::ConfigContext;
@@ -272,7 +273,11 @@ pub fn apply_reload(config: &Config, targets: &ReloadTargets) -> Result<(), Relo
     // The fallible step goes FIRST: the registry rebuild is the last line of
     // defence (a keyless provider missing a base_url surfaces here). On failure
     // nothing has been swapped yet, so every target keeps its old value.
-    if let Err(error) = targets.registry.reload(specs) {
+    let (connect, backstop) = config.http_timeouts();
+    if let Err(error) = targets
+        .registry
+        .reload_with_timeouts(&specs, connect, backstop)
+    {
         targets.metrics.inc_failure();
         tracing::warn!(%error, "config reload rejected by registry; keeping the running config");
         return Err(error.into());
@@ -405,10 +410,10 @@ fn watch_target(path: &Path) -> &Path {
         .map_or_else(|| Path::new("."), |p| p)
 }
 
-/// Whether a file-system event from the config directory watch should schedule
-/// a reload. Two independent filters, both of which must pass.
+/// Whether a file-system event may have changed bytes or names, as opposed to
+/// merely reading them.
 ///
-/// **Kind.** The watch is armed on the config's parent directory, and
+/// The watch is armed on the config's parent directory, and
 /// `notify`'s inotify backend arms it with a 0xfee mask that includes
 /// `IN_OPEN` (0x20). A reload *opens* the config file to re-read it, so
 /// treating an open as a change made every reload schedule the next one: a
@@ -422,14 +427,9 @@ fn watch_target(path: &Path) -> &Path {
 /// *completed write*. Filtering on the event kind rather than on an explicit
 /// inotify mask keeps this backend-agnostic (FSEvents, kqueue and the polling
 /// fallback report no opens at all, and none of them is harmed by the check).
-///
-/// **Path.** The event must name the config file itself, so a neighbour in the
-/// same directory (the auth SQLite DB and its WAL, `lumen.env`, a staged temp
-/// file mid-rename) is not mistaken for a config change. Matching on the file
-/// name avoids `canonicalize` races while the file is briefly absent mid-rename.
-fn event_should_reload(event: &notify::Event, config_name: Option<&std::ffi::OsStr>) -> bool {
+fn event_is_a_change(event: &notify::Event) -> bool {
     use notify::event::{AccessKind, AccessMode};
-    let may_have_changed_the_bytes = match event.kind {
+    match event.kind {
         // IN_CLOSE_WRITE: a write that just finished.
         notify::EventKind::Access(AccessKind::Close(AccessMode::Write)) => true,
         // IN_OPEN, reads, read-only closes: nothing changed. Reacting to
@@ -440,8 +440,112 @@ fn event_should_reload(event: &notify::Event, config_name: Option<&std::ffi::OsS
         // let the reload itself decide (an invalid or unchanged config is
         // cheap and already handled).
         _ => true,
-    };
-    may_have_changed_the_bytes && event.paths.iter().any(|p| p.file_name() == config_name)
+    }
+}
+
+/// Whether an event is a change ([`event_is_a_change`]) that names the config
+/// file itself, by its name or as the file it `resolved` to through a symlink,
+/// so a neighbour in the same directory (the auth SQLite DB and its WAL,
+/// `lumen.env`, a staged temp file mid-rename) is not mistaken for a config
+/// change. Matching on the file name avoids `canonicalize` races while the
+/// file is briefly absent mid-rename.
+fn event_should_reload(
+    event: &notify::Event,
+    config_name: Option<&std::ffi::OsStr>,
+    resolved: Option<&Path>,
+) -> bool {
+    event_is_a_change(event)
+        && event
+            .paths
+            .iter()
+            .any(|p| p.file_name() == config_name || Some(p.as_path()) == resolved)
+}
+
+/// The file watch of a file-mode reloader, and what it needs to follow a
+/// config reached through a symlink.
+struct ConfigWatch {
+    watcher: notify::RecommendedWatcher,
+    /// The config path as given.
+    path: PathBuf,
+    /// The directory holding the file the path resolves to, when it is not
+    /// the directory the path names (a symlinked config).
+    target_dir: Option<PathBuf>,
+}
+
+impl ConfigWatch {
+    /// Watch the directory of `path`, and the one of the file it resolves to.
+    /// Editors, GitOps syncs and `PUT /admin/config` all replace the file via
+    /// rename rather than an in-place write, which a watch on the file itself
+    /// would miss: a rename unlinks the inode a file-level watch is armed on,
+    /// silently ending the watch. A directory watch is broader than the
+    /// config file and than "the bytes changed", so an event only counts when
+    /// it is a change that concerns the config ([`event_should_reload`]), or
+    /// when a symlink on the way to it now leads elsewhere (a Kubernetes `ConfigMap` update swaps such a link).
+    fn arm(path: &Path, tx: mpsc::UnboundedSender<()>) -> notify::Result<Self> {
+        use notify::Watcher;
+        let config = path.to_path_buf();
+        let config_name = path.file_name().map(std::ffi::OsStr::to_owned);
+        let mut resolved = path.canonicalize().ok();
+        let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else { return };
+            if !event_is_a_change(&event) {
+                return;
+            }
+            // Runs on the watcher's own thread, never on the runtime. `None`
+            // while the file is briefly absent mid-replace.
+            let now = config.canonicalize().ok();
+            let moved = now.is_some() && now != resolved;
+            if moved {
+                resolved = now;
+            }
+            if moved || event_should_reload(&event, config_name.as_deref(), resolved.as_deref()) {
+                // The receiver lives as long as the reloader task.
+                let _ = tx.send(());
+            }
+        })?;
+        let mut watch = Self {
+            watcher,
+            path: path.to_path_buf(),
+            target_dir: None,
+        };
+        watch
+            .watcher
+            .watch(watch_target(path), notify::RecursiveMode::NonRecursive)?;
+        watch.follow_target();
+        Ok(watch)
+    }
+
+    /// Point the second watch at the directory the config now resolves to.
+    fn follow_target(&mut self) {
+        use notify::Watcher;
+        let target = self
+            .path
+            .canonicalize()
+            .ok()
+            .and_then(|file| file.parent().map(Path::to_path_buf));
+        let own = watch_target(&self.path).canonicalize().ok();
+        let target = target.filter(|dir| Some(dir) != own.as_ref());
+        if target == self.target_dir {
+            return;
+        }
+        if let Some(old) = self.target_dir.take() {
+            // Often already gone, with its watch.
+            let _ = self.watcher.unwatch(&old);
+        }
+        if let Some(dir) = target {
+            match self
+                .watcher
+                .watch(&dir, notify::RecursiveMode::NonRecursive)
+            {
+                Ok(()) => self.target_dir = Some(dir),
+                Err(error) => tracing::warn!(
+                    %error,
+                    "cannot watch the directory the config is linked to; an edit made there \
+                     needs a SIGHUP"
+                ),
+            }
+        }
+    }
 }
 
 /// Spawn the background reloader: reload on `SIGHUP`, on a change to `ctx`'s
@@ -453,66 +557,52 @@ fn event_should_reload(event: &notify::Event, config_name: Option<&std::ffi::OsS
 /// The `notify` file watcher is armed only when `ctx.source.watch_path()` is
 /// `Some`: a DB-backed source has no on-disk mirror to watch, so a change can
 /// only ever arrive through `ConfigSource::persist` itself, which the admin
-/// trigger already covers. SIGHUP and the admin trigger are armed in both
-/// modes.
-///
-/// # Errors
-/// Returns the `notify` error if the file watcher cannot be created or armed
-/// (file mode only); the caller should log it and continue (hot reload via
-/// SIGHUP and the admin trigger still work if the watcher fails).
+/// trigger already covers. A watcher that cannot be armed is logged and left
+/// out: SIGHUP and the admin trigger work in every case.
 pub fn spawn_config_reloader(
     ctx: Arc<ConfigContext>,
     targets: ReloadTargets,
     trigger: Arc<Notify>,
-) -> Result<tokio::task::JoinHandle<()>, notify::Error> {
-    use notify::{RecursiveMode, Watcher};
-
-    // A channel that a file-mode watcher's callback pushes onto. Created
-    // unconditionally, but only ever pushed to when a watcher exists below:
-    // in DB mode `_tx` (kept alive in the spawned task, see below) is the
-    // channel's only sender, so `rx.recv()` simply never resolves - a
-    // permanently idle `select!` branch, not a disconnect.
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-
-    // Watch the parent directory (editors, GitOps syncs and `PUT
-    // /admin/config` all replace the file via rename rather than an
-    // in-place write, which a watch on the file itself would miss - a
-    // rename unlinks the inode a file-level watch is armed on, most visibly
-    // with the inotify backend, silently ending the watch with no error
-    // anywhere). A directory watch is necessarily broader than the config
-    // file and broader than "the bytes changed", so `event_should_reload`
-    // narrows it back down on both axes: by kind (an open must never
-    // schedule a reload, or the reload's own read of the file loops
-    // forever) and by path (a neighbour file must not trigger a reload).
-    let watcher = match ctx.source.watch_path() {
-        Some(path) => {
-            let path = path.to_path_buf();
-            let config_name = path.file_name().map(std::ffi::OsStr::to_owned);
-            let tx = tx.clone();
-            let mut watcher =
-                notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                    if let Ok(event) = res {
-                        if event_should_reload(&event, config_name.as_deref()) {
-                            // Non-blocking; a full/closed channel just drops
-                            // the tick (the next event, or the debounce
-                            // drain, still triggers a reload).
-                            let _ = tx.send(());
-                        }
-                    }
-                })?;
-            watcher.watch(watch_target(&path), RecursiveMode::NonRecursive)?;
-            Some(watcher)
+) -> tokio::task::JoinHandle<()> {
+    // The channel the watcher's callback pushes onto. With no watcher, `_tx`
+    // (kept alive in the spawned task, see below) is its only sender, so
+    // `rx.recv()` simply never resolves - a permanently idle `select!`
+    // branch, not a disconnect.
+    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    let armed = ctx
+        .source
+        .watch_path()
+        .map(|path| ConfigWatch::arm(path, tx.clone()));
+    let mut watch = match armed {
+        Some(Ok(watch)) => {
+            tracing::info!("config hot reload armed (SIGHUP + file watch + admin trigger)");
+            Some(watch)
         }
-        None => None,
+        Some(Err(error)) => {
+            tracing::warn!(
+                %error,
+                "the config file cannot be watched; hot reload armed with SIGHUP and the \
+                 admin trigger only"
+            );
+            None
+        }
+        None => {
+            tracing::info!(
+                "config hot reload armed (SIGHUP + admin trigger; no file watch in \
+                 config_source = \"db\" mode)"
+            );
+            None
+        }
     };
+    // Installed before the task first runs, so a SIGHUP sent right after boot
+    // never meets the signal's default action.
+    let mut sighup = hangup_signal();
 
     let targets = Arc::new(targets);
-    let handle = tokio::spawn(async move {
-        // Keep the watcher (if armed) and this scope's own sender alive for
-        // the lifetime of the task - see the comment on `tx` above.
-        let _watcher = watcher;
+    tokio::spawn(async move {
+        // Keep this scope's own sender alive for the lifetime of the task -
+        // see the comment on `tx` above.
         let _tx = tx;
-        let mut sighup = hangup_signal();
         loop {
             tokio::select! {
                 () = wait_for_hangup(&mut sighup) => {
@@ -530,12 +620,26 @@ pub fn spawn_config_reloader(
                     // Coalesce the rest of the burst before reloading.
                     tokio::time::sleep(DEBOUNCE).await;
                     while rx.try_recv().is_ok() {}
+                    // Before the read, so an edit made after it is seen.
+                    if let Some(armed) = watch.take() {
+                        watch = follow_target(armed).await;
+                    }
                     reload_once(&ctx, &targets).await;
                 }
             }
         }
-    });
-    Ok(handle)
+    })
+}
+
+/// [`ConfigWatch::follow_target`] off the runtime: it resolves paths and
+/// re-arms a watch. `None` only if that thread panicked.
+async fn follow_target(mut watch: ConfigWatch) -> Option<ConfigWatch> {
+    tokio::task::spawn_blocking(move || {
+        watch.follow_target();
+        watch
+    })
+    .await
+    .ok()
 }
 
 /// Re-read the virtual-key and budget-group tables and upsert them into the
@@ -611,6 +715,9 @@ pub async fn reload_once(ctx: &Arc<ConfigContext>, targets: &Arc<ReloadTargets>)
                 error = %error.log_summary(),
                 "config reload rejected; keeping the running config"
             );
+            // Team and platform keys are not part of the document: their
+            // changes still apply, to the providers now live.
+            refresh_team_pools(targets).await;
             return;
         }
     };
@@ -656,6 +763,9 @@ pub async fn refresh_team_pools(targets: &ReloadTargets) {
     let Some(master) = runtime.master.as_ref() else {
         return;
     };
+    // The guard every pool write holds across its DB write and live apply:
+    // rows read here can never undo a key delete that finished meanwhile.
+    let _sync = runtime.keys.sync_guard().await;
     if let Err(error) =
         crate::byok::refresh_pools(pools, &runtime.store, master, &targets.registry).await
     {
@@ -702,7 +812,6 @@ mod tests {
     use lumen_providers::http;
     use lumen_telemetry::Metrics;
     use std::io::Write;
-    use std::path::PathBuf;
 
     fn write_config(dir: &Path, body: &str) -> PathBuf {
         let path = dir.join("config.toml");
@@ -1545,7 +1654,7 @@ mod tests {
             path,
         );
         assert!(
-            !event_should_reload(&open, config_name(path)),
+            !event_should_reload(&open, config_name(path), None),
             "an open of the config file must not schedule a reload: the reload \
              itself opens the file, so reacting to opens is a feedback loop"
         );
@@ -1570,7 +1679,7 @@ mod tests {
         ] {
             let event = fs_event(notify::EventKind::Access(kind), path);
             assert!(
-                !event_should_reload(&event, config_name(path)),
+                !event_should_reload(&event, config_name(path), None),
                 "a non-mutating access ({kind:?}) must not schedule a reload"
             );
         }
@@ -1599,7 +1708,7 @@ mod tests {
         for kind in kinds {
             let event = fs_event(kind, path);
             assert!(
-                event_should_reload(&event, config_name(path)),
+                event_should_reload(&event, config_name(path), None),
                 "a content/rename event ({kind:?}) must still schedule a reload"
             );
         }
@@ -1622,7 +1731,7 @@ mod tests {
                 Path::new(neighbour),
             );
             assert!(
-                !event_should_reload(&event, config_name(path)),
+                !event_should_reload(&event, config_name(path), None),
                 "{neighbour} is not the config file"
             );
         }

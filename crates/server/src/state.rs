@@ -19,8 +19,7 @@ use std::time::Duration;
 
 /// Guard timings for the chat request path (see `chat::to_event_stream`).
 ///
-/// Fine-grained per-phase upstream timeouts (connect / total) arrive in M6;
-/// these two cover the M4 acceptance criteria.
+/// The connect and total timeouts of a call are the executor's (ADR 005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamGuards {
     /// How long to wait for the upstream's first sign of life before failing
@@ -30,6 +29,9 @@ pub struct StreamGuards {
     /// Idle interval after which a `: ping` SSE comment keeps intermediaries
     /// from reaping a silent stream.
     pub heartbeat_interval: Duration,
+    /// How long a stream that has started may go without a byte from the
+    /// upstream before it is ended with a terminal LM-3005 frame.
+    pub idle_timeout: Duration,
 }
 
 impl Default for StreamGuards {
@@ -37,6 +39,7 @@ impl Default for StreamGuards {
         Self {
             first_token_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(300),
         }
     }
 }
@@ -78,6 +81,8 @@ pub struct AppState {
     pub body_limit: usize,
     /// Most inputs one `/v1/embeddings` request may carry (`LM-1001` above).
     pub max_embedding_inputs: usize,
+    /// Pages reserved for a remote `/v1/ocr` document of unknown length.
+    pub ocr_remote_document_pages: u32,
     /// Guarded image-fetch policy for multimodal embeddings (M9). Default:
     /// disabled (a remote image URL yields `LM-2005`). Hot-swapped by config
     /// reload; take a per-request snapshot via
@@ -128,6 +133,10 @@ pub struct AppState {
     /// Every group's team provider key pools (BYOK), rebuilt by the reloader
     /// from the store; empty until auth loads them.
     pub team_pools: Arc<crate::byok::TeamPools>,
+    /// Tracks every open accounting record (background token recounts
+    /// included), so a shutdown can wait for the last one to be settled
+    /// before its final flush (ADR 030).
+    pub open_accounting: tokio_util::task::TaskTracker,
 }
 
 impl AppState {
@@ -164,6 +173,7 @@ impl AppState {
             // `with_body_limit` once the real config is known (main.rs boot).
             body_limit: 10 * 1024 * 1024,
             max_embedding_inputs: crate::config::DEFAULT_MAX_EMBEDDING_INPUTS,
+            ocr_remote_document_pages: crate::config::DEFAULT_OCR_REMOTE_DOCUMENT_PAGES,
             image_fetch: Arc::new(ArcSwap::from_pointee(ImageFetchPolicy::default())),
             image_rescale: Arc::new(ArcSwap::from_pointee(ImageRescale::default())),
             reload_trigger: None,
@@ -172,6 +182,7 @@ impl AppState {
             token_counter: Arc::new(ArcSwap::from_pointee(TokenCounter::Heuristic)),
             webhooks: None,
             team_pools: Arc::new(crate::byok::TeamPools::default()),
+            open_accounting: tokio_util::task::TaskTracker::new(),
         }
     }
 
@@ -280,6 +291,13 @@ impl AppState {
     #[must_use]
     pub fn with_max_embedding_inputs(mut self, max: usize) -> Self {
         self.max_embedding_inputs = max;
+        self
+    }
+
+    /// Set the pages reserved for a remote OCR document of unknown length.
+    #[must_use]
+    pub fn with_ocr_remote_document_pages(mut self, pages: u32) -> Self {
+        self.ocr_remote_document_pages = pages;
         self
     }
 

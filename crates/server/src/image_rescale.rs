@@ -23,11 +23,13 @@ use lumen_core::{
 use lumen_providers::image_rescale::{
     fit, probe, ImageInfo, ImageLocation, Outcome, Rescaled, Rescaler, MAX_MAX_SIDE, MIN_MAX_SIDE,
 };
+use lumen_router::executor::Link;
 use lumen_telemetry::ImageRescaleMetrics;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::accounting::Accounting;
 use crate::config::Config;
 use crate::images::ImageJob;
 use crate::state::AppState;
@@ -561,28 +563,40 @@ impl RescalePlan {
         })
     }
 
-    /// The input estimate to reserve before the call, which what is sent
-    /// cannot exceed: the largest of the attempts, since any of them may
-    /// serve, with each image at its original size when that counts more,
-    /// since rescaling it may fail.
+    /// The input estimate to reserve for `attempt`, which what it sends
+    /// cannot exceed: each image counts at its original size when that is
+    /// more, since rescaling it may fail.
     #[must_use]
-    pub fn reserve(&self, flat: u64) -> u64 {
-        let attempts = self.0.as_deref().map_or(0, |active| active.attempts.len());
-        (0..attempts)
-            .map(|attempt| {
-                self.count(attempt, flat, |image, max_side| {
-                    if image.to_download {
-                        return Some(image.tokens(MOST_TOKENS_SIZE));
-                    }
-                    let info = image.info?;
-                    let original = image.tokens((info.width, info.height));
-                    let rescaled =
-                        max_side.map_or(0, |side| image.tokens(fit(info.width, info.height, side)));
-                    Some(original.max(rescaled))
-                })
-            })
-            .max()
-            .unwrap_or(flat)
+    pub fn reserve(&self, attempt: usize, flat: u64) -> u64 {
+        self.count(attempt, flat, |image, max_side| {
+            if image.to_download {
+                return Some(image.tokens(MOST_TOKENS_SIZE));
+            }
+            let info = image.info?;
+            let original = image.tokens((info.width, info.height));
+            let rescaled =
+                max_side.map_or(0, |side| image.tokens(fit(info.width, info.height, side)));
+            Some(original.max(rescaled))
+        })
+    }
+
+    /// Tell `accounting` what a call to each target is expected to use, for
+    /// one whose outcome stays unknown (ADR 030), from the `flat` estimates of
+    /// the input and, on an image call, of its image part. Call it once the
+    /// first attempt's images are done; the others count as planned.
+    pub fn expect(
+        &self,
+        accounting: &mut Accounting,
+        links: &[Link],
+        flat: u64,
+        flat_images: Option<u64>,
+    ) {
+        for (i, link) in links.iter().enumerate() {
+            if self.target(i).is_some() {
+                let images = flat_images.map_or(0, |flat| self.estimate(i, flat));
+                accounting.expect_tokens_on(&link.model_id, self.estimate(i, flat), images);
+            }
+        }
     }
 
     /// Rescale the images of `attempt`, unless an attempt with the same
