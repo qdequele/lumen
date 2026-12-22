@@ -349,6 +349,12 @@ async fn embed_upstream(
     let completion = provider.embed_completion(req, cancel.clone()).await?;
     let returned = completion.vector_count();
     if returned != expected {
+        // The provider billed the call: what it reported is settled (ADR 030).
+        let usage = match &completion {
+            EmbedCompletion::Passthrough(upstream) => upstream.usage(),
+            EmbedCompletion::Typed(response) => &response.usage,
+        };
+        lumen_core::attempt::note_refused_usage(u64::from(usage.prompt_tokens), 0);
         return Err(ProviderError::Translation(format!(
             "embedding count {returned} != input count {expected}"
         )));

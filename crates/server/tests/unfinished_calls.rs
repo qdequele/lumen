@@ -454,6 +454,29 @@ async fn a_split_request_to_an_unreachable_provider_costs_nothing() {
     assert_eq!(gw.entry.spent_micro(), 0);
 }
 
+#[tokio::test]
+async fn an_unusable_embedding_answer_settles_the_usage_it_reported() {
+    let upstream = mock(ResponseTemplate::new(200).set_body_json(json!({
+        "object": "list", "model": "embed", "data": [],
+        "usage": { "prompt_tokens": 777, "total_tokens": 777 }
+    })))
+    .await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let resp = gw
+        .post(&base, "/v1/embeddings", &embed("first", 2))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 502);
+    let rows = gw.rows(1).await;
+    assert_eq!(
+        rows[0],
+        ("main/embed".to_owned(), 777, 0, false, 777.0, 502)
+    );
+    assert_eq!(gw.entry.spent_micro(), 777 * DOLLAR);
+}
+
 /// An upstream that streams `frames`, then stays silent with the stream open.
 async fn endless_stream(frames: &'static [&'static str]) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
