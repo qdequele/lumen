@@ -270,6 +270,21 @@ async fn asking_again_for_a_project_group_returns_the_same_one() {
             "{refused}"
         );
     }
+
+    // A budget is compared with the group's current one, not the first asked.
+    let path = format!("/admin/groups/{id}");
+    let (status, _) = gw
+        .call(Method::PATCH, &path, json!({"budget_max": 5.0}))
+        .await;
+    assert_eq!(status, 200);
+    for (budget, expected) in [(None, 200), (Some(5.0), 200), (Some(6.0), 400)] {
+        let mut body = json!({"name": "lab-project", "parent_id": lease, "project_ref": PROJECT});
+        if let Some(budget) = budget {
+            body["budget_max"] = json!(budget);
+        }
+        let (status, answer) = gw.call(Method::POST, "/admin/groups", body).await;
+        assert_eq!(status, expected, "{budget:?}: {answer}");
+    }
 }
 
 #[tokio::test]

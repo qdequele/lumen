@@ -36,8 +36,10 @@ All notable changes to LUMEN are documented here. The format is based on
 - A path called with a method it does not take answers `405 LM-1005` (new
   code) in the usual error envelope, with the `Allow` header.
 - `POST /admin/groups` for a project that already has a live project group
-  under the same parent answers `200` with that group, unchanged, so a create
-  whose answer was lost can be sent again.
+  answers `200` with that group, unchanged, when `parent_id`, `project_ref`
+  and `name` are the same and `budget_max` is absent or equal to the group's
+  current one, so a create whose answer was lost can be sent again. Any other
+  create for that project stays `400 LM-1001`.
 - `x-request-id` is kept only when it is 1 to 128 characters of
   `[A-Za-z0-9._-]`; anything else is replaced with a generated id.
 - **Team keys fail closed at boot.** A stored team or platform key that cannot

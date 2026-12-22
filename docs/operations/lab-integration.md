@@ -211,9 +211,13 @@ lab-<account>          lease: account_ref, the team's credits
   (`X-Lumen-Account-Ref`), `POST /admin/groups` with
   `{"name": ..., "parent_id": "<lease id>", "project_ref": "<project uuid>",
   "budget_max": <optional cap in USD>}`. The parent must be a top-level group
-  with an `account_ref`; one live project group per project (a second one is
-  `400 LM-1001`; deleting it frees the project). `project_ref` must be a
-  UUID (`400 LM-1001` otherwise), is stored in canonical lowercase, is returned by the group routes, and never changes.
+  with an `account_ref`; one live project group per project (deleting it
+  frees the project). Sending the create again answers `200` with the
+  existing group, unchanged, when the parent, project and `name` are the same
+  and `budget_max` is absent or equal to the group's current one; any other
+  create for that project is `400 LM-1001`, and the message names the group.
+  After a lost answer, retry without `budget_max` if the cap may have changed
+  since. `project_ref` must be a UUID (`400 LM-1001` otherwise), is stored in canonical lowercase, is returned by the group routes, and never changes.
 - **Setting the project's cap.** `PATCH /admin/groups/{project group id}`
   with `budget_max` (or `POST .../grant`), with the account scope only. A
   project group with no `budget_max` is bounded by the lease alone.

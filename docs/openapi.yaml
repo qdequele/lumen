@@ -791,7 +791,7 @@ components:
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: string, minLength: 1, maxLength: 128, description: "Forced to the header's account on a scoped call (any other value is 400 `LM-1001`); a UUID while [usage_events] is on. Not allowed with `parent_id`: a sub-group takes its parent's (400 `LM-1001`)." }
         parent_id: { type: string, description: "Create a sub-group of this live group (ADR 020). The parent must be top-level or a direct child of a top-level group (three levels at most, ADR 029), else 400 `LM-1001`. On a scoped call the parent must be the account's, and the project's under `X-Lumen-Project-Ref` (otherwise 404 `LM-1003`); an unknown parent is 400 `LM-1001`. Never changes after creation." }
-        project_ref: { type: string, format: uuid, description: "Make this group the project group of a Lab project (ADR 029): a UUID (any case, stored lowercase; anything else is 400 `LM-1001`), and requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project. Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
+        project_ref: { type: string, format: uuid, description: "Make this group the project group of a Lab project (ADR 029): a UUID (any case, stored lowercase; anything else is 400 `LM-1001`), and requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project (repeating the same create answers 200 with it, any other is 400 `LM-1001`). Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
     GroupPatch:
       type: object
       additionalProperties: false
@@ -1564,7 +1564,7 @@ paths:
         "500": { $ref: "#/components/responses/Error" }
     post:
       summary: Create a budget group (a Lab account's lease when `account_ref` is set)
-      description: One live project group per account and `project_ref`. Asking again for the one that exists, with the same `parent_id`, answers 200 with it, unchanged, so a create whose answer was lost can be sent again.
+      description: One live project group per account and `project_ref`. Sending the create again answers 200 with the group that exists, unchanged, when `parent_id`, `project_ref` and `name` are the same and `budget_max` is absent or equal to the group's current one, so a create whose answer was lost can be sent again. Any other create for that project is 400 `LM-1001`, and the message names the group.
       operationId: createGroup
       security: [{ masterKey: [] }]
       requestBody:
@@ -1572,7 +1572,7 @@ paths:
         content:
           application/json: { schema: { $ref: "#/components/schemas/NewGroup" } }
       responses:
-        "200": { description: "The project group that already exists.", content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
+        "200": { description: "The project group that already exists, when the request repeats its creation.", content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "201": { description: The group., content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
