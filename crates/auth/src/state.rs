@@ -57,6 +57,9 @@ const CACHE_LINE: usize = 128;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const CACHE_LINE: usize = 64;
 
+/// Most refused requests one key logs in a minute.
+const MAX_LOGGED_REFUSALS: i64 = 60;
+
 /// Nano-USD in one micro-USD.
 const NANO_PER_MICRO: i64 = 1_000;
 
@@ -515,6 +518,8 @@ pub struct KeyEntry {
     /// Packed quota windows: minute in the high 32 bits, count in the low 32.
     rpm_window: AtomicU64,
     tpm_window: AtomicU64,
+    /// Refusals logged this minute; see [`log_refusal`](Self::log_refusal).
+    refusal_window: AtomicU64,
     /// Spend changed since the last flush.
     dirty: AtomicBool,
     /// Human-readable label, carried so a webhook payload can name the key
@@ -591,6 +596,7 @@ impl KeyEntry {
             disabled: AtomicBool::new(record.disabled),
             rpm_window: AtomicU64::new(0),
             tpm_window: AtomicU64::new(0),
+            refusal_window: AtomicU64::new(0),
             dirty: AtomicBool::new(false),
             name: ArcSwap::from_pointee(record.name.clone()),
             signals,
@@ -867,6 +873,15 @@ impl KeyEntry {
 
     fn usable(&self, now: i64) -> bool {
         !self.disabled.load(Ordering::SeqCst) && now < self.expires_at.load(Ordering::SeqCst)
+    }
+
+    /// Whether one more request refused at admission gets its own usage-log
+    /// row: the first [`MAX_LOGGED_REFUSALS`] of the minute do. A refusal
+    /// costs its sender nothing, and every key shares the log. Lock-free.
+    #[must_use]
+    pub fn log_refusal(&self, now: i64) -> bool {
+        let minute = now.div_euclid(60);
+        bump_window(&self.refusal_window, minute, MAX_LOGGED_REFUSALS, 1)
     }
 
     /// Admit one request: bump the RPM and TPM windows, then atomically

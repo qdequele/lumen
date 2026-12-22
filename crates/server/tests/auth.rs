@@ -1037,6 +1037,53 @@ async fn rejected_requests_land_in_the_usage_log_with_the_rejection_status() {
     assert!(upstream.received_requests().await.expect("reqs").is_empty());
 }
 
+/// Refusals are free and fast, and the usage log is shared: past 60 a minute
+/// a key's refusals are counted, not logged, and served requests always are.
+#[tokio::test]
+async fn a_key_logs_a_bounded_number_of_refusals_a_minute() {
+    let upstream = MockServer::start().await;
+    mount_openai_embeddings(&upstream, 1).await;
+    let h = spawn_auth(full_registry(&upstream.uri()), &[]).await;
+    let refused = h.create_key(Some(0.5), None, None).await;
+    let served = h.create_key(None, None, None).await;
+    let post = |key: &str| {
+        h.client
+            .post(format!("{}/v1/embeddings", h.base))
+            .bearer_auth(key)
+            .json(&embed_body())
+            .send()
+    };
+    for _ in 0..200 {
+        assert_eq!(post(&refused).await.expect("send").status(), 402);
+    }
+    assert_eq!(post(&served).await.expect("send").status(), 200);
+
+    // The served row is the last one queued: once it is there, all are.
+    let mut dump = String::new();
+    for _ in 0..200 {
+        dump = h.store.debug_dump().await.expect("dump");
+        if dump.contains("|200|") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dump.contains("|200|"), "the served request is logged");
+    // The minute may turn over during the loop: at most two windows.
+    let logged = dump.matches("|402|").count();
+    assert!((60..=120).contains(&logged), "{logged}");
+    let metrics = h
+        .client
+        .get(format!("{}/metrics", h.base))
+        .send()
+        .await
+        .expect("send")
+        .text()
+        .await
+        .expect("text");
+    let unlogged = format!("lumen_usage_refusals_unlogged_total {}", 200 - logged);
+    assert!(metrics.contains(&unlogged), "{unlogged}\n{metrics}");
+}
+
 #[tokio::test]
 async fn a_quota_rejection_is_also_logged() {
     // M5 point 3, the 429 variant: after the RPM cap is hit, the refused

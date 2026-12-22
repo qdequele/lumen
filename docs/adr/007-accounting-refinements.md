@@ -106,3 +106,12 @@ A request whose estimate alone is over the key's `tpm_limit` can never be
 admitted, so it is `LM-1001` (400) with both numbers in the message, not a 429
 whose `Retry-After` sends clients into a retry loop. It consumes no quota, like
 any request refused at admission.
+
+## Amendment 2026-12-22 - refusal rows are bounded
+
+Decision 3 logged every refusal. A refusal costs its sender nothing and takes
+microseconds, while the channel and the database file are shared by every key.
+A key now logs its first 60 refusals of a minute (one atomic window on the key
+entry, like the quotas); the rest increment
+`lumen_usage_refusals_unlogged_total`. 60 keeps every refusal of an ordinary
+client, and shows a looping one for what it is.

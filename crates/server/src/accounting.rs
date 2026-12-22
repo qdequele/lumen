@@ -284,14 +284,20 @@ impl Accounting {
                         // per-key rejection analytics work, via the same
                         // non-blocking channel as successful requests (never a
                         // synchronous DB write on the request path).
-                        Self::log_rejection(
-                            state,
-                            target,
-                            entry.id(),
-                            group_id,
-                            metadata.as_ref(),
-                            error.http_status(),
-                        );
+                        // Bounded per key and minute, so refusals never
+                        // crowd served requests out of the log (ADR 007).
+                        if entry.log_refusal(now_unix()) {
+                            Self::log_rejection(
+                                state,
+                                target,
+                                entry.id(),
+                                group_id,
+                                metadata.as_ref(),
+                                error.http_status(),
+                            );
+                        } else {
+                            state.tokens.inc_refusal_unlogged();
+                        }
                         return Err(error);
                     }
                 }

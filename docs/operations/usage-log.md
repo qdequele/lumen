@@ -41,6 +41,13 @@ status) with the model and the provider called, so `GET /admin/usage` counts
 it as well. See
 [Token accounting](token-accounting.md#how-estimation-works).
 
+A request refused at admission (`402`, `429`, or `400` over the key's whole
+`tpm_limit`) has a status-only row, for the first **60 refusals a minute of
+each key**. The rest are only counted, in
+`lumen_usage_refusals_unlogged_total`: a client looping on refusals must not
+crowd served requests out of the log. Refusal counts from this log are
+therefore a minimum for such a key.
+
 Rows age out on their own: an hourly task purges `usage_log` rows older than
 `retention_days` days. It deletes oldest first, 5000 rows per statement, so
 a large backlog never holds the SQLite write lock long enough to stall the

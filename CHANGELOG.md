@@ -78,6 +78,10 @@ All notable changes to LUMEN are documented here. The format is based on
 - A request estimated at more tokens than its key's whole `tpm_limit` is a
   `400 LM-1001` giving the estimate and the limit, instead of a
   `429 LM-4003` with a `Retry-After`: waiting could not help.
+- The usage log keeps at most 60 refused requests (`402`, `429`) per key and
+  minute; the rest are counted in the new
+  `lumen_usage_refusals_unlogged_total` metric, so served requests always have
+  room in the log.
 
 ### Fixed
 
