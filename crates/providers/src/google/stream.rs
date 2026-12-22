@@ -9,6 +9,9 @@
 //! (LM-3010 downstream). Translation state is bounded: a first-chunk flag and
 //! the ids only - content is never accumulated.
 
+use std::sync::Arc;
+
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError, Usage};
 use serde::Deserialize;
 use serde_json::json;
@@ -38,6 +41,9 @@ pub(super) struct GoogleTranslator {
     /// Set once any `functionCall` part was forwarded; a trailing Gemini
     /// `STOP` then maps to OpenAI's `tool_calls` rather than `stop`.
     saw_tool_call: bool,
+    /// The attempt this stream belongs to: told the running usage totals, for
+    /// a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl GoogleTranslator {
@@ -50,6 +56,7 @@ impl GoogleTranslator {
             next_tool_index: 0,
             tool_call_id_prefix: new_tool_call_id_prefix(),
             saw_tool_call: false,
+            attempt: attempt::current(),
         }
     }
 
@@ -107,6 +114,11 @@ impl SseTranslator for GoogleTranslator {
         ) {
             self.finished = true;
             return Err(err);
+        }
+
+        let usage = parsed.usage_metadata.map(GeminiUsage::into_usage);
+        if let (Some(attempt), Some(usage)) = (&self.attempt, &usage) {
+            attempt.note_stream_usage(*usage);
         }
 
         let mut items = Vec::new();
@@ -186,7 +198,6 @@ impl SseTranslator for GoogleTranslator {
 
         if finish.is_some() {
             // The final fragment: emit the finish/usage chunk, then terminate.
-            let usage = parsed.usage_metadata.map(GeminiUsage::into_usage);
             items.push(StreamItem::Chunk(self.chunk(
                 ChatDelta::default(),
                 finish,
@@ -544,5 +555,23 @@ mod tests {
         assert_eq!(first.len(), 1);
         let again = t.translate(&event(serde_json::json!({}))).expect("ok");
         assert!(again.is_empty(), "{again:?}");
+    }
+
+    /// ADR 030: the running usage totals are reported with every fragment, so
+    /// a stream cut before its last one is settled with them.
+    #[tokio::test]
+    async fn a_stream_reports_its_running_usage() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async {
+            GoogleTranslator::new("g", "google-test")
+        })
+        .await;
+        t.translate(&event(serde_json::json!({
+            "candidates": [{ "content": { "parts": [{ "text": "Hel" }], "role": "model" } }],
+            "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 2, "totalTokenCount": 52 }
+        })))
+        .expect("translates");
+        let usage = attempt.stream_usage().expect("reported");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (50, 2));
     }
 }

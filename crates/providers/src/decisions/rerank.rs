@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::stream::{self, StreamExt, TryStreamExt};
+use lumen_core::attempt::{self, Spent};
 use lumen_core::decisions::{
     Answer, ChoiceOption, ChoiceValue, DecisionLimits, DecisionRequest, DecisionResponse, Input,
     Level, PredicateCriteria, Question, QuestionKind, Text,
@@ -610,10 +611,22 @@ impl DecisionRerankProvider {
 
         let responses: Vec<DecisionResponse> = stream::iter(calls.clone())
             .map(|range| {
-                let (state, cancel) = (&state, cancel.clone());
+                let (state, costs, cancel) = (&state, &costs, cancel.clone());
                 async move {
+                    // Reported on its own, so a request that fails on another
+                    // call still settles this one (ADR 030).
+                    let documents: u64 = costs[range.clone()].iter().sum();
                     let batch = Self::batch(req, state, strategy, range)?;
-                    self.inner.decide(batch, cancel).await
+                    let call = attempt::sub_call(Spent {
+                        tokens_in: state_tokens.saturating_add(documents),
+                        ..Spent::default()
+                    });
+                    let result = self.inner.decide(batch, cancel).await;
+                    match &result {
+                        Ok(response) => call.completed(reported_tokens(response)),
+                        Err(error) => call.failed(error),
+                    }
+                    result
                 }
             })
             .buffered(limits.pack.concurrency.max(1))
@@ -715,6 +728,11 @@ impl DecisionRerankProvider {
                 if let Some(hook) = &self.on_refusal {
                     hook(1);
                 }
+                // Answered and billed: settled although the client gets an
+                // error (ADR 030).
+                if let Some((tokens_in, tokens_out)) = reported_tokens(&response) {
+                    attempt::note_refused_usage(tokens_in, tokens_out);
+                }
                 return Err(ProviderError::ContentFiltered {
                     provider: self.provider_name.clone(),
                     status: 200,
@@ -751,6 +769,13 @@ impl DecisionRerankProvider {
 struct UsageSum {
     total: u32,
     incomplete: bool,
+}
+
+/// The tokens an answered call is billed for, when the upstream reported them:
+/// input only, like the rerank it serves.
+fn reported_tokens(response: &DecisionResponse) -> Option<(u64, u64)> {
+    let usage = response.usage.as_ref()?;
+    Some((u64::from(usage.input_tokens), 0))
 }
 
 impl UsageSum {

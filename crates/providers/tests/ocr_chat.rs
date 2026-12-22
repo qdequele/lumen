@@ -766,3 +766,29 @@ fn the_prompt_never_shows_in_debug() {
     let shown = format!("{config:?}");
     assert!(!shown.contains("SECRET"), "{shown}");
 }
+
+/// ADR 030: a filtered reply was answered and billed, so the usage it carries
+/// is reported although the client gets an error.
+#[tokio::test]
+async fn a_filtered_reply_reports_the_usage_it_carries() {
+    use lumen_core::attempt::{scope, Attempt, Spent, Unfinished};
+    let mock = MockServer::start().await;
+    let usage = json!({ "prompt_tokens": 25_000, "completion_tokens": 3, "total_tokens": 25_003 });
+    mount_chat(&mock, completion(&json!(""), "content_filter", Some(usage))).await;
+    let attempt = std::sync::Arc::new(Attempt::default());
+    let ocr = adapter(openai(&mock), ChatOcrConfig::default());
+    let error = scope(
+        std::sync::Arc::clone(&attempt),
+        ocr.ocr(image(), CancellationToken::new()),
+    )
+    .await
+    .expect_err("filtered");
+    assert_eq!(
+        attempt.unfinished(Some(&error)),
+        Unfinished::Calls(Spent {
+            tokens_in: 25_000,
+            tokens_out: 3,
+            ..Spent::default()
+        })
+    );
+}

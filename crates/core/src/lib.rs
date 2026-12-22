@@ -18,10 +18,12 @@
 //!   [`RerankProvider`] and [`DecisionProvider`] traits.
 //! * [`error`] - the [`ProviderError`] / [`GatewayError`] taxonomy.
 //! * [`capability`] - the [`Capability`] enum.
+//! * [`attempt`] - what one upstream attempt sent and got back (ADR 030).
 //! * [`release`] - the [`ReleaseDate`] a model was released.
 
 #![forbid(unsafe_code)]
 
+pub mod attempt;
 pub mod capability;
 pub mod chat;
 pub mod decisions;

@@ -24,9 +24,11 @@
 //!   (which could echo prompt text).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError, Usage};
 use serde::Deserialize;
 use serde_json::json;
@@ -51,6 +53,9 @@ pub(super) struct BedrockStreamTranslator {
     next_tool_index: u64,
     /// Set once a terminal marker was emitted; later events are ignored.
     finished: bool,
+    /// The attempt this stream belongs to: told the reasoning the client is
+    /// not sent, for a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl BedrockStreamTranslator {
@@ -63,6 +68,7 @@ impl BedrockStreamTranslator {
             tool_indices: HashMap::new(),
             next_tool_index: 0,
             finished: false,
+            attempt: attempt::current(),
         }
     }
 
@@ -202,6 +208,12 @@ impl BedrockStreamTranslator {
                     }));
                     Ok(vec![StreamItem::Chunk(self.chunk(delta, None, None))])
                 } else {
+                    // Reasoning has no OpenAI equivalent, but it is billed.
+                    if let (Some(attempt), Some(reasoning)) =
+                        (&self.attempt, delta.reasoning_content)
+                    {
+                        attempt.note_hidden_output(reasoning.text.map_or(0, |t| t.len()));
+                    }
                     Ok(Vec::new())
                 }
             }
@@ -313,6 +325,14 @@ struct Delta {
     text: Option<String>,
     #[serde(rename = "toolUse", default)]
     tool_use: Option<ToolUseDelta>,
+    #[serde(rename = "reasoningContent", default)]
+    reasoning_content: Option<ReasoningDelta>,
+}
+
+#[derive(Deserialize)]
+struct ReasoningDelta {
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -649,5 +669,18 @@ mod tests {
             )))
             .expect("ignored");
         assert!(late.is_empty(), "{late:?}");
+    }
+
+    /// ADR 030: reasoning the client is not sent is still billed output.
+    #[tokio::test]
+    async fn a_stream_reports_its_reasoning() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async { translator() }).await;
+        let delta = event_frame(
+            "contentBlockDelta",
+            r#"{"delta":{"reasoningContent":{"text":"hmmm"}},"contentBlockIndex":0}"#,
+        );
+        assert_eq!(feed(&mut t, &[delta]).len(), 0);
+        assert_eq!(attempt.hidden_output(), 4);
     }
 }

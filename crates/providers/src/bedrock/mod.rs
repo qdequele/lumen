@@ -331,6 +331,7 @@ impl BedrockProvider {
         let builder = self.signed_request(path, body_bytes)?;
         let provider = &self.provider_name;
         let call = async {
+            lumen_core::attempt::mark_sent();
             let response = builder
                 .send()
                 .await
@@ -363,6 +364,7 @@ impl BedrockProvider {
         let builder = self.signed_request(path, body_bytes)?;
         let provider = self.provider_name.clone();
         let call = async {
+            lumen_core::attempt::mark_sent();
             let response = builder
                 .send()
                 .await

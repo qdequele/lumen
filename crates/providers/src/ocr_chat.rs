@@ -405,6 +405,14 @@ fn page_from_reply(
             .get("refusal")
             .is_some_and(|refusal| !refusal.is_null());
     if filtered || refused {
+        // The reply was answered and billed: its reported tokens are settled
+        // although the client gets an error (ADR 030).
+        if let Some(u) = response.usage.filter(|u| u.estimated != Some(true)) {
+            lumen_core::attempt::note_refused_usage(
+                u64::from(u.prompt_tokens),
+                u64::from(u.completion_tokens),
+            );
+        }
         return Err(ProviderError::ContentFiltered {
             provider: provider.to_owned(),
             status: 400,

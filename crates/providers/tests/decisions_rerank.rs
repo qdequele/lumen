@@ -787,3 +787,37 @@ async fn gemini_decision_models_rerank_through_the_remap() {
         "{sent}"
     );
 }
+
+/// ADR 030: a rerank packed over several calls reports the calls that were
+/// answered before one of them failed.
+#[tokio::test]
+async fn a_partly_failed_rerank_reports_the_calls_that_completed() {
+    use lumen_core::attempt::{scope, Attempt, Unfinished};
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(EchoScores)
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400))
+        .mount(&mock)
+        .await;
+    let docs: Vec<String> = (0..20)
+        .map(|i| format!("{} #0.{i:02}", "x".repeat(8_000)))
+        .collect();
+    let attempt = Arc::new(Attempt::default());
+    // One call at a time on this target.
+    let provider = wrap(ollama(mock.uri()), RerankTemplate::default());
+    let error = scope(
+        Arc::clone(&attempt),
+        provider.rerank(request(&docs), CancellationToken::new()),
+    )
+    .await
+    .expect_err("the second call is refused");
+    let Unfinished::Calls(spent) = attempt.unfinished(Some(&error)) else {
+        panic!("the first call completed");
+    };
+    assert!(spent.tokens_in > 0 && !spent.estimated, "{spent:?}");
+    assert_eq!(mock.received_requests().await.expect("recorded").len(), 2);
+}

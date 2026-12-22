@@ -290,6 +290,7 @@ async fn open(
     cancel: &CancellationToken,
 ) -> Result<BoxStream<'static, Result<Bytes, ProviderError>>, ProviderError> {
     let call = async {
+        lumen_core::attempt::mark_sent();
         let response = builder
             .send()
             .await
@@ -332,6 +333,7 @@ async fn send_classified(
     classify: fn(&str, u16, Option<Duration>, &[u8]) -> ProviderError,
 ) -> Result<Bytes, ProviderError> {
     let call = async {
+        lumen_core::attempt::mark_sent();
         let response = builder
             .send()
             .await
