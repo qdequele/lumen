@@ -619,7 +619,7 @@ components:
                     value: { type: [string, boolean, integer] }
                     label: { type: string, description: "`score` answers only." }
                     probability: { type: number }
-              confidence: { type: number, description: "The highest probability when the upstream gave none." }
+              confidence: { type: number, description: "The highest probability when the upstream gave none; absent when it gave no probabilities either (`probabilities` is then empty)." }
         usage:
           type: object
           required: [input_tokens, input_tokens_details, output_tokens, output_tokens_details, total_tokens]

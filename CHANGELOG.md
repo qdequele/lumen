@@ -98,6 +98,8 @@ All notable changes to LUMEN are documented here. The format is based on
   (`fec0::/10`) and IPv6 documentation addresses are treated as non-public. An
   image URL whose host is an IPv6 address is fetched, or refused with
   `LM-2006` when the address is not public.
+- Decisions: a choice whose probability the upstream did not send is returned
+  with an empty `probabilities` and no `confidence`, not with zeros.
 
 ## [0.16.0] - 2026-12-17
 

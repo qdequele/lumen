@@ -174,7 +174,8 @@ When the upstream is not OpenAI, `usage` is completed to OpenAI's schema so
 typed SDKs deserialize it, and `"estimated": true` is added only when LUMEN
 estimated the count. The OpenAI SDKs type `confidence` as required on `choice`
 and `score` answers: when the upstream gave none, LUMEN uses the highest
-probability.
+probability. An upstream that sends no probability for its choice gets an empty
+`probabilities` and no `confidence`: LUMEN never makes one up.
 
 With the OpenAI SDK, point `base_url` at LUMEN (use an SDK release that
 includes `client.decisions`):
