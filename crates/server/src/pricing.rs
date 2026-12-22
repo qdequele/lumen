@@ -17,7 +17,6 @@
 //! the input rate, so a config that sets neither prices exactly as before.
 
 use crate::config::Config;
-use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 /// Reserved output tokens for the pre-call budget estimate when the client
@@ -54,41 +53,6 @@ pub struct CostTable {
     /// Per-image prices by lowercase requested size, for the models that set
     /// `cost_per_image_by_size`.
     image_sizes: HashMap<String, HashMap<String, f64>>,
-}
-
-/// The request fields that choose an image's size, across vendors.
-const IMAGE_SIZE_FIELDS: &[&str] = &["image_size", "size", "resolution"];
-
-/// The sizes an image request names, lowercase: every one of
-/// [`IMAGE_SIZE_FIELDS`] it sets (at the top level or in OpenRouter's
-/// `image_config`), and `<width>x<height>` when it sets either side.
-fn requested_image_sizes(extra: &Map<String, Value>) -> Vec<String> {
-    let show = |v: &Value| match v {
-        Value::String(s) => s.trim().to_ascii_lowercase(),
-        other => other.to_string(),
-    };
-    let set = |map: &Map<String, Value>, field: &str| -> Option<String> {
-        map.get(field).filter(|v| !v.is_null()).map(show)
-    };
-    let mut sizes = Vec::new();
-    for map in [
-        Some(extra),
-        extra.get("image_config").and_then(Value::as_object),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        sizes.extend(IMAGE_SIZE_FIELDS.iter().filter_map(|f| set(map, f)));
-        let (width, height) = (set(map, "width"), set(map, "height"));
-        if width.is_some() || height.is_some() {
-            sizes.push(format!(
-                "{}x{}",
-                width.unwrap_or_default(),
-                height.unwrap_or_default()
-            ));
-        }
-    }
-    sizes
 }
 
 impl CostTable {
@@ -248,20 +212,22 @@ impl CostTable {
         })
     }
 
-    /// The price of one image of a request whose other body fields are
-    /// `extra` (ADR 024): `cost_per_image`, or the price of the size it names
-    /// when the model prices sizes (the highest, if it names several).
+    /// The price of one image of a request that asks its provider for `sizes`
+    /// (`ImageProvider::requested_sizes`, ADR 024): `cost_per_image`, or the
+    /// price of the size when the model prices sizes (the highest of
+    /// several). `auto` leaves the choice to the model and names none.
     ///
     /// # Errors
     /// The sizes the model prices, when the request names another one:
     /// serving it would bill a price the operator never set.
-    pub fn image_unit_price(&self, model: &str, extra: &Map<String, Value>) -> Result<f64, String> {
+    pub fn image_unit_price(&self, model: &str, sizes: &[String]) -> Result<f64, String> {
         let base = self.prices.get(model).map_or(0.0, |p| p.image);
         let Some(priced) = self.image_sizes.get(model) else {
             return Ok(base);
         };
         let mut price: Option<f64> = None;
-        for size in requested_image_sizes(extra) {
+        let sizes = sizes.iter().map(|size| size.trim().to_ascii_lowercase());
+        for size in sizes.filter(|size| size != "auto" || priced.contains_key("auto")) {
             let Some(p) = priced.get(&size) else {
                 let mut offered: Vec<&str> = priced.keys().map(String::as_str).collect();
                 offered.sort_unstable();
@@ -526,7 +492,7 @@ mod tests {
             cost_per_1m_input = 1.0
             "#,
         );
-        let unit = |model: &str| t.image_unit_price(model, &Map::new()).expect("a price");
+        let unit = |model: &str| t.image_unit_price(model, &[]).expect("a price");
         assert!((unit("xai/img") - 0.04).abs() < 1e-12);
         assert!(t.token_cost("xai/img", 1000, 1000).abs() < f64::EPSILON);
         assert!(unit("xai/chat").abs() < f64::EPSILON);

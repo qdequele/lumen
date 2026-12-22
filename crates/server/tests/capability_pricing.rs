@@ -58,6 +58,11 @@ fn config(upstream: &str) -> Config {
         id = "openai/flat-image"
         capabilities = ["image_generation"]
         cost_per_1m_input = 1000000.0
+        [[providers.models]]
+        id = "openai/sized-image"
+        capabilities = ["image_generation"]
+        cost_per_image = 1.0
+        cost_per_image_by_size = {{ "1024x1024" = 1.0, "1024x1536" = 1.5 }}
 
         [[providers]]
         name = "google"
@@ -211,6 +216,11 @@ async fn decision_output_is_charged_at_its_own_price_when_set() {
 }
 
 async fn edit(model: &str) -> (Value, (i64, i64, f64)) {
+    let details = json!({ "text_tokens": 10, "image_tokens": 1000 });
+    edit_with_details(model, details).await
+}
+
+async fn edit_with_details(model: &str, details: Value) -> (Value, (i64, i64, f64)) {
     let h = spawn().await;
     mount(
         &h,
@@ -220,7 +230,7 @@ async fn edit(model: &str) -> (Value, (i64, i64, f64)) {
             "data": [{ "b64_json": "iVBORw0KGgo=" }],
             "usage": {
                 "input_tokens": 1010, "output_tokens": 100, "total_tokens": 1110,
-                "input_tokens_details": { "text_tokens": 10, "image_tokens": 1000 }
+                "input_tokens_details": details
             }
         }),
     )
@@ -255,7 +265,22 @@ async fn image_input_costs_the_input_price_when_no_image_price_is_set() {
 }
 
 async fn generate(model: &str, size: Option<&str>) -> Result<f64, Value> {
+    let fields = size.map_or(json!({}), |s| json!({ "image_size": s }));
+    generate_with(model, fields).await.map(|(cost, _)| cost)
+}
+
+/// The settled cost of a request for two images with these extra fields, and
+/// the body the upstream got.
+async fn generate_with(model: &str, fields: Value) -> Result<(f64, Value), Value> {
     let h = spawn().await;
+    mount(
+        &h,
+        "/images/generations",
+        json!({ "created": 1, "data": [
+            { "b64_json": "iVBORw0KGgo=" }, { "b64_json": "iVBORw0KGgo=" }
+        ] }),
+    )
+    .await;
     mount(
         &h,
         "/v1beta/interactions",
@@ -268,8 +293,8 @@ async fn generate(model: &str, size: Option<&str>) -> Result<f64, Value> {
     )
     .await;
     let mut body = json!({ "model": model, "prompt": "a fox", "n": 2 });
-    if let Some(size) = size {
-        body["image_size"] = json!(size);
+    for (name, value) in fields.as_object().expect("an object") {
+        body[name] = value.clone();
     }
     let (status, body) = h.post("/v1/images/generations", body).await;
     if status != 200 {
@@ -282,7 +307,43 @@ async fn generate(model: &str, size: Option<&str>) -> Result<f64, Value> {
             .is_empty());
         return Err(body);
     }
-    Ok(h.usage_row().await.2)
+    let sent = h.upstream.received_requests().await.expect("recorded");
+    let sent = sent[0].body_json().expect("a JSON body");
+    Ok((h.usage_row().await.2, sent))
+}
+
+#[tokio::test]
+async fn a_size_field_the_provider_does_not_send_is_neither_priced_nor_refused() {
+    for ignored in [
+        json!({ "size": "4K" }),
+        json!({ "size": "1024x1024" }),
+        json!({ "size": "auto" }),
+        json!({ "resolution": "4K", "width": 4096, "height": 4096 }),
+        json!({ "image_size": 4096 }),
+    ] {
+        let (cost, sent) = generate_with("google/image", ignored)
+            .await
+            .expect("served");
+        assert_eq!(cost, 2.0, "{sent}");
+        assert_eq!(sent["response_format"], json!({ "type": "image" }));
+    }
+    // The size sent is the one charged.
+    let both = json!({ "size": "1024x1024", "image_size": "4K" });
+    let (cost, sent) = generate_with("google/image", both).await.expect("served");
+    assert_eq!(cost, 8.0);
+    assert_eq!(sent["response_format"]["image_size"], "4K");
+}
+
+#[tokio::test]
+async fn an_openai_format_size_is_the_one_sent_and_auto_names_none() {
+    for (size, expected) in [("1024x1536", 3.0), ("auto", 2.0)] {
+        let (cost, sent) = generate_with("openai/sized-image", json!({ "size": size }))
+            .await
+            .expect("served");
+        assert_eq!((cost, &sent["size"]), (expected, &json!(size)));
+    }
+    let other = generate_with("openai/sized-image", json!({ "size": "4096x4096" })).await;
+    assert_eq!(other.unwrap_err()["error"]["code"], "LM-1001");
 }
 
 #[tokio::test]

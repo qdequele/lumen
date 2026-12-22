@@ -16,7 +16,8 @@ All notable changes to LUMEN are documented here. The format is based on
   upstream's `input_tokens_details`.
 - `cost_per_image_by_size` on a model: USD per generated image by requested
   size, used by the budget reservation and the settled cost. Once set, a size
-  it does not list is refused with `LM-1001`.
+  it does not list is refused with `LM-1001`. Only a size the provider sends
+  upstream counts (`image_size` on `google`), and `auto` names none.
 
 ### Changed
 

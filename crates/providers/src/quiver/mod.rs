@@ -249,6 +249,11 @@ impl ImageProvider for QuiverProvider {
         self.send("svgs/generations", &body, &cancel).await
     }
 
+    /// None: an SVG has no size, and no size field is sent.
+    fn requested_sizes(&self, _extra: &Map<String, Value>) -> Vec<String> {
+        Vec::new()
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }

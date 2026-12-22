@@ -1001,9 +1001,10 @@ components:
           example: { "1K": 0.0336, "4K": 0.113 }
           description: >-
             USD per generated image by requested size (`image_size`, `size`,
-            `resolution`, or `<width>x<height>`, in any case). Needs
-            `cost_per_image`, the price of a request that names no size. Once
-            set, a size it does not list is refused with `LM-1001`.
+            `resolution`, or `<width>x<height>`, in any case, among the fields
+            the provider sends upstream). Needs `cost_per_image`, the price of
+            a request that names no size or `auto`. Once set, a size it does
+            not list is refused with `LM-1001`.
         cost_per_minute: { type: number, minimum: 0, description: "USD per minute of audio, for speech-to-text models billed by duration. Added to the token cost." }
         cost_per_page: { type: number, minimum: 0, description: "USD per OCR'd page, for OCR models billed by page. Added to the token cost." }
         ocr_prompt:

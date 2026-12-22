@@ -113,9 +113,12 @@ cost_per_image = 0.0336
 cost_per_image_by_size = { "1K" = 0.0336, "4K" = 0.113 }
 ```
 
-The size is what the request puts in `image_size`, `size`, `resolution`, or
-`width` and `height` (as `1024x1536`), in any case. A request that names none
-costs `cost_per_image`. A size that is not listed is refused with `LM-1001`
+The size is the one the provider is asked for, in any case: `image_size` on
+`google`; `image_size`, `size`, `resolution`, or `width` and `height` (as
+`1024x1536`) on the kinds that forward the request body, except `size` on
+`together`; none on `quiver`. A field the provider does not take is neither
+charged nor refused. A request that names no size, or `auto`, costs
+`cost_per_image`. A size that is not listed is refused with `LM-1001`
 before any upstream call, on every target of a virtual model. Without
 `cost_per_image_by_size`, every size costs `cost_per_image`.
 

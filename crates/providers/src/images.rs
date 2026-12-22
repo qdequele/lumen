@@ -113,6 +113,35 @@ impl ImageDialect {
             Self::OpenRouter => None,
         }
     }
+
+    /// Every size `extra` names. The whole of it is forwarded, so each field
+    /// counts, in OpenRouter's `image_config` too, except `size` for
+    /// Together, whose models read `width` and `height` instead.
+    fn requested_sizes(self, extra: &Map<String, Value>) -> Vec<String> {
+        let fields: &[&str] = match self {
+            Self::Together => &["image_size", "resolution"],
+            _ => &["image_size", "size", "resolution"],
+        };
+        let set = |map: &Map<String, Value>, field: &str| match map.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(size)) => Some(size.clone()),
+            Some(other) => Some(other.to_string()),
+        };
+        let config = extra.get("image_config").and_then(Value::as_object);
+        let mut sizes = Vec::new();
+        for map in [Some(extra), config].into_iter().flatten() {
+            sizes.extend(fields.iter().filter_map(|field| set(map, field)));
+            let (width, height) = (set(map, "width"), set(map, "height"));
+            if width.is_some() || height.is_some() {
+                sizes.push(format!(
+                    "{}x{}",
+                    width.unwrap_or_default(),
+                    height.unwrap_or_default()
+                ));
+            }
+        }
+        sizes
+    }
 }
 
 /// An image provider for an OpenAI-format Images endpoint.
@@ -305,6 +334,10 @@ impl ImageProvider for OpenAiImageProvider {
         let url = format!("{}{edit_path}", self.base_url);
         self.send(&url, &body, req.output_format.as_deref(), &cancel)
             .await
+    }
+
+    fn requested_sizes(&self, extra: &Map<String, Value>) -> Vec<String> {
+        self.dialect.requested_sizes(extra)
     }
 
     fn image_provider_name(&self) -> &str {

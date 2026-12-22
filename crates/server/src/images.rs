@@ -215,7 +215,7 @@ async fn run(
         .map(|link| {
             let model = &link.model_id;
             pricing
-                .image_unit_price(model, job.extra())
+                .image_unit_price(model, &link.route.provider.requested_sizes(job.extra()))
                 .map_err(|sizes| {
                     lumen_core::GatewayError::InvalidRequest(format!(
                         "the requested image size is not available on model '{model}' \

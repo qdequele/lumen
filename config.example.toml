@@ -382,10 +382,12 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #   cost_per_image_by_size
 #                 optional prices (USD) per generated image by requested size,
 #                 e.g. { "2K" = 0.134, "4K" = 0.24 }. Needs cost_per_image, the
-#                 price when a request names no size. The size is what the
-#                 request puts in image_size, size, resolution or width and
-#                 height ("1024x1536"), in any case; a size not listed is
-#                 refused with LM-1001 before any upstream call.
+#                 price when a request names no size, or "auto". The size is
+#                 what the request puts in image_size, size, resolution or
+#                 width and height ("1024x1536"), in any case, among the
+#                 fields the provider sends upstream (google: image_size
+#                 only); a size not listed is refused with LM-1001 before any
+#                 upstream call.
 #   ocr_prompt / ocr_max_tokens / ocr_temperature
 #                 an "ocr" model on a kind served through its chat route
 #                 (every kind with chat but mistral): the prompt sent with

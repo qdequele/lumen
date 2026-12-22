@@ -58,8 +58,10 @@ on the same model**. Fallback targets still run.
 A single `cost_per_image` cannot follow vendors that charge several times
 more for a larger image. A model may set `cost_per_image_by_size`, a map from
 requested size to price. A size it does not list is refused (`LM-1001`)
-rather than billed at a price nobody set; a request without a size costs
-`cost_per_image`. OpenAI also prices the image part of an edit's input apart
+rather than billed at a price nobody set; a request without a size, or with
+`auto`, costs `cost_per_image`. Each provider says which sizes it sends
+upstream (`ImageProvider::requested_sizes`), and only those count: a field it
+drops is neither charged nor refused. OpenAI also prices the image part of an edit's input apart
 from its text: `cost_per_1m_image_input` applies to
 `usage.input_tokens_details.image_tokens`, and defaults to the input price.
 
