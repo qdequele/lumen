@@ -238,13 +238,13 @@ const REQUEST_ECHO_MARKERS: &[&str] = &["'input'", "\"input\"", "input_value", "
 /// glued to the text before it, `u003dhttps://`, is still a URL), `data:`
 /// only where it starts a word and is followed by a character that is not
 /// whitespace (so `Invalid data: ...` or `...base64.data: The image ...` is
-/// prose, not a URI). Only the calls that carry a document cut there (OCR,
-/// ADR 027 D13 and D15, through [`with_error_detail_cuts`]): elsewhere an upstream's URL (a docs link, a
-/// console page) stays readable on purpose.
+/// prose, not a URI). Every logged upstream message is cut there: chat and
+/// embedding calls carry client image URLs, and OCR calls documents (ADR 016,
+/// ADR 027 D13 and D15).
 pub const DOCUMENT_URL_MARKERS: &[&str] = &["http://", "https://", "data:"];
 
 tokio::task_local! {
-    /// Extra cut markers for the upstream error details logged while a
+    /// The cut markers for the upstream error details logged while a
     /// [`with_error_detail_cuts`] future runs.
     static EXTRA_DETAIL_CUTS: &'static [&'static str];
 }
@@ -262,10 +262,12 @@ pub async fn with_error_detail_cuts<F: Future>(
     EXTRA_DETAIL_CUTS.scope(markers, fut).await
 }
 
-/// The extra cut markers of the running [`with_error_detail_cuts`] scope,
-/// none outside one.
+/// The cut markers of the running [`with_error_detail_cuts`] scope,
+/// [`DOCUMENT_URL_MARKERS`] outside one.
 fn ambient_detail_cuts() -> &'static [&'static str] {
-    EXTRA_DETAIL_CUTS.try_with(|m| *m).unwrap_or(&[])
+    EXTRA_DETAIL_CUTS
+        .try_with(|m| *m)
+        .unwrap_or(DOCUMENT_URL_MARKERS)
 }
 
 /// The upstream's own error message, made safe for the log: the vendor's
@@ -462,9 +464,9 @@ fn preceding_key(before: &str) -> Option<&str> {
 /// [`ProviderError::ContextLengthExceeded`] / [`ProviderError::ContentFiltered`]
 /// (ADR 014). The body is never returned to a client; its message, bounded
 /// and with credentials redacted ([`upstream_error_detail`]), is logged at
-/// `warn` under the request span so an upstream 4xx can be diagnosed;
-/// inside a [`with_error_detail_cuts`] scope (an OCR call) it is also cut
-/// at that scope's markers.
+/// `warn` under the request span so an upstream 4xx can be diagnosed, cut at
+/// the first URL or `data:` URI ([`DOCUMENT_URL_MARKERS`], or the markers of a
+/// running [`with_error_detail_cuts`] scope).
 #[must_use]
 pub fn classify_error(
     provider: &str,
@@ -652,7 +654,7 @@ mod tests {
             upstream_error_detail_cut(signed, DOCUMENT_URL_MARKERS).as_deref(),
             Some("Could not fetch document_url")
         );
-        // Without the markers the URL stays readable (other capabilities).
+        // Without the markers the URL stays readable (nothing logs this form).
         assert!(upstream_error_detail(signed)
             .unwrap()
             .contains("docs.example.com"));
@@ -720,11 +722,10 @@ mod tests {
     #[tokio::test]
     async fn the_document_markers_hold_for_classify_error_inside_their_scope() {
         let body = br#"{"message":"bad url https://x/a.pdf?sig=SECRET"}"#;
-        let inside =
-            with_error_detail_cuts(DOCUMENT_URL_MARKERS, async { ambient_detail_cuts().len() })
-                .await;
-        assert_eq!(inside, DOCUMENT_URL_MARKERS.len());
-        assert_eq!(ambient_detail_cuts().len(), 0);
+        let inside = with_error_detail_cuts(&["marker"], async { ambient_detail_cuts() }).await;
+        assert_eq!(inside, ["marker"]);
+        // Every call outside a scope cuts at URLs too.
+        assert_eq!(ambient_detail_cuts(), DOCUMENT_URL_MARKERS);
         // Same classification either way.
         let err = with_error_detail_cuts(DOCUMENT_URL_MARKERS, async {
             classify_error("p", 422, None, body)

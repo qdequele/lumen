@@ -1530,3 +1530,255 @@ async fn a_projects_keys_use_its_project_group_team_keys_only() {
     assert_eq!(hits(&a, TEAM_1).await, 1);
     assert_eq!(hits(&a, TEAM_2).await, 1);
 }
+
+/// `body` to an admin route of group A, scoped to its account.
+async fn admin_json(
+    h: &Harness,
+    method: reqwest::Method,
+    route: &str,
+    body: Value,
+) -> (u16, String) {
+    let resp = reqwest::Client::new()
+        .request(method, format!("{}{route}", h.base))
+        .bearer_auth(ADMIN)
+        .header("X-Lumen-Account-Ref", ACCOUNT_A)
+        .json(&body)
+        .send()
+        .await
+        .expect("send");
+    let status = resp.status().as_u16();
+    (status, resp.text().await.expect("body"))
+}
+
+/// A stored key that cannot be decrypted keeps its team off the platform's
+/// key, and takes no other team's keys down with it.
+#[tokio::test]
+async fn an_undecryptable_team_key_refuses_its_own_team_only() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    mount_ok(&a, TEAM_2).await;
+    let h = harness(&a, &b).await;
+    let other_master = MasterKey::from_env_value(&"c".repeat(64)).expect("master key");
+    h.runtime
+        .store
+        .add_group_provider_key(&h.group_a, "a", "team", TEAM_1, &other_master)
+        .await
+        .expect("add key");
+    h.add_key(&h.group_b, "a", TEAM_2).await;
+
+    let (status, body) = h.chat(&h.key_a, "a/model-a").await;
+    assert_eq!(status, 429, "{body}");
+    assert!(body.contains("LM-3021"), "{body}");
+    assert_eq!(hits(&a, PLATFORM).await, 0);
+    let (status, body) = h.chat(&h.key_b, "a/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&a, TEAM_2).await, 1);
+}
+
+/// The row went, but the live pool still had the key (an earlier delete was
+/// cut short): asking again evicts it, and still answers 404.
+#[tokio::test]
+async fn deleting_a_key_whose_row_is_gone_still_evicts_it() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    mount_ok(&a, TEAM_1).await;
+    mount_ok(&b, PLATFORM).await;
+    mount_ok(&b, TEAM_2).await;
+    let h = harness(&a, &b).await;
+    let store = &h.runtime.store;
+    let team = h.add_key(&h.group_a, "a", TEAM_1).await;
+    let pooled = store
+        .add_platform_provider_key("b", "pool", TEAM_2, &master())
+        .await
+        .expect("add platform key")
+        .id;
+    h.reload().await;
+    assert!(store
+        .delete_group_provider_key(&h.group_a, "a", &team)
+        .await
+        .expect("delete"));
+    assert!(store
+        .delete_platform_provider_key("b", &pooled)
+        .await
+        .expect("delete"));
+
+    let (status, body) = h
+        .admin(
+            reqwest::Method::DELETE,
+            &format!("/admin/groups/{}/byok/a/keys/{team}", h.group_a),
+            ACCOUNT_A,
+        )
+        .await;
+    assert_eq!(status, 404, "{body}");
+    let resp = reqwest::Client::new()
+        .delete(format!("{}/admin/platform-keys/b/keys/{pooled}", h.base))
+        .bearer_auth(ADMIN)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 404);
+
+    for model in ["a/model-a", "b/model-b"] {
+        let (status, body) = h.chat(&h.key_a, model).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    assert_eq!(hits(&a, TEAM_1).await, 0);
+    assert_eq!(hits(&b, TEAM_2).await, 0);
+}
+
+/// A pool write is live once it has answered: no reload runs in this harness.
+#[tokio::test]
+async fn pool_writes_apply_before_they_answer() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    mount_status(&a, TEAM_1, 401).await;
+    mount_ok(&b, PLATFORM).await;
+    mount_ok(&b, TEAM_2).await;
+    let h = harness(&a, &b).await;
+    let route = format!("/admin/groups/{}/byok/a", h.group_a);
+    let (status, body) =
+        admin_json(&h, reqwest::Method::PUT, &route, json!({"fallback": true})).await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = admin_json(
+        &h,
+        reqwest::Method::POST,
+        &format!("{route}/keys"),
+        json!({"label": "team", "key": TEAM_1}),
+    )
+    .await;
+    assert_eq!(status, 201, "{body}");
+    let (status, body) = h.chat(&h.key_a, "a/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&a, TEAM_1).await, 1, "the new key was tried first");
+
+    let (status, body) =
+        admin_json(&h, reqwest::Method::PUT, &route, json!({"fallback": false})).await;
+    assert_eq!(status, 204, "{body}");
+    let (status, body) = h.chat(&h.key_a, "a/model-a").await;
+    assert_eq!(status, 429, "{body}");
+    assert_eq!(hits(&a, PLATFORM).await, 1, "no fallback any more");
+
+    // Same for the platform's own pool.
+    let resp = reqwest::Client::new()
+        .post(format!("{}/admin/platform-keys/b/keys", h.base))
+        .bearer_auth(ADMIN)
+        .json(&json!({"label": "pool", "key": TEAM_2}))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 201);
+    let (status, body) = h.chat(&h.key_b, "b/model-b").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&b, TEAM_2).await, 1);
+}
+
+/// Pool writes and pool refreshes take turns, so a refresh that read a row
+/// can never put it back after its delete; and a write that waited for a
+/// group's deletion finds it gone.
+#[tokio::test]
+async fn pool_writes_take_turns_with_a_refresh_and_a_group_delete() {
+    let (a, b) = servers().await;
+    let h = harness(&a, &b).await;
+    let id = h.add_key(&h.group_a, "a", TEAM_1).await;
+    let keys_route = format!("{}/admin/groups/{}/byok/a/keys", h.base, h.group_a);
+    let store = &h.runtime.store;
+
+    let guard = h.runtime.keys.sync_guard().await;
+    let call = |request: reqwest::RequestBuilder| {
+        tokio::spawn(
+            request
+                .bearer_auth(ADMIN)
+                .header("X-Lumen-Account-Ref", ACCOUNT_A)
+                .send(),
+        )
+    };
+    let client = reqwest::Client::new();
+    let mut delete = call(client.delete(format!("{keys_route}/{id}")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut delete)
+            .await
+            .is_err(),
+        "the delete must wait for the refresh in progress"
+    );
+    assert_eq!(
+        store
+            .list_group_provider_keys(&h.group_a)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    drop(guard);
+    assert_eq!(delete.await.unwrap().unwrap().status(), 204);
+
+    let guard = h.runtime.keys.sync_guard().await;
+    let add = call(
+        client
+            .post(&keys_route)
+            .json(&json!({"label": "late", "key": TEAM_2})),
+    );
+    let set = call(
+        client
+            .put(keys_route.trim_end_matches("/keys"))
+            .json(&json!({"fallback": true})),
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for key in store.list_keys(false).await.unwrap() {
+        if key.group_id.as_deref() == Some(&h.group_a) {
+            store.delete_key(&key.id).await.unwrap();
+        }
+    }
+    store.delete_group(&h.group_a).await.unwrap();
+    drop(guard);
+    assert_eq!(add.await.unwrap().unwrap().status(), 404);
+    assert_eq!(set.await.unwrap().unwrap().status(), 404);
+    assert_eq!(
+        store
+            .load_group_provider_keys(&master())
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+/// Team keys are not part of the config document: a reload whose document is
+/// rejected still applies them.
+#[tokio::test]
+async fn a_rejected_document_does_not_hold_team_key_changes_back() {
+    use lumen_server::reload::{reload_once, ReloadTargets};
+    let (a, b) = servers().await;
+    mount_ok(&a, TEAM_1).await;
+    let h = harness(&a, &b).await;
+    h.runtime
+        .store
+        .add_group_provider_key(&h.group_a, "a", "team", TEAM_1, &master())
+        .await
+        .expect("add key");
+    std::fs::write(&h.config_path, "[resilience]\nretry_max_attempts = 0\n")
+        .expect("write an invalid config");
+    let targets = Arc::new(ReloadTargets {
+        registry: Arc::clone(&h.registry),
+        pricing: Arc::new(arc_swap::ArcSwap::from_pointee(CostTable::default())),
+        resilience: Arc::clone(&h.resilience),
+        metrics: lumen_telemetry::ReloadMetrics::register(&Metrics::new()).expect("metrics"),
+        key_backfill: Arc::default(),
+        key_source: None,
+        auth_knobs: None,
+        webhooks: None,
+        auth_runtime: Some(Arc::clone(&h.runtime)),
+        image_fetch: None,
+        token_counter: None,
+        health: None,
+        team_pools: Some(Arc::clone(&h.pools)),
+    });
+    reload_once(
+        &Arc::new(ConfigContext::file(h.config_path.clone())),
+        &targets,
+    )
+    .await;
+    assert!(h.registry.knows_model("a/model-a"), "the old table is kept");
+    let (status, body) = h.chat(&h.key_a, "a/model-a").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&a, TEAM_1).await, 1);
+}

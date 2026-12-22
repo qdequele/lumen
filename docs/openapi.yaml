@@ -121,7 +121,9 @@ components:
       description: "Non-streaming chat only: the provider cost this call settled, in integer micro-USD (what the key's budget is charged for it, bandwidth excluded). 0 when a team (BYOK) key paid the provider."
       schema: { type: integer, minimum: 0 }
     RequestId:
-      description: The request id (the client's `x-request-id`, or a generated UUID).
+      description: |
+        The request id: the client's `x-request-id` when it is 1 to 128
+        characters of `[A-Za-z0-9._-]`, otherwise a generated UUID.
       schema: { type: string }
   responses:
     Error:
@@ -658,6 +660,7 @@ components:
             key: { type: string, description: "The plaintext virtual key, shown once." }
     NewKey:
       type: object
+      additionalProperties: false
       required: [name]
       properties:
         name: { type: string, minLength: 1, maxLength: 255 }
@@ -669,6 +672,7 @@ components:
         external_ref: { type: string, minLength: 1, maxLength: 128 }
     KeyPatch:
       type: object
+      additionalProperties: false
       description: Absent fields are unchanged. `group_id` and `external_ref` accept `null` to clear (a scoped call cannot clear `group_id`, and may only move the key to a group of its account). With `[usage_events]` on, a `group_id` change first flushes pending spend and answers 500 `LM-5001` if that fails.
       properties:
         name: { type: string, minLength: 1, maxLength: 255 }
@@ -780,15 +784,17 @@ components:
             budget_max_micro: { type: [integer, "null"], description: "Live pool cap in micro-USD; null when unlimited." }
     NewGroup:
       type: object
+      additionalProperties: false
       required: [name]
       properties:
         name: { type: string, minLength: 1, maxLength: 255 }
         budget_max: { type: number, minimum: 0, maximum: 1000000000000 }
         account_ref: { type: string, minLength: 1, maxLength: 128, description: "Forced to the header's account on a scoped call (any other value is 400 `LM-1001`); a UUID while [usage_events] is on. Not allowed with `parent_id`: a sub-group takes its parent's (400 `LM-1001`)." }
         parent_id: { type: string, description: "Create a sub-group of this live group (ADR 020). The parent must be top-level or a direct child of a top-level group (three levels at most, ADR 029), else 400 `LM-1001`. On a scoped call the parent must be the account's, and the project's under `X-Lumen-Project-Ref` (otherwise 404 `LM-1003`); an unknown parent is 400 `LM-1001`. Never changes after creation." }
-        project_ref: { type: string, format: uuid, description: "Make this group the project group of a Lab project (ADR 029): a UUID (any case, stored lowercase; anything else is 400 `LM-1001`), and requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project. Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
+        project_ref: { type: string, format: uuid, description: "Make this group the project group of a Lab project (ADR 029): a UUID (any case, stored lowercase; anything else is 400 `LM-1001`), and requires `parent_id` naming a top-level group with an `account_ref`, at most one live project group per project (repeating the same create answers 200 with it, any other is 400 `LM-1001`). Refused (400 `LM-1001`) under `X-Lumen-Project-Ref`; never changes." }
     GroupPatch:
       type: object
+      additionalProperties: false
       description: Absent fields are unchanged; `account_ref` accepts `null` to clear (flushes first while billing is on) and cannot change on a scoped call. Sub-group rules (ADR 020), each 400 `LM-1001`; `parent_id` cannot change, a sub-group cannot set `account_ref` or `bandwidth_micro_usd_per_gb` (they are its parent's); a group with live sub-groups cannot change `account_ref`; `project_ref` never changes (ADR 029).
       properties:
         name: { type: string, minLength: 1, maxLength: 255 }
@@ -797,6 +803,7 @@ components:
         bandwidth_micro_usd_per_gb: { type: integer, minimum: 0, description: "Bandwidth rate in micro-USD per 10^9 bytes; negative is 400 `LM-1001`." }
     Grant:
       type: object
+      additionalProperties: false
       required: [amount]
       properties:
         amount: { type: number, exclusiveMinimum: 0, maximum: 1000000000000, description: "USD added to the budget cap; a capless key or group is 400 `LM-1001`." }
@@ -1455,6 +1462,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/keys/{id}:
     parameters:
@@ -1474,6 +1482,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Soft-delete a key (its last spend is still billed)
@@ -1518,6 +1527,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups:
     parameters:
@@ -1554,6 +1564,7 @@ paths:
         "500": { $ref: "#/components/responses/Error" }
     post:
       summary: Create a budget group (a Lab account's lease when `account_ref` is set)
+      description: One live project group per account and `project_ref`. Sending the create again answers 200 with the group that exists, unchanged, when `parent_id`, `project_ref` and `name` are the same and `budget_max` is absent or equal to the group's current one, so a create whose answer was lost can be sent again. Any other create for that project is 400 `LM-1001`, and the message names the group.
       operationId: createGroup
       security: [{ masterKey: [] }]
       requestBody:
@@ -1561,9 +1572,12 @@ paths:
         content:
           application/json: { schema: { $ref: "#/components/schemas/NewGroup" } }
       responses:
+        "200": { description: "The project group that already exists, when the request repeats its creation.", content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "201": { description: The group., content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups/{id}:
     parameters:
@@ -1592,7 +1606,9 @@ paths:
         "200": { description: The updated group., content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Soft-delete a group (refused with 400 while it has active member keys or live sub-groups)
@@ -1602,6 +1618,7 @@ paths:
         "204": { $ref: "#/components/responses/NoContent" }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups/{id}/grant:
@@ -1621,7 +1638,9 @@ paths:
         "200": { description: The updated group., content: { application/json: { schema: { $ref: "#/components/schemas/Group" } } } }
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
+        "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups/{id}/byok:
     parameters:
@@ -1667,6 +1686,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups/{id}/byok/{provider}/keys:
     parameters:
@@ -1694,6 +1714,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/groups/{id}/byok/{provider}/keys/{key_id}:
     parameters:
@@ -1741,7 +1762,7 @@ paths:
       - $ref: "#/components/parameters/ProjectRef"
     get:
       summary: Raw usage rows, paginated by id
-      description: Unknown query parameters are 400 `LM-1001`.
+      description: Unknown query parameters are 400 `LM-1001`. A row appears up to `auth.usage_flush_ms` after its request, so a scheduled export should end each window at least a minute in the past.
       operationId: usageExport
       security: [{ masterKey: [] }]
       parameters:
@@ -1772,6 +1793,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/platform-keys:
     parameters:
@@ -1817,6 +1839,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/platform-keys/{provider}/keys/{key_id}:
     parameters:
@@ -1838,6 +1861,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Delete a platform key
@@ -1887,6 +1911,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Stop emitting events, persistently (idempotent; the config block does not re-enable them)
@@ -1913,6 +1938,7 @@ paths:
         "400": { $ref: "#/components/responses/Error" }
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Forget the sealed signing secret
@@ -1953,6 +1979,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "412": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
   /admin/config/providers:
     parameters:
@@ -1996,6 +2023,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "412": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Remove one provider (and its stored key)
@@ -2057,6 +2085,7 @@ paths:
         "401": { $ref: "#/components/responses/Error" }
         "403": { $ref: "#/components/responses/Error" }
         "412": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }
     delete:
       summary: Remove one virtual model
@@ -2136,4 +2165,5 @@ paths:
         "403": { $ref: "#/components/responses/Error" }
         "404": { $ref: "#/components/responses/Error" }
         "412": { $ref: "#/components/responses/Error" }
+        "413": { $ref: "#/components/responses/Error" }
         "500": { $ref: "#/components/responses/Error" }

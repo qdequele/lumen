@@ -1118,7 +1118,12 @@ async fn group_provider_keys_are_sealed_limited_and_removed_with_the_group() {
     assert_eq!(loaded[0].0, record);
     assert_eq!(loaded[0].1.as_str(), TEAM_KEY, "the key is stored trimmed");
     let wrong = MasterKey::from_env_value(&"b".repeat(64)).expect("master key");
-    assert!(store.load_group_provider_keys(&wrong).await.is_err());
+    // A key that cannot be opened stays listed, with no secret: its pool must
+    // not silently vanish.
+    let sealed = store.load_group_provider_keys(&wrong).await.expect("load");
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].0, record);
+    assert!(sealed[0].1.is_empty());
 
     for n in 1..10 {
         store
@@ -1201,7 +1206,13 @@ async fn platform_provider_keys_are_sealed_limited_toggled_and_removed_with_the_
         "the key is stored trimmed"
     );
     let wrong = MasterKey::from_env_value(&"b".repeat(64)).expect("master key");
-    assert!(store.load_platform_provider_keys(&wrong).await.is_err());
+    let sealed = store
+        .load_platform_provider_keys(&wrong)
+        .await
+        .expect("load");
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].0, record);
+    assert!(sealed[0].1.is_empty(), "listed, with no secret");
 
     // Toggle: the record comes back updated; an unknown id is None.
     let off = store
@@ -1257,4 +1268,25 @@ async fn platform_provider_keys_are_sealed_limited_toggled_and_removed_with_the_
     let left = store.list_platform_provider_keys().await.expect("list");
     assert_eq!(left.len(), 19);
     assert!(left.iter().all(|k| k.provider == "openai"));
+}
+
+/// An account or project report seeks its groups' rows within the time window
+/// instead of reading their whole history.
+#[tokio::test]
+async fn a_scoped_usage_report_seeks_on_group_and_time() {
+    let store = KeyStore::in_memory().await.expect("open store");
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT SUM(cost) FROM usage_log WHERE ts >= 1 AND ts <= 2 \
+         AND group_id IN (SELECT id FROM budget_groups WHERE account_ref = 'a') \
+         AND group_id IN (SELECT id FROM budget_groups WHERE project_ref = 'p')",
+    )
+    .fetch_all(store.pool())
+    .await
+    .expect("plan");
+    let plan: Vec<String> = plan.into_iter().map(|row| row.3).collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_usage_log_group_ts (group_id=? AND ts>? AND ts<?)")),
+        "{plan:#?}"
+    );
 }

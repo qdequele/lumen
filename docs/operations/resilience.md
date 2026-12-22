@@ -131,7 +131,9 @@ closed, `1` open, `2` half-open).
 
 A provider's own `connect_timeout_ms` override is picked up on hot reload
 like the other resilience knobs, since the registry rebuilds its clients
-from the new config.
+from the new config. So are the global connect timeout and every total
+timeout: the HTTP client also caps a whole call, 30 seconds above the longest
+total timeout configured, and the cap follows them.
 
 ```toml
 [resilience]

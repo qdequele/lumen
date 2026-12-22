@@ -17,7 +17,7 @@
 
 use crate::admin::{internal, json_body, runtime};
 use crate::byok_admin::{
-    document_providers, ineligible, request_reload, unknown_provider, MAX_KEY_BYTES,
+    apply_pools, document_providers, ineligible, request_reload, unknown_provider, MAX_KEY_BYTES,
     MAX_LABEL_CHARS, MIN_KEY_CHARS,
 };
 use crate::error::ApiError;
@@ -213,6 +213,7 @@ pub async fn add_platform_key(
     if !found.kind.byok_eligible() {
         return Err(ineligible(found));
     }
+    let _sync = auth.keys.sync_guard().await;
     let record = auth
         .store
         .add_platform_provider_key(&provider, label, key, master)
@@ -224,7 +225,7 @@ pub async fn add_platform_key(
             .into(),
             other => internal(&other),
         })?;
-    request_reload(&state);
+    apply_pools(&state, auth, master).await?;
     tracing::info!(%provider, key_id = %record.id, "platform provider key added");
     Ok((
         StatusCode::CREATED,
@@ -243,6 +244,9 @@ pub async fn patch_platform_key(
 ) -> Result<Json<PlatformKeyView>, ApiError> {
     let auth = runtime(&state)?;
     let body = json_body(&state, payload)?;
+    // Held across the write and the live apply, so a pool refresh that read
+    // the old row cannot undo it afterwards.
+    let _sync = auth.keys.sync_guard().await;
     let record = auth
         .store
         .set_platform_provider_key_enabled(&provider, &key_id, body.enabled)
@@ -254,7 +258,11 @@ pub async fn patch_platform_key(
         // row stays, so the pool does too: the configured key stays ignored.
         state.team_pools.remove_platform(&provider, &key_id, false);
     }
-    request_reload(&state);
+    if let (true, Some(master)) = (record.enabled, auth.master.as_ref()) {
+        apply_pools(&state, auth, master).await?;
+    } else {
+        request_reload(&state);
+    }
     tracing::info!(%provider, %key_id, enabled = record.enabled, "platform provider key toggled");
     Ok(Json(PlatformKeyView::new(&state, record)))
 }
@@ -268,25 +276,29 @@ pub async fn delete_platform_key(
     Path((provider, key_id)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
     let auth = runtime(&state)?;
+    // Held across the delete and the eviction, so a pool refresh that read
+    // the row before it went cannot put the key back afterwards.
+    let _sync = auth.keys.sync_guard().await;
     let deleted = auth
         .store
         .delete_platform_provider_key(&provider, &key_id)
         .await
         .map_err(|e| internal(&e))?;
+    // The provider's last platform key: its pool goes, and the configured
+    // key serves again.
+    let remaining = auth.store.list_platform_provider_keys().await;
+    let last = remaining
+        .as_ref()
+        .is_ok_and(|keys| !keys.iter().any(|k| k.provider == provider));
+    // Evicted whether or not this call's delete matched a row (a retry
+    // repairs an eviction an earlier attempt missed) and whether or not the
+    // listing above worked.
+    state.team_pools.remove_platform(&provider, &key_id, last);
+    request_reload(&state);
+    remaining.map_err(|e| internal(&e))?;
     if !deleted {
         return Err(unknown_key(&key_id));
     }
-    // The provider's last platform key: its pool goes, and the configured
-    // key serves again.
-    let last = !auth
-        .store
-        .list_platform_provider_keys()
-        .await
-        .map_err(|e| internal(&e))?
-        .iter()
-        .any(|k| k.provider == provider);
-    state.team_pools.remove_platform(&provider, &key_id, last);
-    request_reload(&state);
     tracing::info!(%provider, %key_id, "platform provider key deleted");
     Ok(StatusCode::NO_CONTENT)
 }

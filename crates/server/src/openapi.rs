@@ -62,4 +62,17 @@ mod tests {
         assert_eq!(top_n["type"], "integer");
         assert_eq!(top_n["minimum"], 1);
     }
+
+    /// A create is a repeat, answered 200, only with the same parent, project
+    /// and name and no other budget; the contract names all four conditions.
+    #[test]
+    fn repeating_a_project_group_creation_states_its_conditions() {
+        let json = OPENAPI_JSON.as_ref().unwrap();
+        let doc: serde_json::Value = serde_json::from_str(json).unwrap();
+        let create = &doc["paths"]["/admin/groups"]["post"];
+        let description = create["description"].as_str().unwrap();
+        for field in ["parent_id", "project_ref", "name", "budget_max", "LM-1001"] {
+            assert!(description.contains(&format!("`{field}`")), "{field}");
+        }
+    }
 }

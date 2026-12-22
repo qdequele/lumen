@@ -156,6 +156,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ env.RELEASE_TAG }}
+          # Only the last step talks to GitHub, with its own token.
+          persist-credentials: false
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -165,7 +167,7 @@ jobs:
 
       # `cross` gives a musl-capable linker for both targets without host setup.
       - name: Install cross
-        run: cargo install cross --locked
+        run: cargo install cross --version 0.2.5 --locked
 
       - name: Build release binary
         run: cross build --release --bin lumen --target ${{ matrix.target }}

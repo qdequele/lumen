@@ -98,6 +98,18 @@ which signals the window is exhausted. A full page is not by itself proof
 that more data exists; the exhausted signal is always a `null` cursor, even
 if that means one extra call returning zero rows at the very end.
 
+**End a scheduled window in the past.** A row is stamped when its request
+ends and written up to `usage_flush_ms` later (longer while the writer has a
+backlog), so a window that ends "now" can miss its last rows, and the next
+window starts after them. Contiguous windows should end at least a minute ago,
+or overlap and be deduplicated on `id`.
+
+**`cost` is the provider cost.** It excludes bandwidth, which is charged to
+the key's and group's spend and writes no row, and it is 0 for a request
+served with a team's own provider key. For what a budget has spent, read the
+key or the group; for the Lab's bill, the usage events
+([Lab integration](lab-integration.md)).
+
 **Pin the window explicitly when paginating.** With no explicit `since`/
 `until`, both default relative to "now" and are recomputed independently on
 every call - so a multi-page export that never passes `since`/`until` is

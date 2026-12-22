@@ -429,7 +429,9 @@ call pings the hot-reload trigger after sealing the key, so the reloader
 re-reads provider keys from the encrypted store (off the request path) and
 rebuilds the provider registry - a rotated key takes effect without a
 restart. Environment-sourced keys keep precedence over a stored key. See
-[Deployment - Hot reload](deployment.md#hot-reload).
+[Deployment - Hot reload](deployment.md#hot-reload). A key the provider's
+kind cannot use (`vertex_ai` and `document_ai` take service-account
+credentials) is refused with `400 LM-1001` and not stored.
 
 `{name}` must be a provider the current config document defines; any other
 name is refused with 404 `LM-1003` and nothing is stored (a provider added
@@ -881,9 +883,12 @@ post-restart re-fire described above, both re-send the same id.
 
 **Not an accounting system.** A full queue drops events rather than slow a
 request down, and a receiver that stays down past the retry budget loses
-them. `GET /admin/usage/export` remains the source of truth: reconcile
-against it on a schedule and treat webhooks purely as a latency
-optimisation over polling.
+them. The spend a budget is enforced on is `budget_spent` on `GET /admin/keys`
+and `GET /admin/groups` (and `spent_micro` on `GET /admin/groups/{id}`):
+reconcile against it on a schedule and treat webhooks purely as a latency
+optimisation over polling. The rows of `GET /admin/usage/export` add up to
+less for a group with a bandwidth rate: their `cost` is the provider cost
+only.
 
 **Never on the request path.** Detection is a compare on the atomic budget
 settle that already happens per request; delivery is a non-blocking

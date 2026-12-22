@@ -334,6 +334,11 @@ pub enum GatewayError {
     #[error("no route matches the request method and path")]
     RouteNotFound,
 
+    /// The path is a known route, but not with this method. The response keeps
+    /// the `Allow` header that names the methods the route takes.
+    #[error("this route does not support the request method; see the `Allow` header")]
+    MethodNotAllowed,
+
     /// The route matched but the admin resource it names (a virtual key, a
     /// budget group, a provider) does not exist. Same `LM-1003` 404 as
     /// [`RouteNotFound`](Self::RouteNotFound), with a message naming the
@@ -539,6 +544,7 @@ impl GatewayError {
             GatewayError::ConfigStale(_) => "LM-1004",
             GatewayError::PayloadTooLarge { .. } => "LM-1002",
             GatewayError::RouteNotFound | GatewayError::NotFound(_) => "LM-1003",
+            GatewayError::MethodNotAllowed => "LM-1005",
             GatewayError::ModelNotFound(_) => "LM-2001",
             GatewayError::UnsupportedCapability { .. } => "LM-2002",
             GatewayError::ImageInputNotSupported { .. } => "LM-2003",
@@ -602,6 +608,7 @@ impl GatewayError {
             GatewayError::ModelNotFound(_)
             | GatewayError::RouteNotFound
             | GatewayError::NotFound(_) => 404,
+            GatewayError::MethodNotAllowed => 405,
             GatewayError::PayloadTooLarge { .. } => 413,
             GatewayError::ConfigStale(_) => 412,
             GatewayError::QuotaExceeded { .. }
@@ -634,6 +641,7 @@ impl GatewayError {
             GatewayError::InvalidRequest(_)
             | GatewayError::ConfigStale(_)
             | GatewayError::RouteNotFound
+            | GatewayError::MethodNotAllowed
             | GatewayError::NotFound(_)
             | GatewayError::ModelNotFound(_)
             | GatewayError::UnsupportedCapability { .. }
@@ -864,6 +872,8 @@ mod tests {
         assert_eq!(GatewayError::InvalidRequest("x".into()).code(), "LM-1001");
         assert_eq!(GatewayError::PayloadTooLarge { limit: 1 }.code(), "LM-1002");
         assert_eq!(GatewayError::RouteNotFound.code(), "LM-1003");
+        assert_eq!(GatewayError::MethodNotAllowed.code(), "LM-1005");
+        assert_eq!(GatewayError::MethodNotAllowed.http_status(), 405);
         // Routing errors (pinned by the M2 spec).
         assert_eq!(GatewayError::ModelNotFound("x".into()).code(), "LM-2001");
         assert_eq!(

@@ -628,6 +628,21 @@ async fn remote_image_url_with_fetch_disabled_is_400_fg2005() {
     let body: Value = resp.json().await.unwrap();
     assert_eq!(body["error"]["code"], "LM-2005");
     assert!(upstream.received_requests().await.unwrap().is_empty());
+    // Refused after admission, so it counts like any other failed call.
+    let metrics = reqwest::get(format!("{base}/metrics"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        metrics.lines().any(
+            |line| line.starts_with("lumen_request_duration_seconds_count")
+                && line.contains(r#"capability="embed""#)
+                && line.contains(r#"status="400""#)
+        ),
+        "{metrics}"
+    );
 }
 
 #[tokio::test]

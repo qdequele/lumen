@@ -563,3 +563,76 @@ async fn edit_contract_violations_are_lm_1001_before_any_upstream_call() {
     }
     assert!(upstream.received_requests().await.unwrap().is_empty());
 }
+
+/// The API's string fields keep the text the form sent, even when it looks
+/// like a number or like JSON.
+#[tokio::test]
+async fn string_fields_of_a_multipart_edit_are_forwarded_as_sent() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/images/edits"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "created": 5,
+            "data": [{ "b64_json": "aW1n" }],
+        })))
+        .mount(&upstream)
+        .await;
+    let registry = Arc::new(
+        Registry::build(
+            vec![spec(
+                "openai",
+                ProviderKind::Openai,
+                format!("{}/v1", upstream.uri()),
+                vec![model(
+                    "openai/img",
+                    "gpt-image-1",
+                    Capability::ImageGeneration,
+                )],
+            )],
+            http::build_client(),
+            std::time::Duration::from_secs(300),
+        )
+        .expect("registry builds"),
+    );
+    let base = common::spawn_with(registry, LIMIT).await;
+
+    let prompt = "{\"a\":   1}";
+    let boundary = "lumen-test-boundary";
+    let mut body = Vec::new();
+    for (name, value) in [
+        ("model", "openai/img"),
+        ("prompt", prompt),
+        ("user", "12345"),
+        ("n", "1"),
+    ] {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(PNG);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/images/edits"))
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "{}", resp.text().await.unwrap());
+
+    let requests = upstream.received_requests().await.unwrap();
+    let sent: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(sent["user"], "12345");
+    assert_eq!(sent["prompt"], prompt);
+    assert_eq!(sent["n"], 1);
+}

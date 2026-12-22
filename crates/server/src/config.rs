@@ -21,6 +21,7 @@ use lumen_telemetry::logging::LogFormat;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 /// Top-level gateway configuration.
 ///
@@ -1240,6 +1241,12 @@ const fn default_circuit_cooldown_ms() -> u64 {
 const fn default_connect_timeout_ms() -> u64 {
     5_000
 }
+/// The provider key held by the environment variable `var`. A blank value
+/// counts as unset, so a key stored in the database still applies.
+pub(crate) fn provider_key_from_env(var: &str) -> Option<String> {
+    std::env::var(var).ok().filter(|key| !key.trim().is_empty())
+}
+
 const fn default_total_timeout_ms() -> u64 {
     600_000
 }
@@ -2330,6 +2337,23 @@ impl Config {
         map
     }
 
+    /// The connect timeout and the overall cap of the shared provider HTTP
+    /// client. The cap is a backstop behind the executor's total timeout, so
+    /// it sits 30 s above the longest total any provider may use, the global
+    /// one or its own override.
+    #[must_use]
+    pub fn http_timeouts(&self) -> (Duration, Duration) {
+        let longest = self
+            .providers
+            .iter()
+            .filter_map(|p| p.total_timeout_ms)
+            .fold(self.resilience.total_timeout_ms, u64::max);
+        (
+            Duration::from_millis(self.resilience.connect_timeout_ms),
+            Duration::from_millis(longest.saturating_add(30_000)),
+        )
+    }
+
     /// Build the provider specs used to construct the registry, resolving each
     /// `api_key_env` to its value from the environment.
     ///
@@ -2346,7 +2370,7 @@ impl Config {
                 api_key: p
                     .api_key_env
                     .as_ref()
-                    .and_then(|var| std::env::var(var).ok()),
+                    .and_then(|var| provider_key_from_env(var)),
                 base_url: p.base_url.clone(),
                 api_version: p.api_version.clone(),
                 decisions_path: p.decisions_path.clone(),
@@ -4106,6 +4130,48 @@ mod tests {
             load_str("[tokenizer]\nmode = \"exact\"\n").unwrap_err(),
             ConfigError::Parse { .. }
         ));
+    }
+
+    #[test]
+    fn the_http_cap_follows_the_longest_total_timeout() {
+        let base = "[resilience]\nconnect_timeout_ms = 700\ntotal_timeout_ms = 60000\n";
+        let config = load_str(base).unwrap();
+        let connect = Duration::from_millis(700);
+        assert_eq!(config.http_timeouts(), (connect, Duration::from_secs(90)));
+        // One provider allowed more time than the others lifts the cap.
+        let config = load_str(&format!(
+            "{base}[[providers]]\nname = \"slow\"\nkind = \"openai\"\ntotal_timeout_ms = 1800000\n"
+        ))
+        .unwrap();
+        assert_eq!(config.http_timeouts(), (connect, Duration::from_secs(1830)));
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn a_blank_key_variable_counts_as_unset() {
+        figment::Jail::expect_with(|jail| {
+            jail.set_env("TEST_BLANK_PROVIDER_KEY", "  ");
+            jail.set_env("TEST_SET_PROVIDER_KEY", "sk-set");
+            let keys: Vec<Option<String>> = load_str(
+                r#"
+                [[providers]]
+                name = "blank"
+                kind = "openai"
+                api_key_env = "TEST_BLANK_PROVIDER_KEY"
+                [[providers]]
+                name = "set"
+                kind = "openai"
+                api_key_env = "TEST_SET_PROVIDER_KEY"
+                "#,
+            )
+            .unwrap()
+            .provider_specs()
+            .into_iter()
+            .map(|spec| spec.api_key)
+            .collect();
+            assert_eq!(keys, [None, Some("sk-set".to_owned())]);
+            Ok(())
+        });
     }
 
     #[test]

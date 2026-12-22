@@ -192,7 +192,8 @@ pub async fn embeddings(
         &state.image_fetch(),
         &cancel,
     )
-    .await?;
+    .await
+    .map_err(|error| accounting.fail(error))?;
 
     // Execute across the chain with retries, fallback, circuit breaking and the
     // per-model timeouts. The client's request is shared by reference across

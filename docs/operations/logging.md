@@ -43,7 +43,13 @@ line, only the status in `request failed`. The rules (ADR 016):
   it can quote the request.
 - The message is cut where a validation error starts echoing the request
   (`'input'`, `"input"`, `input_value`, `input=`, as pydantic-based hosts
-  such as vLLM do), so request content does not reach the log.
+  such as vLLM do), and at the first `http://`, `https://` or `data:` URI,
+  so an image or document address (a signed URL is a secret) does not reach
+  the log. Text after a vendor's own link is cut with it.
+- A vendor may still quote a short fragment of the request in its own words
+  (`Invalid value: '...'`). That residue is bounded by the length limit
+  below; drop the line (see the end of this section) if your policy forbids
+  it.
 - Probable credentials are replaced by `<redacted>` (known key prefixes,
   long opaque tokens, and the value printed after a word such as `key`,
   `token` or `password`), then the message is cut to 512 characters.
