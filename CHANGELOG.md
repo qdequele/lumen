@@ -6,6 +6,8 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-22
+
 First published release of the 0.17 line: 0.17.0 was tagged but never
 published, so everything listed under 0.17.0 below ships here. Read its upgrade
 notes when coming from 0.16.
@@ -3389,7 +3391,8 @@ This closes every remaining streaming criterion:
 - Docs: error-code reference (`docs/errors.md`), ADR 001 (crate/lib naming),
   and this changelog.
 
-[Unreleased]: https://github.com/qdequele/lumen/compare/v0.17.0...HEAD
+[Unreleased]: https://github.com/qdequele/lumen/compare/v0.17.1...HEAD
+[0.17.1]: https://github.com/qdequele/lumen/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/qdequele/lumen/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/qdequele/lumen/compare/v0.15.0...v0.16.0
 [0.15.0]: https://github.com/qdequele/lumen/compare/v0.14.1...v0.15.0
