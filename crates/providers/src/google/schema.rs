@@ -31,8 +31,9 @@ use serde_json::{json, Map, Value};
 /// Converting each schema of the request once costs nothing: its result is
 /// about as large as what the client sent, which the limits on the body
 /// already bound. Charged are a schema converted again, through a reference,
-/// for everything read and written, what is merged into another schema, and
-/// the branches a list of types becomes.
+/// for everything read and written, a list or an object copied as it is from
+/// behind a reference, what is merged into another schema, and the branches a
+/// list of types becomes.
 const REQUEST_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Charged for each object written: a subschema, or one inside a copied value.
@@ -281,7 +282,10 @@ impl<'a> Converter<'a, '_> {
     }
 
     /// `again` when this schema was already converted once: its keywords are
-    /// then charged.
+    /// then charged. Otherwise only the values copied whole from behind a
+    /// reference are: other references may point inside them, so the same text
+    /// can be copied once per level it is nested in. What is reached without a
+    /// reference is copied once.
     fn convert_object(
         &mut self,
         map: &'a Map<String, Value>,
@@ -291,6 +295,8 @@ impl<'a> Converter<'a, '_> {
         for (key, value) in map {
             if again {
                 self.charge_keyword(key, value)?;
+            } else if !self.open_refs.is_empty() && copied_whole(key, value) {
+                self.charge(value_bytes(value))?;
             }
             match key.as_str() {
                 "$ref" => {
@@ -398,6 +404,15 @@ impl<'a> Converter<'a, '_> {
         let out = self.convert(target);
         self.open_refs.pop();
         out
+    }
+}
+
+/// Whether converting the keyword copies a list or an object as it is.
+fn copied_whole(key: &str, value: &Value) -> bool {
+    match value {
+        Value::Object(_) => key == "type" || KEPT.contains(&key),
+        Value::Array(_) => KEPT.contains(&key),
+        _ => false,
     }
 }
 
@@ -835,6 +850,42 @@ mod tests {
         let mut budget = SchemaBudget::default();
         assert!(gemini_schema(&one, "google", &mut budget).is_ok());
         assert!(gemini_schema(&other, "google", &mut budget).is_ok());
+    }
+
+    #[test]
+    fn a_value_read_through_a_reference_counts_at_every_level() {
+        // A schema whose `key` holds another one, and so on down to `inner`,
+        // with a reference to each level.
+        let nested = |key: &str, in_list: bool, inner: &Value| {
+            let mut value = json!({ "description": inner });
+            let mut path = String::from("#");
+            let mut props = Map::new();
+            for i in 0..90 {
+                value = if in_list { json!([value]) } else { value };
+                value = one(key, value).into();
+                path = format!("{path}/{key}{}", if in_list { "/0" } else { "" });
+                props.insert(format!("p{i}"), json!({ "$ref": path }));
+            }
+            value["properties"] = Value::Object(props);
+            value
+        };
+        let text = json!("x".repeat(100_000));
+        let objects = Value::Array(vec![json!({ "": 0 }); 1_000]);
+        for key in ["default", "example", "required", "type"] {
+            for in_list in [false, true] {
+                // A list of types keeps its names only.
+                if key == "type" && in_list {
+                    continue;
+                }
+                for inner in [&text, &objects] {
+                    let schema = nested(key, in_list, inner);
+                    let result = gemini_schema(&schema, "google", &mut SchemaBudget::default());
+                    assert!(result.is_err(), "{key}, in a list: {in_list}");
+                }
+                let small = nested(key, in_list, &json!("x"));
+                assert!(gemini_schema(&small, "google", &mut SchemaBudget::default()).is_ok());
+            }
+        }
     }
 
     #[test]
