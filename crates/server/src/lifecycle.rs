@@ -48,7 +48,9 @@ impl<L: Listener> Listener for CuttableListener<L> {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = self.inner.accept().await;
-        let cut = Box::pin(self.cut.clone().cancelled_owned());
+        // A token of its own: polling one takes its locks, on every read and
+        // write, and connections must not contend for them.
+        let cut = Box::pin(self.cut.child_token().cancelled_owned());
         (CuttableIo { io, cut }, addr)
     }
 
@@ -262,5 +264,29 @@ mod tests {
 
         let _stuck = open.token();
         assert!(!settle_open_accounting(&open, Duration::from_millis(30)).await);
+    }
+
+    /// Every connection ends when the server cuts them: one that waits for
+    /// bytes is woken, and one accepted later is closed from the start.
+    #[tokio::test]
+    async fn a_cut_ends_every_connection() {
+        use tokio::io::AsyncReadExt;
+        let raw = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = raw.local_addr().expect("local addr");
+        let cut = CancellationToken::new();
+        let mut listener = CuttableListener {
+            inner: with_nodelay(raw),
+            cut: cut.clone(),
+        };
+        let connect = || tokio::net::TcpStream::connect(addr);
+        let (_first, _second) = (connect().await.unwrap(), connect().await.unwrap());
+        let (mut open, _) = listener.accept().await;
+        let waiting = tokio::spawn(async move { open.read_u8().await });
+        tokio::task::yield_now().await;
+        cut.cancel();
+        let (mut late, _) = listener.accept().await;
+        for read in [waiting.await.unwrap(), late.read_u8().await] {
+            assert_eq!(read.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        }
     }
 }
