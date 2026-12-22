@@ -77,6 +77,8 @@ fn registry(upstream: &str) -> Arc<Registry> {
             upstream,
             &["anthropic/claude"],
         ),
+        provider("cohere", ProviderKind::Cohere, upstream, &["cohere/r"]),
+        provider("google", ProviderKind::Google, upstream, &["google/g"]),
     ];
     Arc::new(
         Registry::build(specs, http::build_client(), Duration::from_secs(300))
@@ -114,6 +116,24 @@ fn pricing() -> CostTable {
         cost_per_1m_output = 1000000.0
         cost_per_1m_cached_input = 100000.0
         cost_per_1m_cache_write = 1250000.0
+
+        [[providers]]
+        name = "cohere"
+        kind = "cohere"
+        [[providers.models]]
+        id = "cohere/r"
+        capabilities = ["chat"]
+        cost_per_1m_input = 1000000.0
+        cost_per_1m_output = 1000000.0
+
+        [[providers]]
+        name = "google"
+        kind = "google"
+        [[providers.models]]
+        id = "google/g"
+        capabilities = ["chat"]
+        cost_per_1m_input = 1000000.0
+        cost_per_1m_output = 1000000.0
     "#;
     let config: Config = Figment::new()
         .merge(Toml::string(toml))
@@ -452,4 +472,73 @@ async fn anthropic_streaming_settles_at_the_same_cost() {
         "{row:?}"
     );
     assert!((row.cost - ANTHROPIC_COST).abs() < 1e-9, "{row:?}");
+}
+
+/// A generation that fails after its first chunk still reports what it used,
+/// in the event that says so: the stream settles on that, not on an estimate.
+#[tokio::test]
+async fn a_stream_that_fails_after_content_settles_on_the_reported_usage() {
+    let cases = [
+        (
+            "openai/flat",
+            vec![
+                json!({ "choices": [{ "index": 0, "delta": { "content": "hi" } }] }),
+                json!({ "error": { "code": 503, "message": "x" },
+                    "usage": { "prompt_tokens": 900, "completion_tokens": 400 } }),
+            ],
+        ),
+        (
+            "cohere/r",
+            vec![
+                json!({ "type": "message-start", "id": "c" }),
+                json!({ "type": "content-delta", "index": 0,
+                    "delta": { "message": { "content": { "text": "hi" } } } }),
+                json!({ "type": "message-end", "delta": { "finish_reason": "TIMEOUT",
+                    "usage": { "tokens": { "input_tokens": 900, "output_tokens": 400 } } } }),
+            ],
+        ),
+        (
+            "anthropic/claude",
+            vec![
+                json!({ "type": "message_start",
+                    "message": { "id": "m", "model": "claude", "usage": { "input_tokens": 900 } } }),
+                json!({ "type": "content_block_delta", "index": 0,
+                    "delta": { "type": "text_delta", "text": "{" } }),
+                json!({ "type": "message_delta",
+                    "delta": { "stop_reason": "schema_enforcement_failed" },
+                    "usage": { "output_tokens": 400 } }),
+            ],
+        ),
+        (
+            // Only thinking so far, which the client does not see.
+            "google/g",
+            vec![
+                json!({ "candidates": [{ "content": { "parts": [] } }] }),
+                json!({ "candidates": [{ "finishReason": "MALFORMED_FUNCTION_CALL" }],
+                    "usageMetadata": { "promptTokenCount": 900, "candidatesTokenCount": 400,
+                        "totalTokenCount": 1300 } }),
+            ],
+        ),
+    ];
+    for (model, events) in cases {
+        let upstream = MockServer::start().await;
+        let mut body = String::new();
+        for event in events {
+            body.push_str("data: ");
+            body.push_str(&event.to_string());
+            body.push_str("\n\n");
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(body, "text/event-stream"))
+            .mount(&upstream)
+            .await;
+        let h = spawn(&upstream).await;
+        let text = h.chat(model, true).await.text().await.expect("body");
+        assert!(text.contains("LM-3"), "{model}: {text}");
+        assert!(!text.contains("[DONE]"), "{model}: {text}");
+
+        let row = h.usage_row().await;
+        assert_eq!((row.tokens_in, row.tokens_out), (900, 400), "{model}");
+        assert!((row.cost - 1300.0).abs() < 1e-9, "{model}: {row:?}");
+    }
 }

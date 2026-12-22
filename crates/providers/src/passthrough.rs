@@ -11,6 +11,8 @@
 //! * an event with a top-level `error` ends the stream with the
 //!   [`ProviderError`] the same answer would be outside a stream. The
 //!   upstream's message is logged like any other one and never forwarded.
+//!   Once the stream has begun, the token counts of that event are sent
+//!   first, in a chunk of their own: the stream settles on them.
 //!
 //! Every other byte is forwarded unchanged, in the upstream's own chunks. Only
 //! an event still missing its end is held back (a client could not use it
@@ -20,7 +22,8 @@ use std::collections::VecDeque;
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
-use lumen_core::ProviderError;
+use lumen_core::{ChatChunk, ProviderError, Usage};
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::mapping::classify_error;
@@ -148,13 +151,16 @@ impl Guard {
         if !self.started || mentions_error(bytes) {
             let checked = check_events(bytes, &self.provider);
             self.started |= checked.has_data;
-            if let Some((at, error)) = checked.error {
+            if let Some((at, error, usage)) = checked.error {
                 // The events before the error were the client's.
                 let before = Bytes::copy_from_slice(&bytes[..at]);
                 self.held.clear();
                 self.ended = true;
                 if self.started && !before.is_empty() {
                     self.ready.push_back(Ok(before));
+                }
+                if let Some(usage) = usage.filter(|_| self.started) {
+                    self.ready.push_back(Ok(usage_event(usage)));
                 }
                 self.ready.push_back(Err(error));
                 return;
@@ -225,6 +231,21 @@ impl Guard {
     }
 }
 
+/// The token counts of a failed generation, as the usage chunk an
+/// OpenAI-compatible stream ends with. Only the counts are the upstream's.
+fn usage_event(usage: Usage) -> Bytes {
+    let chunk = ChatChunk {
+        id: String::new(),
+        object: "chat.completion.chunk".to_owned(),
+        created: crate::mapping::unix_timestamp(),
+        model: String::new(),
+        choices: Vec::new(),
+        usage: Some(usage),
+    };
+    let json = serde_json::to_string(&chunk).unwrap_or_else(|_| "{}".to_owned());
+    Bytes::from(format!("data: {json}\n\n"))
+}
+
 /// Cheap filter: whether the bytes hold the JSON string `"error"`, as a key
 /// (`{"error": ...}`) or a value (`{"object": "error"}`). Inside a JSON
 /// string its quotes would be escaped, so an answer about errors is not
@@ -238,8 +259,9 @@ fn mentions_error(bytes: &[u8]) -> bool {
 struct Checked {
     /// Whether an event with data came before any error.
     has_data: bool,
-    /// The offset of the first error event, and the error.
-    error: Option<(usize, ProviderError)>,
+    /// The offset of the first error event, the error, and the token counts
+    /// that came with it.
+    error: Option<(usize, ProviderError, Option<Usage>)>,
 }
 
 /// Read the events of `bytes` up to the first error.
@@ -263,8 +285,8 @@ fn check_events(bytes: &[u8], provider: &str) -> Checked {
         if data.is_empty() {
             continue;
         }
-        if let Some(error) = error_of(data, provider) {
-            checked.error = Some((event_start.min(start), error));
+        if let Some((error, usage)) = error_of(data, provider) {
+            checked.error = Some((event_start.min(start), error, usage));
             return checked;
         }
         checked.has_data = true;
@@ -274,8 +296,9 @@ fn check_events(bytes: &[u8], provider: &str) -> Checked {
 
 /// The error a `data` payload carries, if it is one: a top-level `error`, or
 /// Mistral's `{"object": "error"}`. A server may fill `error` on every chunk:
-/// `null`, `false`, `""` and `{}` are no error.
-fn error_of(data: &[u8], provider: &str) -> Option<ProviderError> {
+/// `null`, `false`, `""` and `{}` are no error. The token counts it reports
+/// come with it.
+fn error_of(data: &[u8], provider: &str) -> Option<(ProviderError, Option<Usage>)> {
     if !mentions_error(data) {
         return None;
     }
@@ -285,7 +308,12 @@ fn error_of(data: &[u8], provider: &str) -> Option<ProviderError> {
         _ if payload.get("object").and_then(Value::as_str) == Some("error") => &payload,
         _ => return None,
     };
-    Some(classify_error(provider, status_of(error), None, data))
+    let usage = payload
+        .get("usage")
+        .and_then(|usage| Usage::deserialize(usage).ok())
+        .filter(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0);
+    let error = classify_error(provider, status_of(error), None, data);
+    Some((error, usage))
 }
 
 fn is_empty(value: &Value) -> bool {
@@ -487,6 +515,29 @@ mod tests {
         // An answer that quotes the marker is not the end.
         let quoted = ["data: {\"a\":\"data: [DONE]", "\"}"];
         assert_eq!(run_open(&quoted), "");
+    }
+
+    #[tokio::test]
+    async fn the_usage_of_a_late_error_event_is_kept_without_its_text() {
+        let error = "data: {\"error\":{\"code\":503,\"message\":\"SECRET\"},\
+                     \"usage\":{\"prompt_tokens\":9000,\"completion_tokens\":4000,\
+                     \"note\":\"SECRET\"}}\n\n";
+        let both = format!("{HELLO}{error}");
+        for chunks in [vec![HELLO, error], vec![both.as_str()]] {
+            let (sent, got) = run(&chunks).await;
+            assert!(got.is_some());
+            let sent = sent.concat();
+            let usage = sent.strip_prefix(HELLO).expect("the answer comes first");
+            assert!(!sent.contains("SECRET"));
+            let chunk: Value =
+                serde_json::from_str(usage.trim().strip_prefix("data: ").unwrap()).unwrap();
+            assert_eq!(chunk["usage"]["prompt_tokens"], 9000);
+            assert_eq!(chunk["usage"]["completion_tokens"], 4000);
+            assert_eq!(chunk["choices"], serde_json::json!([]));
+        }
+        // Nothing was sent yet: the request can still be served elsewhere.
+        let (sent, got) = run(&[error]).await;
+        assert!(sent.is_empty() && got.is_some());
     }
 
     #[tokio::test]

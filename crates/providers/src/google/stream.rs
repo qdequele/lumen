@@ -44,6 +44,8 @@ pub(super) struct GoogleTranslator {
     saw_tool_call: bool,
     /// Set once any non-empty text was forwarded.
     saw_text: bool,
+    /// What the last event read says was used, reported if it is a failure.
+    failed_usage: Option<Usage>,
 }
 
 impl GoogleTranslator {
@@ -58,6 +60,7 @@ impl GoogleTranslator {
             tool_call_id_prefix: new_tool_call_id_prefix(),
             saw_tool_call: false,
             saw_text: false,
+            failed_usage: None,
         }
     }
 
@@ -125,6 +128,9 @@ impl SseTranslator for GoogleTranslator {
         }
         let parsed: GeminiStreamChunk = serde_json::from_str(&event.data)
             .map_err(|e| ProviderError::Translation(format!("gemini stream event: {e}")))?;
+
+        let usage = parsed.usage_metadata.map(GeminiUsage::into_usage);
+        self.failed_usage = usage;
 
         // A failure after the 200 is an event holding only `error`. Classified
         // before any chunk, so a stream that opens on it can still be retried.
@@ -223,7 +229,6 @@ impl SseTranslator for GoogleTranslator {
 
         if finish.is_some() {
             // The final fragment: emit the finish/usage chunk, then terminate.
-            let usage = parsed.usage_metadata.map(GeminiUsage::into_usage);
             items.push(StreamItem::Chunk(self.chunk(
                 ChatDelta::default(),
                 finish,
@@ -233,6 +238,13 @@ impl SseTranslator for GoogleTranslator {
             items.push(StreamItem::Done);
         }
         Ok(items)
+    }
+
+    fn failed_usage(&self) -> Option<ChatChunk> {
+        self.failed_usage.map(|usage| ChatChunk {
+            choices: Vec::new(),
+            ..self.chunk(ChatDelta::default(), None, Some(usage))
+        })
     }
 }
 

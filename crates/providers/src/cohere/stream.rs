@@ -57,6 +57,8 @@ pub(super) struct CohereTranslator {
     /// Set once `message-end` or an `error` event was seen; later events are
     /// ignored.
     finished: bool,
+    /// What the last event read says was used, reported if it is a failure.
+    failed_usage: Option<lumen_core::Usage>,
 }
 
 impl CohereTranslator {
@@ -69,6 +71,7 @@ impl CohereTranslator {
             tool_indices: HashMap::new(),
             next_tool_index: 0,
             finished: false,
+            failed_usage: None,
         }
     }
 
@@ -172,6 +175,7 @@ impl SseTranslator for CohereTranslator {
             CohereEvent::MessageEnd { delta } => {
                 self.finished = true;
                 let usage = delta.usage.map(usage_from_cohere);
+                self.failed_usage = usage;
                 let finish_reason =
                     map_finish_reason(&self.provider_name, delta.finish_reason.as_deref())?;
                 Ok(vec![
@@ -196,6 +200,13 @@ impl SseTranslator for CohereTranslator {
             }
             CohereEvent::Ignored => Ok(Vec::new()),
         }
+    }
+
+    fn failed_usage(&self) -> Option<ChatChunk> {
+        self.failed_usage.map(|usage| ChatChunk {
+            choices: Vec::new(),
+            ..self.chunk(ChatDelta::default(), None, Some(usage))
+        })
     }
 }
 

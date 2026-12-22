@@ -83,7 +83,9 @@ All notable changes to LUMEN are documented here. The format is based on
   Vertex AI, Cohere and Bedrock: refusals are `content_filter`, a full context
   window is `length`, and a tool call cut by the token limit is `length`. A
   generation the provider reports as failed is a retryable upstream error, so
-  retries and fallbacks run.
+  retries and fallbacks run. Once a stream has begun it ends with the error
+  frame, after a usage chunk when the provider reported the tokens used: they
+  are what is settled. OpenAI-compatible providers do the same.
 - Gemini and Vertex AI: an error sent inside a stream is returned as the
   upstream error it is, and before any chunk when the stream opens on it.
 - Gemini, Vertex AI and Cohere answers carry a real `created` time, and Gemini
