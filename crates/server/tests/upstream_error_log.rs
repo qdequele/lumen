@@ -222,3 +222,37 @@ async fn upstream_503_body_is_logged_redacted_and_not_returned() {
     assert!(!logs.contains(PROVIDER_KEY), "provider key leaked: {logs}");
     assert!(!logs.contains("a private prompt"), "prompt leaked: {logs}");
 }
+
+/// A vendor that could not download a client's image names its address: the
+/// log keeps the reason and stops at the URL, on every capability.
+#[tokio::test(flavor = "current_thread")]
+async fn upstream_error_naming_a_url_never_logs_it() {
+    let (buffer, _guard) = capture_logs();
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Error while downloading https://files.example.com/jane-doe.png?se=2026&sig=a%2Bb%2Fq9%2BZk%3D.",
+                "type": "invalid_request_error"
+            }
+        })))
+        .mount(&upstream)
+        .await;
+    let base = common::spawn_with(registry(ProviderKind::Vllm, &upstream.uri()), 1024 * 1024).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": "claude",
+            "messages": [{ "role": "user", "content": "hello" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 502);
+
+    let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("Error while downloading"), "{logs}");
+    assert!(!logs.contains("jane-doe"), "{logs}");
+    assert!(!logs.contains("sig="), "{logs}");
+}
