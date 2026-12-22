@@ -359,6 +359,9 @@ async fn send_classified(
 /// Map a reqwest transport error to a provider error, distinguishing a timeout
 /// from an unreachable upstream. Never embeds the URL or any request detail.
 pub(crate) fn map_transport(provider: &str, err: &reqwest::Error) -> ProviderError {
+    if err.is_connect() {
+        lumen_core::attempt::mark_unreachable();
+    }
     if err.is_timeout() {
         // A timeout during connection establishment is distinct from a read
         // timeout (LM-3012 vs LM-3005) so operators can tell a dead host from

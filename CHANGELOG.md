@@ -93,8 +93,10 @@ All notable changes to LUMEN are documented here. The format is based on
   budgets, usage events and `usage_log`.
 - When a split request (embedding batches, a rerank over several decision
   calls, several images) fails part way, the calls that completed are charged
-  at their reported usage. So is a refused or filtered OCR page, image or
-  rerank whose reply reports the tokens it was billed.
+  at their reported usage and the ones still in flight at their estimate. A
+  provider that could not be reached costs nothing. A refused or filtered OCR
+  page, image or rerank whose reply reports the tokens it was billed is charged
+  at that usage too.
 - A chat stream that ends without a usage report counts all the output seen
   (content, reasoning, refusals, tool calls) by the length of its text, and
   uses the prompt usage the provider reported at the start of the stream.

@@ -74,6 +74,8 @@ pub enum Unfinished {
 #[derive(Debug, Default)]
 pub struct Attempt {
     sent: AtomicBool,
+    /// A connection to the provider could not be made.
+    unreachable: AtomicBool,
     /// Bytes of output read from a stream but not forwarded to the client.
     hidden_output: AtomicU64,
     calls: Mutex<Calls>,
@@ -85,10 +87,21 @@ struct Calls {
     split: bool,
     /// Calls with a known usage.
     done: Option<Spent>,
-    /// Calls sent and not answered.
+    /// Calls sent and not answered: how many, and their estimates.
+    in_flight: u32,
     open: Spent,
+    /// The provider answered at least one call.
+    answered: bool,
     /// The latest usage a stream reported before its end.
     stream_usage: Option<Usage>,
+}
+
+impl Calls {
+    /// Take a call that is no longer in flight out of the open ones.
+    fn close(&mut self, estimate: Spent) {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        self.open = self.open.minus(estimate);
+    }
 }
 
 impl Attempt {
@@ -99,15 +112,30 @@ impl Attempt {
 
     /// What to settle for this attempt. `error` is the error it ended on,
     /// `None` when it was abandoned (a gateway timeout, a client that left).
+    ///
+    /// A split request owes its completed calls and the ones still in flight,
+    /// whatever ended it: the error says how one call ended, not the others.
+    /// The exception is a provider that could not be reached and answered
+    /// none of the calls.
     #[must_use]
     pub fn unfinished(&self, error: Option<&ProviderError>) -> Unfinished {
         let calls = self.calls();
+        if calls.split {
+            let unreachable = !calls.answered
+                && self.unreachable.load(Ordering::Acquire)
+                && matches!(
+                    error,
+                    Some(ProviderError::Unavailable { .. } | ProviderError::ConnectTimeout { .. })
+                );
+            let open = (calls.in_flight > 0 && !unreachable).then_some(calls.open);
+            return match (calls.done, open) {
+                (Some(done), Some(open)) => Unfinished::Calls(done.plus(open)),
+                (Some(spent), None) | (None, Some(spent)) => Unfinished::Calls(spent),
+                (None, None) => Unfinished::Nothing,
+            };
+        }
         if error.is_some_and(|e| !e.is_outcome_unknown()) {
             return calls.done.map_or(Unfinished::Nothing, Unfinished::Calls);
-        }
-        if calls.split {
-            let done = calls.done.unwrap_or_default();
-            return Unfinished::Calls(done.plus(calls.open));
         }
         if self.sent.load(Ordering::Acquire) {
             Unfinished::Whole
@@ -160,8 +188,14 @@ pub fn mark_sent() {
     let _ = CURRENT.try_with(|attempt| attempt.sent.store(true, Ordering::Release));
 }
 
-/// Note the tokens a provider reported for a call it answered with a refusal,
-/// so they are settled although the client gets an error.
+/// Note that a connection to the provider could not be made: refused, not
+/// resolved, or timed out while connecting.
+pub fn mark_unreachable() {
+    let _ = CURRENT.try_with(|attempt| attempt.unreachable.store(true, Ordering::Release));
+}
+
+/// Note the tokens a provider reported for an answer that is not served, such
+/// as a refusal, so they are settled although the client gets an error.
 pub fn note_refused_usage(tokens_in: u64, tokens_out: u64) {
     if tokens_in == 0 && tokens_out == 0 {
         return;
@@ -190,6 +224,7 @@ pub fn sub_call(estimate: Spent) -> SubCall {
     if let Some(attempt) = &attempt {
         let mut calls = attempt.calls();
         calls.split = true;
+        calls.in_flight = calls.in_flight.saturating_add(1);
         calls.open = calls.open.plus(estimate);
     }
     SubCall { attempt, estimate }
@@ -219,7 +254,8 @@ impl SubCall {
             _ => self.estimate,
         };
         let mut calls = attempt.calls();
-        calls.open = calls.open.minus(self.estimate);
+        calls.answered = true;
+        calls.close(self.estimate);
         calls.done = Some(calls.done.unwrap_or_default().plus(spent));
     }
 
@@ -231,7 +267,11 @@ impl SubCall {
         }
         if let Some(attempt) = &self.attempt {
             let mut calls = attempt.calls();
-            calls.open = calls.open.minus(self.estimate);
+            calls.answered |= !matches!(
+                error,
+                ProviderError::Unavailable { .. } | ProviderError::ConnectTimeout { .. }
+            );
+            calls.close(self.estimate);
         }
     }
 }
@@ -273,7 +313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_split_attempt_owes_its_completed_calls_and_the_open_ones_if_unknown() {
+    async fn a_split_attempt_owes_its_completed_calls_and_the_open_ones() {
         let attempt = Arc::new(Attempt::default());
         scope(Arc::clone(&attempt), async {
             sub_call(tokens(10)).completed(Some((12, 0)));
@@ -282,22 +322,57 @@ mod tests {
             drop(sub_call(tokens(80)));
         })
         .await;
-        let done = Spent {
-            tokens_in: 32,
+        let owed = Unfinished::Calls(Spent {
+            tokens_in: 112,
             estimated: true,
             ..Spent::default()
-        };
+        });
+        // However the attempt ended: a refused part says nothing of the call
+        // that was still in flight.
+        for error in [None, Some(&timeout()), Some(&refused())] {
+            assert_eq!(attempt.unfinished(error), owed);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_split_attempt_with_no_open_call_owes_what_was_reported() {
+        let attempt = Arc::new(Attempt::default());
+        scope(Arc::clone(&attempt), async {
+            sub_call(tokens(40)).failed(&refused());
+        })
+        .await;
+        assert_eq!(attempt.unfinished(Some(&refused())), Unfinished::Nothing);
+        scope(Arc::clone(&attempt), async {
+            sub_call(tokens(10)).completed(Some((12, 0)));
+        })
+        .await;
         assert_eq!(
             attempt.unfinished(Some(&refused())),
-            Unfinished::Calls(done)
+            Unfinished::Calls(tokens(12))
         );
-        assert_eq!(
-            attempt.unfinished(None),
-            Unfinished::Calls(Spent {
-                tokens_in: 112,
-                ..done
-            })
-        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_out_of_reach_costs_nothing_unless_it_answered_a_call() {
+        let unreachable = ProviderError::Unavailable {
+            provider: "p".to_owned(),
+        };
+        let attempt = Arc::new(Attempt::default());
+        scope(Arc::clone(&attempt), async {
+            drop(sub_call(tokens(80)));
+            let call = sub_call(tokens(10));
+            mark_unreachable();
+            call.failed(&unreachable);
+        })
+        .await;
+        assert_eq!(attempt.unfinished(Some(&unreachable)), Unfinished::Nothing);
+        // Another call ran into its timeout, so that one was sent.
+        assert_ne!(attempt.unfinished(Some(&timeout())), Unfinished::Nothing);
+        scope(Arc::clone(&attempt), async {
+            sub_call(tokens(1)).failed(&refused());
+        })
+        .await;
+        assert_ne!(attempt.unfinished(Some(&unreachable)), Unfinished::Nothing);
     }
 
     #[tokio::test]

@@ -85,7 +85,8 @@ settled at an estimate, flagged `estimated`: the input, plus only the output
 that was actually seen. Models priced per image, page, second of audio or
 search unit settle the units asked for. A call the provider refused, or that
 could not be sent, costs nothing; when a request was split over several calls
-and one of them fails, the completed ones are settled. Each such call has its
+and one of them fails, the completed ones are settled at their usage and the
+ones still in flight at their estimate. Each such call has its
 own `usage_log` row, with status `504` (timeout) or `499` (client gone), so a
 request that timed out on one target and was answered by the next has two
 rows. Calls on a team's own key always cost $0. See

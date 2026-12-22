@@ -402,6 +402,58 @@ async fn a_partly_failed_embedding_batch_settles_the_part_that_was_done() {
     assert_eq!(gw.entry.spent_micro(), 777 * DOLLAR);
 }
 
+/// `count` inputs of one token each, led by `first`.
+fn embed(first: &str, count: usize) -> Value {
+    let mut input = vec!["a"; count];
+    input[0] = first;
+    json!({ "model": "main/embed", "input": input })
+}
+
+#[tokio::test]
+async fn a_part_still_running_when_another_fails_settles_its_estimate() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_string_contains("first"))
+        .respond_with(ResponseTemplate::new(400).set_delay(Duration::from_millis(500)))
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(silent())
+        .mount(&upstream)
+        .await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let resp = gw
+        .post(&base, "/v1/embeddings", &embed("first", 4096))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 502);
+    assert_eq!(upstream.received_requests().await.expect("calls").len(), 2);
+    let rows = gw.rows(1).await;
+    assert_eq!(
+        rows[0],
+        ("main/embed".to_owned(), 2048, 0, true, 2048.0, 502)
+    );
+    assert_eq!(gw.entry.spent_micro(), 2048 * DOLLAR);
+}
+
+#[tokio::test]
+async fn a_split_request_to_an_unreachable_provider_costs_nothing() {
+    let gw = gateway("http://127.0.0.1:1", "http://127.0.0.1:1", 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let resp = gw
+        .post(&base, "/v1/embeddings", &embed("first", 4096))
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 503);
+    let rows = gw.rows(1).await;
+    assert_eq!((rows[0].1, rows[0].3, rows[0].4), (0, false, 0.0));
+    assert_eq!(gw.entry.spent_micro(), 0);
+}
+
 /// An upstream that streams `frames`, then stays silent with the stream open.
 async fn endless_stream(frames: &'static [&'static str]) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
