@@ -746,12 +746,14 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
                 (None, None, None, HashMap::new(), None, None)
             };
 
-        let (client, registry) = build_http_stack(&config, provider_specs)?;
+        let (client, registry) = build_http_stack(&config, &provider_specs)?;
 
         // Team key pools (BYOK): loaded once here, then rebuilt by the
-        // reloader after every pool write and config reload. A load failure
-        // boots with empty pools (platform keys only) rather than refusing
-        // to start; the next reload retries.
+        // reloader after every pool write and config reload. A key that
+        // cannot be decrypted keeps its place in its pool and serves nothing;
+        // tables that cannot be read at all refuse the start, because a team
+        // that turned the fallback off must never be served on the platform's
+        // key.
         let team_pools = Arc::new(lumen_server::byok::TeamPools::default());
         let boot_pool_targets = auth_runtime
             .as_ref()
@@ -821,12 +823,16 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             health: Some(Arc::clone(&health)),
             team_pools: auth_runtime.as_ref().map(|_| Arc::clone(&team_pools)),
         };
-        // Cloned before the move into `arm_config_reload`: the admin config
+        // Cloned before the move into the reloader: the admin config
         // routes read and write through the same context the reloader
         // watches, so a `PUT` (file mode) or a granular DB write is exactly
         // what a SIGHUP or file-watch reload would re-read.
         let ctx_for_state = Arc::clone(&ctx);
-        let reload_armed = arm_config_reload(ctx, reload_targets, &reload_trigger);
+        drop(spawn_config_reloader(
+            ctx,
+            reload_targets,
+            Arc::clone(&reload_trigger),
+        ));
 
         let state = AppState::new(metrics, registry, tokens, latency)
             .with_guards(guards)
@@ -839,10 +845,9 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .with_token_counter_cell(token_counter)
             .with_config_context(ctx_for_state)
             .with_team_pools(team_pools);
-        // Expose the reload trigger only when the reloader is actually armed.
         let state = attach_optional(
             state,
-            reload_armed.then(|| Arc::clone(&reload_trigger)),
+            Some(reload_trigger),
             auth_runtime.clone(),
             usage_logger,
             webhooks,
@@ -1013,42 +1018,6 @@ async fn drain_on_shutdown(
     }
 }
 
-/// Arm the config hot reloader (SIGHUP + file watch (file mode only) + admin
-/// trigger). A watcher-setup failure only disables reload - the server still
-/// runs - so it is logged, not fatal. Returns whether the reloader is armed,
-/// so the caller only exposes the admin reload trigger when a reload can
-/// actually happen.
-fn arm_config_reload(
-    ctx: Arc<ConfigContext>,
-    targets: ReloadTargets,
-    trigger: &Arc<tokio::sync::Notify>,
-) -> bool {
-    // Captured before `ctx` moves into `spawn_config_reloader`, so the log
-    // line below can name what actually got armed: the file watcher never
-    // exists in DB mode (`ctx.source.watch_path()` is `None` there), and
-    // claiming otherwise would mislead an operator debugging why an external
-    // edit to the boot file (DB mode has no dynamic file to watch anyway)
-    // never triggered a reload.
-    let watch_armed = ctx.kind == ConfigSourceKind::File;
-    match spawn_config_reloader(ctx, targets, Arc::clone(trigger)) {
-        Ok(_handle) => {
-            if watch_armed {
-                tracing::info!("config hot reload armed (SIGHUP + file watch + admin trigger)");
-            } else {
-                tracing::info!(
-                    "config hot reload armed (SIGHUP + admin trigger; no file watch in \
-                     config_source = \"db\" mode)"
-                );
-            }
-            true
-        }
-        Err(error) => {
-            tracing::warn!(%error, "config hot reload unavailable");
-            false
-        }
-    }
-}
-
 /// Seed the provider-health registry (every provider `unknown`) and, when
 /// enabled, spawn the background probe task (M6 §6.5). Only providers with a
 /// configured `base_url` are probed; vendor-default URLs stay `unknown`. The
@@ -1086,8 +1055,8 @@ fn boot_health(
 ///
 /// The shared provider client sets the default (process-wide) connect
 /// timeout and an overall cap that backstops the executor's total timeout
-/// (M6 §6.4), and never follows redirects (a 3xx would forward custom
-/// provider auth headers to another host). A provider that sets
+/// (M6 §6.4; see [`Config::http_timeouts`]), and never follows redirects (a
+/// 3xx would forward custom provider auth headers to another host). A provider that sets
 /// `connect_timeout_ms` gets its own client with the same overall backstop
 /// (ADR 005, 2026-07-15 amendment). The returned client has the same
 /// timeouts but keeps reqwest's default redirect policy: the health probe
@@ -1095,14 +1064,11 @@ fn boot_health(
 /// redirecting liveness endpoint or webhook receiver must keep working.
 fn build_http_stack(
     config: &Config,
-    provider_specs: Vec<lumen_providers::ProviderSpec>,
+    provider_specs: &[lumen_providers::ProviderSpec],
 ) -> anyhow::Result<(reqwest::Client, Arc<lumen_providers::Registry>)> {
-    let overall_backstop =
-        Duration::from_millis(config.resilience.total_timeout_ms.saturating_add(30_000));
-    let connect = Duration::from_millis(config.resilience.connect_timeout_ms);
-    let provider_client = lumen_providers::http::build_client_with(connect, overall_backstop);
+    let (connect, overall_backstop) = config.http_timeouts();
     let registry = Arc::new(
-        lumen_providers::Registry::build(provider_specs, provider_client, overall_backstop)
+        lumen_providers::Registry::build_with_timeouts(provider_specs, connect, overall_backstop)
             .context("failed to build provider registry")?,
     );
     let credential_free =
@@ -1662,8 +1628,7 @@ mod tests {
             .mount(&upstream)
             .await;
 
-        let (client, _registry) =
-            build_http_stack(&Config::default(), Vec::new()).expect("stack builds");
+        let (client, _registry) = build_http_stack(&Config::default(), &[]).expect("stack builds");
         let response = client
             .get(format!("{}/health", upstream.uri()))
             .send()

@@ -1290,7 +1290,8 @@ impl std::fmt::Debug for ProviderKeyBody {
 /// source); rotation via this route only affects env-keyless providers.
 ///
 /// # Errors
-/// `LM-1001` (400) for an empty key; `LM-1003` (404) when the current config
+/// `LM-1001` (400) for a key that is empty or that the provider's kind cannot
+/// use; `LM-1003` (404) when the current config
 /// document defines no provider with that name.
 pub async fn put_provider_key(
     State(state): State<AppState>,
@@ -1320,16 +1321,26 @@ pub async fn put_provider_key(
             .load()
             .await
             .map_err(|e| source_internal_error(&e))?;
-        if !config_from_document(&doc.toml)?
-            .providers
-            .iter()
-            .any(|p| p.name == name)
-        {
+        let Some(mut spec) = config_from_document(&doc.toml)?
+            .provider_specs()
+            .into_iter()
+            .find(|spec| spec.name == name)
+        else {
             return Err(GatewayError::NotFound(format!(
                 "unknown provider '{name}': add it under /admin/config/providers first"
             ))
             .into());
-        }
+        };
+        // Some kinds parse their credential. One that does not parse would be
+        // refused by every reload and by the next start, so it is never
+        // stored. The error is secret-free.
+        spec.api_key = Some(body.key.clone());
+        lumen_providers::Registry::build(
+            vec![spec],
+            lumen_providers::http::build_client(),
+            std::time::Duration::from_secs(300),
+        )
+        .map_err(|error| GatewayError::InvalidRequest(error.to_string()))?;
     }
     auth.store
         .store_provider_key(&name, &body.key, master)
@@ -1806,11 +1817,11 @@ async fn key_sources(
         .providers
         .into_iter()
         .map(|p| {
-            // Same test as `Config::provider_specs`: a set variable wins, even empty.
+            // Same test as `Config::provider_specs`: a set variable wins.
             let source = if p
                 .api_key_env
                 .as_deref()
-                .is_some_and(|v| std::env::var(v).is_ok())
+                .is_some_and(|v| crate::config::provider_key_from_env(v).is_some())
             {
                 KeySource::Env
             } else if stored.contains(&p.name) {
@@ -2024,7 +2035,11 @@ where
         })?;
     }
 
-    ctx.validate_document(&candidate)
+    let stored_keys = state
+        .auth
+        .as_ref()
+        .and_then(|auth| Some((&auth.store, auth.master.as_ref()?)));
+    ctx.validate_document(&candidate, stored_keys)
         .await
         .map_err(|error| describe_validation_rejection(&error))?;
     check_document_webhook_receiver(state, &current.toml, &candidate).await?;
