@@ -766,18 +766,29 @@ impl DecisionRerankProvider {
             DecisionRequest::new(req.model.clone(), Input::Structured(state), vec![question]);
         self.check(&batch)?;
         let response = self.inner.decide(batch, cancel).await?;
+        self.ranking(&response, req.documents.len())
+            .inspect_err(|_| {
+                // Answered and billed: settled although the client gets an
+                // error (ADR 030).
+                if let Some((tokens_in, tokens_out)) = reported_tokens(&response) {
+                    attempt::note_refused_usage(tokens_in, tokens_out);
+                }
+            })
+    }
+
+    /// The ranking of `documents` options that the answer to a `choice` gives.
+    fn ranking(
+        &self,
+        response: &DecisionResponse,
+        documents: usize,
+    ) -> Result<RerankResponse, ProviderError> {
         let mut usage = UsageSum::default();
-        usage.add(&response);
+        usage.add(response);
         let probabilities = match response.answers.first() {
             Some(Answer::Choice { probabilities, .. }) => probabilities,
             Some(Answer::Refusal) => {
                 if let Some(hook) = &self.on_refusal {
                     hook(1);
-                }
-                // Answered and billed: settled although the client gets an
-                // error (ADR 030).
-                if let Some((tokens_in, tokens_out)) = reported_tokens(&response) {
-                    attempt::note_refused_usage(tokens_in, tokens_out);
                 }
                 return Err(ProviderError::ContentFiltered {
                     provider: self.provider_name.clone(),
@@ -796,7 +807,7 @@ impl DecisionRerankProvider {
                 "choice answer carries no option probabilities to rank by",
             ));
         }
-        let results = (0..req.documents.len())
+        let results = (0..documents)
             .map(|i| {
                 Ok(RerankResult {
                     index: u32::try_from(i).unwrap_or(u32::MAX),

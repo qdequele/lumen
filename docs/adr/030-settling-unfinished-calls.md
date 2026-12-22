@@ -68,7 +68,10 @@ is when the provider could not be reached and answered none of the calls.
 
 When a provider answers `200` with a refusal or a filtered reply and reports
 the tokens it billed, the client still gets the error, and the reported tokens
-are settled.
+are settled. A generation the provider reports as failed, or an answer the
+gateway cannot use, is settled the same way when it carries usage, a chat
+stream that opens on the failure included. Such a call may be retried: each one
+that reported usage is settled.
 
 ### 4. Interrupted chat streams
 

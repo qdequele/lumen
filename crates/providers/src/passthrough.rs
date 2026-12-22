@@ -12,7 +12,8 @@
 //!   [`ProviderError`] the same answer would be outside a stream. The
 //!   upstream's message is logged like any other one and never forwarded.
 //!   Once the stream has begun, the token counts of that event are sent
-//!   first, in a chunk of their own: the stream settles on them.
+//!   first, in a chunk of their own: the stream settles on them. Before that
+//!   they are noted on the attempt (ADR 030).
 //!
 //! Every other byte is forwarded unchanged, in the upstream's own chunks. Only
 //! an event still missing its end is held back (a client could not use it
@@ -159,8 +160,12 @@ impl Guard {
                 if self.started && !before.is_empty() {
                     self.ready.push_back(Ok(before));
                 }
-                if let Some(usage) = usage.filter(|_| self.started) {
-                    self.ready.push_back(Ok(usage_event(usage)));
+                match usage {
+                    Some(usage) if self.started => {
+                        self.ready.push_back(Ok(usage_event(usage)));
+                    }
+                    Some(usage) => crate::chat::note_failed_usage(&usage),
+                    None => {}
                 }
                 self.ready.push_back(Err(error));
                 return;

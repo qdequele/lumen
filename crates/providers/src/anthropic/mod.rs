@@ -748,7 +748,13 @@ fn translate_response(
     requested_model: &str,
     provider_name: &str,
 ) -> Result<ChatResponse, ProviderError> {
-    let finish_reason = map_finish_reason(provider_name, resp.stop_reason.as_deref())?;
+    let usage = anthropic_usage(
+        resp.usage.input_tokens,
+        resp.usage.output_tokens,
+        anthropic_prompt_details(&resp.usage),
+    );
+    let finish_reason = map_finish_reason(provider_name, resp.stop_reason.as_deref())
+        .inspect_err(|_| crate::chat::note_failed_usage(&usage))?;
     let mut content = String::new();
     let mut tool_calls: Vec<serde_json::Value> = Vec::new();
     for block in resp.content {
@@ -786,12 +792,6 @@ fn translate_response(
     } else {
         resp.model
     };
-
-    let usage = anthropic_usage(
-        resp.usage.input_tokens,
-        resp.usage.output_tokens,
-        anthropic_prompt_details(&resp.usage),
-    );
 
     Ok(ChatResponse {
         id: resp.id,

@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use lumen_core::attempt::{self, Attempt, Unfinished};
 use lumen_core::decisions::{DecisionLimits, DecisionRequest, DecisionResponse};
 use lumen_core::{DecisionProvider, ProviderError, RerankDocument, RerankProvider, RerankRequest};
 use lumen_providers::decisions::rerank::{
@@ -622,10 +623,17 @@ async fn a_choice_answer_without_probabilities_is_a_translation_error() {
         ]}),
     ] {
         let mock = mock_at("/v1/decisions", OpenAiAnswers(vec![answer])).await;
-        let err = wrap(openai(&mock.uri()), choice_template())
-            .rerank(request(&docs), CancellationToken::new())
+        let reranker = wrap(openai(&mock.uri()), choice_template());
+        let attempt = Arc::new(Attempt::default());
+        let call = reranker.rerank(request(&docs), CancellationToken::new());
+        let err = attempt::scope(Arc::clone(&attempt), call)
             .await
             .expect_err("no distribution, no ranking");
+        // The call was answered, and billed: what it reported is owed.
+        assert!(
+            matches!(attempt.unfinished(Some(&err)), Unfinished::Calls(spent) if spent.tokens_in == 5),
+            "{err:?}"
+        );
         assert!(
             matches!(err, ProviderError::Translation(ref m) if m.contains("probabilities")),
             "got {err:?}"

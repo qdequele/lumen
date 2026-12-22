@@ -15,7 +15,9 @@
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream, StreamExt};
-use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ChatRequest, ChatResponse, ProviderError};
+use lumen_core::{
+    ChatChunk, ChatChunkChoice, ChatDelta, ChatRequest, ChatResponse, ProviderError, Usage,
+};
 
 use crate::sse::{SseEvent, SseParser};
 
@@ -53,7 +55,8 @@ pub trait SseTranslator: Send + 'static {
 /// Pipe an upstream byte stream through the incremental SSE parser and a
 /// provider translator, yielding translated [`StreamItem`]s. A failure is
 /// preceded by its usage ([`SseTranslator::failed_usage`]), unless it is the
-/// first thing the stream yields: the request can then be served elsewhere.
+/// first thing the stream yields: the request can then be served elsewhere,
+/// and the usage is noted on the attempt (ADR 030).
 pub fn translate_sse_stream<T: SseTranslator>(
     bytes: BoxStream<'static, Result<Bytes, ProviderError>>,
     translator: T,
@@ -71,9 +74,7 @@ pub fn translate_sse_stream<T: SseTranslator>(
                                     *started |= !items.is_empty();
                                     items.into_iter().map(Ok).collect::<Vec<_>>()
                                 }
-                                Err(e) => translator
-                                    .failed_usage()
-                                    .filter(|chunk| *started && counts_tokens(chunk))
+                                Err(e) => failed_usage(translator, *started)
                                     .map(|usage| Ok(StreamItem::Chunk(usage)))
                                     .into_iter()
                                     .chain([Err(e)])
@@ -91,10 +92,17 @@ pub fn translate_sse_stream<T: SseTranslator>(
         .boxed()
 }
 
-fn counts_tokens(chunk: &ChatChunk) -> bool {
-    chunk
-        .usage
-        .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
+/// The usage chunk to send before the failure `translator` just returned, if
+/// it counted any token. A stream that has not `started` has no one to send it
+/// to: the usage is noted on the attempt instead.
+fn failed_usage(translator: &impl SseTranslator, started: bool) -> Option<ChatChunk> {
+    let chunk = translator.failed_usage()?;
+    let usage = chunk.usage?;
+    if !started {
+        note_failed_usage(&usage);
+        return None;
+    }
+    (usage.prompt_tokens > 0 || usage.completion_tokens > 0).then_some(chunk)
 }
 
 /// Adapt a translated item stream to the `chat_stream_bytes` signature:
@@ -193,10 +201,34 @@ pub fn single_shot_stream(
     stream::once(async move { Ok(chunk) }).boxed()
 }
 
+/// Settle the tokens a provider reported for an answer that is served as an
+/// error (ADR 030): there is no response to carry them.
+pub(crate) fn note_failed_usage(usage: &Usage) {
+    lumen_core::attempt::note_refused_usage(
+        u64::from(usage.prompt_tokens),
+        u64::from(usage.completion_tokens),
+    );
+}
+
+/// The tokens an attempt owes once `answer` turned out to be an error.
+#[cfg(test)]
+pub(crate) async fn settled_on_error<T>(
+    answer: impl FnOnce() -> Result<T, ProviderError>,
+) -> (u64, u64) {
+    use lumen_core::attempt::{scope, Attempt, Unfinished};
+    let attempt = std::sync::Arc::new(Attempt::default());
+    let result = scope(std::sync::Arc::clone(&attempt), async { answer() }).await;
+    match attempt.unfinished(result.err().as_ref()) {
+        Unfinished::Calls(spent) => (spent.tokens_in, spent.tokens_out),
+        _ => (0, 0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_core::{ChatChoice, ChatMessage, MessageContent, Usage};
+    use futures::FutureExt;
+    use lumen_core::{ChatChoice, ChatMessage, MessageContent};
 
     fn response() -> ChatResponse {
         ChatResponse {
@@ -296,5 +328,46 @@ mod tests {
         assert_eq!(chunk.choices[0].delta.content.as_deref(), Some("hello"));
         assert_eq!(chunk.choices[0].finish_reason.as_deref(), Some("stop"));
         assert_eq!(chunk.usage.unwrap().total_tokens, 4);
+    }
+
+    /// Opens on an event that failed and reports its usage.
+    struct Failing;
+
+    impl SseTranslator for Failing {
+        fn translate(&mut self, _: &SseEvent) -> Result<Vec<StreamItem>, ProviderError> {
+            Err(crate::mapping::failed_generation("p", "ERROR"))
+        }
+
+        fn failed_usage(&self) -> Option<ChatChunk> {
+            Some(ChatChunk {
+                id: String::new(),
+                object: String::new(),
+                created: 0,
+                model: String::new(),
+                choices: Vec::new(),
+                usage: Some(Usage {
+                    prompt_tokens: 25,
+                    completion_tokens: 5,
+                    total_tokens: 30,
+                    ..Usage::default()
+                }),
+            })
+        }
+    }
+
+    /// ADR 030: before the stream begins there is nobody to send the usage
+    /// to, so it is noted on the attempt.
+    #[tokio::test]
+    async fn a_stream_that_opens_on_a_failure_notes_its_usage() {
+        let settled = settled_on_error(|| {
+            let bytes = stream::iter([Ok(Bytes::from_static(b"data: {}\n\n"))]).boxed();
+            translate_sse_stream(bytes, Failing)
+                .next()
+                .now_or_never()
+                .flatten()
+                .expect("an item")
+        })
+        .await;
+        assert_eq!(settled, (25, 5));
     }
 }

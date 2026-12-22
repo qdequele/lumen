@@ -412,7 +412,13 @@ pub(super) fn translate_response(
     requested_model: &str,
     provider_name: &str,
 ) -> Result<ChatResponse, ProviderError> {
-    let finish_reason = map_finish_reason(provider_name, resp.finish_reason.as_deref())?;
+    let usage = resp.usage.map(usage_from_cohere);
+    let finish_reason = map_finish_reason(provider_name, resp.finish_reason.as_deref())
+        .inspect_err(|_| {
+            if let Some(usage) = &usage {
+                crate::chat::note_failed_usage(usage);
+            }
+        })?;
     let mut content = String::new();
     for block in &resp.message.content {
         if block.block_type == "text" || block.block_type.is_empty() {
@@ -450,7 +456,7 @@ pub(super) fn translate_response(
             },
             finish_reason,
         }],
-        usage: resp.usage.map(usage_from_cohere),
+        usage,
         extra: Map::new(),
     })
 }
@@ -939,5 +945,18 @@ mod tests {
                 })
             ));
         }
+    }
+
+    /// ADR 030: a failed generation settles the tokens it reported.
+    #[tokio::test]
+    async fn a_failed_generation_notes_its_usage() {
+        let resp: CohereChatResponse = serde_json::from_value(serde_json::json!({
+            "id": "i", "finish_reason": "ERROR", "message": { "role": "assistant", "content": [] },
+            "usage": { "tokens": { "input_tokens": 25, "output_tokens": 5 } }
+        }))
+        .unwrap();
+        let settled =
+            crate::chat::settled_on_error(|| translate_response(resp, "m", "cohere")).await;
+        assert_eq!(settled, (25, 5));
     }
 }

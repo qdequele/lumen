@@ -951,11 +951,13 @@ fn translate_response(
     requested_model: &str,
     provider_name: &str,
 ) -> Result<ChatResponse, ProviderError> {
+    let usage = resp.usage_metadata.into_usage();
     if let Some(err) = prompt_block_error(
         resp.prompt_feedback.as_ref(),
         !resp.candidates.is_empty(),
         provider_name,
     ) {
+        crate::chat::note_failed_usage(&usage);
         return Err(err);
     }
     let mut text = String::new();
@@ -991,7 +993,8 @@ fn translate_response(
             }
         }
         let answered = !text.is_empty() || !tool_calls.is_empty();
-        finish_reason = map_finish_reason(provider_name, reason.as_deref(), answered)?;
+        finish_reason = map_finish_reason(provider_name, reason.as_deref(), answered)
+            .inspect_err(|_| crate::chat::note_failed_usage(&usage))?;
     }
 
     let mut extra = serde_json::Map::new();
@@ -1012,8 +1015,6 @@ fn translate_response(
     } else {
         Some(MessageContent::Text(text))
     };
-
-    let usage = resp.usage_metadata.into_usage();
 
     Ok(ChatResponse {
         id: completion_id(resp.response_id),
@@ -2261,5 +2262,22 @@ mod tests {
         let tool =
             json!({ "type": "object", "properties": properties, "required": ["argument_0"] });
         assert!(translate_request(&with_schemas(256, &tool, None), "google").is_ok());
+    }
+
+    /// ADR 030: a blocked prompt and a failed generation settle the tokens
+    /// they reported.
+    #[tokio::test]
+    async fn an_answer_that_is_an_error_notes_its_usage() {
+        for body in [
+            json!({ "promptFeedback": { "blockReason": "SAFETY" } }),
+            json!({ "candidates": [{ "finishReason": "MALFORMED_FUNCTION_CALL" }] }),
+        ] {
+            let mut body = body;
+            body["usageMetadata"] = json!({ "promptTokenCount": 25, "candidatesTokenCount": 5 });
+            let resp: GeminiResponse = serde_json::from_value(body).unwrap();
+            let settled =
+                crate::chat::settled_on_error(|| translate_response(resp, "g", "google")).await;
+            assert_eq!(settled, (25, 5));
+        }
     }
 }

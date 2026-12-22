@@ -131,6 +131,7 @@ impl AnthropicTranslator {
 }
 
 impl SseTranslator for AnthropicTranslator {
+    #[allow(clippy::too_many_lines)] // one arm per event type
     fn translate(&mut self, event: &SseEvent) -> Result<Vec<StreamItem>, ProviderError> {
         if self.finished || event.data.is_empty() {
             return Ok(Vec::new());

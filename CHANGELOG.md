@@ -174,7 +174,8 @@ All notable changes to LUMEN are documented here. The format is based on
   at their reported usage and the ones still in flight at their estimate. A
   provider that could not be reached costs nothing. A refused or filtered OCR
   page, image or rerank whose reply reports the tokens it was billed is charged
-  at that usage too, and so is an embeddings reply that holds the wrong number
+  at that usage too, and so is a chat generation the provider reports as failed,
+  on each attempt, and so is an embeddings reply that holds the wrong number
   of vectors.
 - A chat stream that ends without a usage report counts all the output seen
   (content, reasoning, refusals, tool calls) by the length of its text, parts
