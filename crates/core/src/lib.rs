@@ -18,16 +18,21 @@
 //!   [`RerankProvider`] and [`DecisionProvider`] traits.
 //! * [`error`] - the [`ProviderError`] / [`GatewayError`] taxonomy.
 //! * [`capability`] - the [`Capability`] enum.
+//! * [`attempt`] - what one upstream attempt sent and got back (ADR 030).
+//! * [`json_shape`] - the limits on the JSON a request holds, before it is
+//!   parsed.
 //! * [`release`] - the [`ReleaseDate`] a model was released.
 
 #![forbid(unsafe_code)]
 
+pub mod attempt;
 pub mod capability;
 pub mod chat;
 pub mod decisions;
 pub mod embed;
 pub mod error;
 pub mod image;
+pub mod json_shape;
 pub mod media;
 pub mod ocr;
 pub mod provider;
@@ -54,7 +59,11 @@ pub use embed::{
 pub use error::{
     BudgetScope, ErrorBody, ErrorEnvelope, ErrorType, GatewayError, ProviderError, QuotaKind,
 };
-pub use image::{ImageData, ImageEditRequest, ImageInput, ImageRequest, ImageResponse, ImageUsage};
+pub use image::{
+    ImageData, ImageEditRequest, ImageInput, ImageInputTokensDetails, ImageRequest, ImageResponse,
+    ImageUsage,
+};
+pub use json_shape::{EmbeddedJson, JsonShape};
 pub use media::{measure_media, MediaTypeUsage, MediaUsage};
 pub use ocr::{
     DocumentKind, DocumentSource, InlineDocument, OcrDocument, OcrInputSupport, OcrPage, OcrPrompt,

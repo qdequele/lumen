@@ -211,9 +211,13 @@ lab-<account>          lease: account_ref, the team's credits
   (`X-Lumen-Account-Ref`), `POST /admin/groups` with
   `{"name": ..., "parent_id": "<lease id>", "project_ref": "<project uuid>",
   "budget_max": <optional cap in USD>}`. The parent must be a top-level group
-  with an `account_ref`; one live project group per project (a second one is
-  `400 LM-1001`; deleting it frees the project). `project_ref` must be a
-  UUID (`400 LM-1001` otherwise), is stored in canonical lowercase, is returned by the group routes, and never changes.
+  with an `account_ref`; one live project group per project (deleting it
+  frees the project). Sending the create again answers `200` with the
+  existing group, unchanged, when the parent, project and `name` are the same
+  and `budget_max` is absent or equal to the group's current one; any other
+  create for that project is `400 LM-1001`, and the message names the group.
+  After a lost answer, retry without `budget_max` if the cap may have changed
+  since. `project_ref` must be a UUID (`400 LM-1001` otherwise), is stored in canonical lowercase, is returned by the group routes, and never changes.
 - **Setting the project's cap.** `PATCH /admin/groups/{project group id}`
   with `budget_max` (or `POST .../grant`), with the account scope only. A
   project group with no `budget_max` is bounded by the lease alone.
@@ -262,17 +266,19 @@ filters an account listing by project.
 
 ## The lease sync
 
-The Lab keeps each account's lease in step with its credits (contract v2,
-section 8.2) through three routes, all accepting the scoping header:
+The Lab keeps each account's lease in step with its prepaid balance (contract
+v2, section 8.2), all calls accepting the scoping header. It reads the group
+and sets the cap; the grant route is there for a control plane that would
+rather add to it:
 
 | Route | What the Lab does with it |
 |---|---|
 | `GET /admin/groups/{id}` | Reads the stored group record plus the live `spent_micro` (in-flight reservations included, like admission) and `budget_max_micro` (`null` when capless). |
-| `PATCH /admin/groups/{id}` with `budget_max` | Sets the cap absolutely (USD), so that `budget_max_micro - spent_micro` equals the account's remaining credits in micro-USD. |
+| `PATCH /admin/groups/{id}` with `budget_max` | Sets the cap absolutely (USD), to `min(spent_micro, accounted) + lease`, all in micro-USD: `accounted` is the spend the Lab has already priced from usage events, `lease` the balance converted to provider cost. Spend whose event has not arrived yet therefore comes out of the lease. The same call sets `bandwidth_micro_usd_per_gb`, the rate bandwidth is charged at. |
 | `POST /admin/groups/{id}/grant` with `amount` | Raises the cap by `amount` USD atomically (two concurrent top-ups both land). |
 
-An account at zero credits has a zero remaining lease and the gateway
-refuses its keys itself (`402 LM-4001`).
+An account with no balance has no lease left and the gateway refuses its keys
+itself (`402 LM-4001`).
 
 ## The billing rule
 
@@ -299,7 +305,7 @@ enforced.
   enabling `[usage_events]` on a running gateway bills only new spend.
 - **Money is integer micro-USD.** Events carry `provider_cost_micro_usd`;
   the bill is never computed from the floating-point `budget_spent` column.
-  The Lab prices it, with the unit counts, into credits.
+  The Lab prices it, with the unit counts, in micro-USD.
 - **One flush, one lock.** The periodic flush, the shutdown flush and the
   final flush of a deleted key share one function and one async lock, because
   two overlapping flushes would bill the same delta twice.
@@ -345,11 +351,15 @@ cost, in the Lab-owned v2 shape (`contracts/vendor/lab/lab-events.schema.json`):
   "type": "usage.recorded",
   "occurred_at": "2026-09-30T15:04:05.123Z",
   "account_id": "<group.account_ref>",
+  "project_id": "<group.project_ref, omitted outside a project>",
   "api_key_id": "<key.external_ref or null>",
   "product": "lumen",
   "data": {
     "operation": "gateway",
-    "units": { "requests": 412, "tokens_in": 90120, "tokens_out": 6000, "tokens_estimated": 310 },
+    "units": {
+      "requests": 412, "tokens_in": 90120, "tokens_out": 6000, "tokens_estimated": 310,
+      "byok_tokens_in": 0, "byok_tokens_out": 0, "bytes_in": 731904, "bytes_out": 118220
+    },
     "provider_cost_micro_usd": 1834,
     "description": "key <lumen key id> 2026-09-30T15:03:55.120Z..2026-09-30T15:04:05.123Z"
   }
@@ -366,7 +376,10 @@ cost, in the Lab-owned v2 shape (`contracts/vendor/lab/lab-events.schema.json`):
   LUMEN sends `gateway` only.)
 - `units` are raw counts the Lab prices: settled requests, input and output
   tokens, and `tokens_estimated`, the tokens (in plus out) of the requests
-  whose counts were local estimates (ADR 003). A crash can lose units; money
+  whose counts were local estimates (ADR 003), then `byok_tokens_in` and
+  `byok_tokens_out`, the tokens served with the team's own provider keys (not
+  part of `tokens_in` and `tokens_out`), and `bytes_in` and `bytes_out`, the
+  bandwidth ([ADR 018](../adr/018-team-provider-keys-and-bandwidth.md)). A crash can lose units; money
   is only ever computed from the watermark.
 - `provider_cost_micro_usd` is the settled cost since the watermark, in
   integer micro-USD, passed through and marked up by the Lab. Never the
@@ -629,7 +642,7 @@ LUMEN carries no Lab code. The Lab side of platform contract v2 is:
 1. Mint the instance id and secret (the hosted-engine rake task,
    `bin/rails lab:hosted_engine:create PRODUCT=lumen ...`) and serve
    `GET /internal/instances/me`.
-2. Accept `product: "lumen"` with `operation: "gateway"` and the four unit
+2. Accept `product: "lumen"` with `operation: "gateway"` and the eight unit
    names in its own `contracts/lab-events.schema.json` (the file LUMEN
    vendors), and price them in `saas/config/pricing.yml` (LUMEN's money is
    `provider_cost_micro_usd`). Accept the alert types (`budget.threshold`,

@@ -254,17 +254,18 @@ fn tpm_rejection_unwinds_the_rpm_bump() {
     );
     let entry = state.authenticate("fg-unwind2", NOW).expect("key valid");
 
-    // 60 tokens > 50 TPM: refused at TPM, after RPM was already bumped.
+    entry.admit(NOW, 20, 0).expect("admitted").settle(0, 20);
+    // 20 + 40 tokens > 50 TPM: refused at TPM, after RPM was already bumped.
     assert!(matches!(
-        entry.admit(NOW, 60, 0),
+        entry.admit(NOW, 40, 0),
         Err(GatewayError::QuotaExceeded {
             quota: QuotaKind::Tpm,
             ..
         })
     ));
 
-    // RPM was not consumed: 5 real (small) requests still fit.
-    for _ in 0..5 {
+    // RPM was not consumed: 4 more real (small) requests still fit.
+    for _ in 0..4 {
         entry.admit(NOW, 1, 0).expect("admitted").settle(0, 1);
     }
     assert!(matches!(
@@ -274,6 +275,28 @@ fn tpm_rejection_unwinds_the_rpm_bump() {
             ..
         })
     ));
+}
+
+#[test]
+fn a_request_over_the_whole_tpm_limit_is_not_a_retryable_quota_error() {
+    let state = state_with(
+        "fg-tpm-whole",
+        VirtualKeyRecord {
+            rpm_limit: Some(1),
+            tpm_limit: Some(2_000),
+            ..record("tpm-whole")
+        },
+    );
+    let entry = state.authenticate("fg-tpm-whole", NOW).expect("key valid");
+
+    let error = entry.admit(NOW, 2_055, 0).expect_err("over the limit");
+    assert_eq!((error.http_status(), error.code()), (400, "LM-1001"));
+    let message = error.to_string();
+    for part in ["2055", "2000", "max_tokens"] {
+        assert!(message.contains(part), "{message}");
+    }
+    // Neither quota was used: one request of the whole limit still fits.
+    assert!(entry.admit(NOW, 2_000, 0).is_ok());
 }
 
 #[test]

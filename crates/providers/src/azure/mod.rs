@@ -39,6 +39,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chat::{enable_stream_usage, single_shot_stream};
 use crate::http::{open_stream_with_headers, post_json_with_headers};
+use crate::passthrough::guard_errors;
 
 /// Azure OpenAI `api-version` used when neither the provider's `api_version`
 /// config field nor an `?api-version=YYYY-MM-DD` query string on `base_url`
@@ -280,7 +281,7 @@ impl ChatProvider for AzureProvider {
         enable_stream_usage(&mut req);
         developer_role_as_system(&mut req.messages);
         let url = self.deployment_url(&req.model, "chat/completions");
-        open_stream_with_headers(
+        let bytes = open_stream_with_headers(
             &self.client,
             &url,
             &req,
@@ -288,7 +289,8 @@ impl ChatProvider for AzureProvider {
             &self.provider_name,
             &cancel,
         )
-        .await
+        .await?;
+        Ok(guard_errors(bytes, &self.provider_name))
     }
 }
 

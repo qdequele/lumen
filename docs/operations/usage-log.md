@@ -34,6 +34,20 @@ twice. The server log tells them apart: the second case logs
 `usage-log batch write failed twice; the batch is discarded` with the row
 count.
 
+A request usually has one row. It has more when an upstream call was sent and
+not answered, or was only partly completed, before another one served the
+request: each such call has its own row (status `504`, `499` or its error
+status) with the model and the provider called, so `GET /admin/usage` counts
+it as well. See
+[Token accounting](token-accounting.md#how-estimation-works).
+
+A request refused at admission (`402`, `429`, or `400` over the key's whole
+`tpm_limit`) has a status-only row, for the first **60 refusals a minute of
+each key**. The rest are only counted, in
+`lumen_usage_refusals_unlogged_total`: a client looping on refusals must not
+crowd served requests out of the log. Refusal counts from this log are
+therefore a minimum for such a key.
+
 Rows age out on their own: an hourly task purges `usage_log` rows older than
 `retention_days` days. It deletes oldest first, 5000 rows per statement, so
 a large backlog never holds the SQLite write lock long enough to stall the
@@ -97,6 +111,18 @@ to the previous page's `next_cursor` until `next_cursor` comes back `null`,
 which signals the window is exhausted. A full page is not by itself proof
 that more data exists; the exhausted signal is always a `null` cursor, even
 if that means one extra call returning zero rows at the very end.
+
+**End a scheduled window in the past.** A row is stamped when its request
+ends and written up to `usage_flush_ms` later (longer while the writer has a
+backlog), so a window that ends "now" can miss its last rows, and the next
+window starts after them. Contiguous windows should end at least a minute ago,
+or overlap and be deduplicated on `id`.
+
+**`cost` is the provider cost.** It excludes bandwidth, which is charged to
+the key's and group's spend and writes no row, and it is 0 for a request
+served with a team's own provider key. For what a budget has spent, read the
+key or the group; for the Lab's bill, the usage events
+([Lab integration](lab-integration.md)).
 
 **Pin the window explicitly when paginating.** With no explicit `since`/
 `until`, both default relative to "now" and are recomputed independently on

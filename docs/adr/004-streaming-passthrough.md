@@ -216,3 +216,24 @@ Comment frames (`: ping`) on that slow path are not forwarded.
 **What changes for clients.** A rewritten body or frame is re-serialized:
 key order and spacing change, values do not. Usage is untouched, so token
 accounting (ADR 003) reads the same numbers.
+
+## Amendment 2026-12-22 - in-stream errors are not forwarded
+
+An `error` event inside a forwarded stream carries the vendor's own message,
+which every other path keeps out of the client's answer. It now ends the
+stream with the gateway's error frame (`LM-3xxx`), and the message is logged
+with credentials redacted, as for an error outside a stream.
+
+**What the failure used is counted.** The event that reports a failed
+generation often carries its token counts. Once the stream has begun, they are
+sent in a usage chunk (no `choices`, no `finish_reason`, only the counts)
+before the error frame, by the forwarding and the translating providers alike,
+and the stream settles on them instead of an estimate. A failure that comes
+first is only an error, so the request can still be served elsewhere.
+
+**What stays zero-copy.** A transport chunk that ends on an event boundary is
+forwarded as received after a byte scan for `"error"`; the JSON is parsed only
+when the scan matches, which an escaped `\"error\"` in an answer does not. The
+end of a chunk that stops inside an event waits for the rest of that event (at
+most 256 KiB) and is then forwarded in the upstream's own chunks. A complete
+`data: [DONE]` waits for nothing, not even its line feed.

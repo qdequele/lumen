@@ -133,7 +133,7 @@ async fn spawn() -> H {
         health: None,
         team_pools: None,
     };
-    spawn_config_reloader(Arc::clone(&ctx), targets, Arc::clone(&trigger)).unwrap();
+    spawn_config_reloader(Arc::clone(&ctx), targets, Arc::clone(&trigger));
     let state = common::base_state(registry)
         .with_auth(runtime)
         .with_resilience(Arc::clone(&resilience))

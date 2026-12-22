@@ -29,12 +29,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -86,6 +88,14 @@ impl ImageJob {
         match self {
             Self::Generate(r) => tokens::estimate_image_prompt(r),
             Self::Edit(r) => tokens::estimate_image_edit_prompt(r),
+        }
+    }
+
+    /// The part of [`estimated_input`](Self::estimated_input) that is images.
+    fn estimated_image_input(&self) -> u64 {
+        match self {
+            Self::Generate(_) => 0,
+            Self::Edit(r) => tokens::estimate_image_edit_images(r),
         }
     }
 
@@ -200,21 +210,50 @@ async fn run(
     // output, so the reservation covers it: the request's own cap per image,
     // or a default, times `n`. Settled to the real count below.
     let pricing = state.pricing();
+    // A target that prices images by size refuses a size it does not price,
+    // before any upstream call: the vendor would bill it at an unknown price.
+    let image_prices = chain
+        .iter()
+        .map(|link| {
+            let model = &link.model_id;
+            pricing
+                .image_unit_price(model, &link.route.provider.requested_sizes(job.extra()))
+                .map_err(|sizes| {
+                    lumen_core::GatewayError::InvalidRequest(format!(
+                        "the requested image size is not available on model '{model}' \
+                     (available: {sizes})"
+                    ))
+                })
+        })
+        .collect::<Result<Vec<f64>, _>>()?;
     let estimated_input = job.estimated_input();
-    let reserved_output = reserved_output_tokens(job.extra(), job.count());
-    // A primary served by the group's own keys (BYOK) reserves no cost.
+    let estimated_image_input = job.estimated_image_input();
+    // The input tokens of the whole request on link `i`, and the image part of
+    // them: a provider that makes several calls is billed the input in each.
+    let input_of = |i: usize| {
+        let calls = u64::from(chain[i].route.provider.upstream_calls(job.count()));
+        (
+            estimated_input.saturating_mul(calls),
+            estimated_image_input.saturating_mul(calls),
+        )
+    };
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.image_cost(&primary, u64::from(job.count()))
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let honoured = chain[i].route.provider.honours_max_output_tokens();
+        let output = reserved_output_tokens(job.extra(), job.count(), honoured);
+        let images = image_prices[i] * f64::from(job.count());
+        let (input, image_input) = input_of(i);
+        Estimate {
+            tokens: input.saturating_add(output),
+            cost: images + pricing.image_token_cost(model, input, image_input, output),
+        }
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -225,10 +264,19 @@ async fn run(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input.saturating_add(reserved_output),
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    accounting.expect(estimated_input, Units::Images(u64::from(job.count())));
+    accounting.expect_images(
+        estimated_image_input,
+        links
+            .iter()
+            .zip(&image_prices)
+            .map(|(link, price)| (link.model_id.as_str(), *price)),
+    );
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -243,6 +291,11 @@ async fn run(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let (keys, registry, job, cancel) = (&keys, &*state.registry, &job, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
@@ -257,7 +310,7 @@ async fn run(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.image.clone()),
                 )
@@ -267,23 +320,32 @@ async fn run(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);
 
-    let usage = settle_usage(&response, estimated_input);
+    let (expected_input, expected_image_input) = input_of(executed.index);
+    let usage = settle_usage(&response, expected_input);
     response.usage = Some(usage);
     // Tokens at the token prices, plus the per-image price for vendors that
-    // bill by image (a model sets whichever its vendor uses).
-    let images = u64::try_from(response.data.len()).unwrap_or(u64::MAX);
-    let cost = pricing.token_cost(
+    // bill by image (a model sets whichever its vendor uses). Without the
+    // upstream's own split, the image part of the input is the estimate.
+    let images = u32::try_from(response.data.len()).unwrap_or(u32::MAX);
+    let image_input = usage
+        .input_tokens_details
+        .map_or(expected_image_input, |d| d.image_tokens);
+    let image_price = image_prices
+        .get(executed.index)
+        .copied()
+        .unwrap_or_default();
+    let cost = pricing.image_token_cost(
         &executed.model_used,
         usage.input_tokens,
+        image_input,
         usage.output_tokens,
-    ) + pricing.image_cost(&executed.model_used, images);
+    ) + image_price * f64::from(images);
     accounting.finish(&Outcome {
         tokens_in: usage.input_tokens,
         tokens_out: usage.output_tokens,
@@ -299,16 +361,21 @@ async fn run(
     Ok((routing_headers(&executed.model_used, route), Json(response)).into_response())
 }
 
-/// The output tokens to reserve before the call: the request's
-/// `max_output_tokens` per image when it sets one, else
-/// [`DEFAULT_RESERVED_OUTPUT_TOKENS`], times the image count.
-fn reserved_output_tokens(extra: &Map<String, Value>, count: u32) -> u64 {
-    extra
+/// The output tokens to reserve before the call, times the image count: the
+/// request's `max_output_tokens` per image on a provider that stops there
+/// (`honoured`), else at least [`DEFAULT_RESERVED_OUTPUT_TOKENS`]. A cap of 0
+/// is no cap.
+fn reserved_output_tokens(extra: &Map<String, Value>, count: u32, honoured: bool) -> u64 {
+    let cap = extra
         .get("max_output_tokens")
         .and_then(Value::as_u64)
-        .filter(|v| u32::try_from(*v).is_ok())
-        .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
-        .saturating_mul(u64::from(count))
+        .filter(|v| *v > 0 && u32::try_from(*v).is_ok());
+    let per_image = match cap {
+        Some(cap) if honoured => cap,
+        Some(cap) => cap.max(DEFAULT_RESERVED_OUTPUT_TOKENS),
+        None => DEFAULT_RESERVED_OUTPUT_TOKENS,
+    };
+    per_image.saturating_mul(u64::from(count))
 }
 
 /// ADR 003: upstream-reported usage wins; a count the upstream left at zero
@@ -332,6 +399,7 @@ fn settle_usage(response: &ImageResponse, estimated_input: u64) -> ImageUsage {
     ImageUsage {
         input_tokens,
         output_tokens,
+        input_tokens_details: upstream.input_tokens_details.filter(|_| !input_estimated),
         total_tokens: input_tokens.saturating_add(output_tokens),
         estimated: (input_estimated || output_estimated).then_some(true),
     }
@@ -361,8 +429,7 @@ mod tests {
             &response(Some(ImageUsage {
                 input_tokens: 10,
                 output_tokens: 90,
-                total_tokens: 0,
-                estimated: None,
+                ..ImageUsage::default()
             })),
             3,
         );
@@ -406,19 +473,30 @@ mod tests {
     fn the_reservation_covers_every_image() {
         let reserved = |json: &str| {
             let r = serde_json::from_str::<ImageRequest>(json).unwrap();
-            reserved_output_tokens(&r.extra, r.count())
+            let of = |honoured| reserved_output_tokens(&r.extra, r.count(), honoured);
+            (of(true), of(false))
         };
+        let default = DEFAULT_RESERVED_OUTPUT_TOKENS;
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p"}"#),
-            DEFAULT_RESERVED_OUTPUT_TOKENS
+            (default, default)
         );
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p","n":4}"#),
-            4 * DEFAULT_RESERVED_OUTPUT_TOKENS
+            (4 * default, 4 * default)
+        );
+        assert_eq!(
+            reserved(r#"{"model":"m","prompt":"p","max_output_tokens":0}"#),
+            (default, default)
+        );
+        assert_eq!(
+            reserved(r#"{"model":"m","prompt":"p","max_output_tokens":20000}"#),
+            (20_000, 20_000)
         );
         assert_eq!(
             reserved(r#"{"model":"m","prompt":"p","n":2,"max_output_tokens":1000}"#),
-            2000
+            (2000, 2 * default),
+            "a small cap counts only where the upstream stops at it"
         );
     }
 

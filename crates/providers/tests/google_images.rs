@@ -4,6 +4,7 @@
 //! per image, and the failure modes. Built through the registry, as in
 //! production.
 
+use lumen_core::attempt::{scope, Attempt, Spent, Unfinished};
 use lumen_core::{Capability, ImageRequest, ProviderError};
 use lumen_providers::{ImageRoute, ModelSpec, ProviderKind, ProviderSpec, Registry};
 use serde_json::{json, Value};
@@ -327,4 +328,52 @@ async fn edits_gemini_cannot_serve_are_refused_before_any_upstream_call() {
         );
     }
     assert!(mock.received_requests().await.unwrap().is_empty());
+}
+
+/// ADR 030: two images asked for, one refused. The client gets the error, and
+/// both interactions are reported at the usage the upstream billed.
+#[tokio::test]
+async fn a_refused_image_reports_what_both_interactions_used() {
+    let mock = MockServer::start().await;
+    let refusal = json!({
+        "steps": [{ "type": "model_output", "content": [{ "type": "text", "text": "no" }] }],
+        "usage": { "total_input_tokens": 12, "total_output_tokens": 5 }
+    });
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(interaction(
+            &json!({ "type": "image", "mime_type": "image/png", "data": PNG_B64 }),
+        )))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(refusal)
+                .set_delay(std::time::Duration::from_millis(300)),
+        )
+        .mount(&mock)
+        .await;
+
+    let attempt = std::sync::Arc::new(Attempt::default());
+    let route = route(&mock);
+    let error = scope(
+        std::sync::Arc::clone(&attempt),
+        route.provider.generate_image(
+            request(json!({ "model": "x", "prompt": "a fox", "n": 2 })),
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .expect_err("one interaction returned no image");
+    assert!(matches!(error, ProviderError::Translation(_)), "{error:?}");
+    assert_eq!(
+        attempt.unfinished(Some(&error)),
+        Unfinished::Calls(Spent {
+            tokens_in: 24,
+            tokens_out: 1205,
+            units: 1,
+            ..Spent::default()
+        })
+    );
 }

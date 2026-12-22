@@ -19,14 +19,17 @@ use tower_http::{
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
     trace::TraceLayer,
 };
-use tracing::info_span;
+use tracing::{info_span, Instrument};
 
 use crate::error::ApiError;
+
+/// The request id header, read from the client and echoed on the response.
+const REQUEST_ID: &str = "x-request-id";
 
 /// Build the full application router with its middleware stack.
 ///
 /// Middleware, outermost first:
-/// 1. assign an `x-request-id` (uuid) if the client didn't send one;
+/// 1. assign an `x-request-id` (uuid) if the client didn't send a usable one;
 /// 2. open a tracing span per request - carrying method, path and request id,
 ///    but never the body or query string (user data is never logged);
 /// 3. propagate the request id onto the response;
@@ -54,6 +57,7 @@ use crate::error::ApiError;
 pub fn build_app(state: AppState) -> Router {
     let body_limit = state.body_limit;
     let middleware_stack = ServiceBuilder::new()
+        .layer(middleware::from_fn(drop_unusable_request_id))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
         .layer(TraceLayer::new_for_http().make_span_with(make_request_span))
         .layer(PropagateRequestIdLayer::x_request_id())
@@ -142,6 +146,8 @@ pub fn build_app(state: AppState) -> Router {
     // without a key still returns 401 `LM-4004`, since that route's existence
     // is not the secret - only its auth state is.
     app.fallback(route_not_found)
+        // A known path with another method: axum adds the `Allow` header.
+        .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
         // `RequestBodyLimitLayer` (in the stack below) is the single body
         // limit: without this, axum's extractors would still cap a body at
@@ -155,6 +161,34 @@ pub fn build_app(state: AppState) -> Router {
 /// virtual-key auth layer, so it needs no state and touches no I/O.
 async fn route_not_found() -> Response {
     ApiError::from(GatewayError::RouteNotFound).into_response()
+}
+
+/// A known path called with a method it does not take: the `LM-1005`
+/// envelope. axum sets the `Allow` header on it from the route's methods.
+async fn method_not_allowed() -> Response {
+    ApiError::from(GatewayError::MethodNotAllowed).into_response()
+}
+
+/// Longest client-supplied `x-request-id` kept as is.
+const MAX_REQUEST_ID_CHARS: usize = 128;
+
+/// Drop a client-supplied `x-request-id` that is not 1 to
+/// [`MAX_REQUEST_ID_CHARS`] characters of `[A-Za-z0-9._-]` (or is sent more
+/// than once), so the layer after this one generates one: the id is repeated
+/// on every log line of the request.
+async fn drop_unusable_request_id(mut request: Request, next: Next) -> Response {
+    let usable = |value: &HeaderValue| {
+        let id = value.as_bytes();
+        (1..=MAX_REQUEST_ID_CHARS).contains(&id.len())
+            && id
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    let mut ids = request.headers().get_all(REQUEST_ID).iter();
+    if ids.next().is_some_and(|id| !usable(id)) || ids.next().is_some() {
+        request.headers_mut().remove(REQUEST_ID);
+    }
+    next.run(request).await
 }
 
 /// Rewrite a bare `413` from [`RequestBodyLimitLayer`] into the `LM-1002`
@@ -270,11 +304,37 @@ async fn security_headers(request: Request, next: Next) -> Response {
     response
 }
 
+/// The one admin `POST` that changes nothing: it calls a provider, and a
+/// caller that leaves must cancel that call.
+const CHECK_ROUTE: &str = "/admin/providers/{name}/check";
+
+/// Run an admin write to its end, whatever its caller does.
+///
+/// A write commits to the database, then updates the live tables. Dropping
+/// the request future between the two (a client that disconnects) would leave
+/// this process enforcing the old state, so the handler runs in its own task
+/// and this middleware only waits for the answer. Reads, and the provider key
+/// check, stay tied to the request and stop with it.
+async fn finish_admin_write(request: Request, next: Next) -> Response {
+    let is_check = request
+        .extensions()
+        .get::<MatchedPath>()
+        .is_some_and(|path| path.as_str() == CHECK_ROUTE);
+    if request.method().is_safe() || is_check {
+        return next.run(request).await;
+    }
+    let work = tokio::spawn(next.run(request).instrument(tracing::Span::current()));
+    work.await.unwrap_or_else(|error| {
+        tracing::error!(%error, "admin write task failed");
+        ApiError::from(GatewayError::Internal("admin write failed".to_owned())).into_response()
+    })
+}
+
 /// Build the per-request tracing span. Only metadata - never the body or query.
 fn make_request_span<B>(request: &axum::http::Request<B>) -> tracing::Span {
     let request_id = request
         .headers()
-        .get("x-request-id")
+        .get(REQUEST_ID)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("-");
     info_span!(
@@ -419,6 +479,9 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn(admin_scope::platform_only));
     account
         .merge(platform)
+        // Innermost: a write that passed every check below finishes even if
+        // its caller disconnects.
+        .route_layer(middleware::from_fn(finish_admin_write))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             json_shape::limit_json_shape,

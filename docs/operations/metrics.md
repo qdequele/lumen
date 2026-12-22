@@ -22,6 +22,7 @@ to gate it. See [`SECURITY.md`](https://github.com/qdequele/lumen/blob/main/SECU
 | `lumen_provider_up` | `provider` | Background health-probe result: `1` up, `0` down (absent = unknown / not probed). |
 | `lumen_usage_log_dropped_total` | none | Usage-log entries dropped: the logging channel was full, or the database refused their batch twice (the writer retries a failed batch once after 250 ms, then discards it and counts every row). |
 | `lumen_log_lines_dropped_total` | none | Log lines dropped because the log output could not keep up. Logs are written by a dedicated thread through a bounded queue (16 384 lines), so a stalled log pipe never stalls a request; a line that finds the queue full is discarded and counted here. The total is also printed on stderr at exit. |
+| `lumen_usage_refusals_unlogged_total` | none | Requests refused at admission that were counted here instead of logged: a key logs at most 60 refusals a minute (see [Usage log](usage-log.md)). |
 | `lumen_metadata_rejected_total` | none | `x-lumen-metadata` headers dropped as malformed or out of bounds. |
 | `lumen_config_reloads_total` | none | Successful configuration hot reloads. |
 | `lumen_config_reload_failures_total` | none | Configuration reloads rejected as invalid; the previous config kept serving. |

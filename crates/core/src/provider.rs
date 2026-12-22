@@ -162,6 +162,14 @@ pub trait RerankProvider: Send + Sync {
         req: RerankRequest,
         cancel: CancellationToken,
     ) -> Result<RerankResponse, ProviderError>;
+
+    /// The input tokens the upstream is expected to bill for `req` when they
+    /// are more than the query and the documents (a rerank turned into
+    /// questions repeats its template). `None`: the text of the request.
+    fn expected_tokens(&self, req: &RerankRequest) -> Option<u64> {
+        let _ = req;
+        None
+    }
 }
 
 /// A provider that answers typed decision questions (ADR 017).
@@ -216,6 +224,28 @@ pub trait ImageProvider: Send + Sync {
             provider: self.image_provider_name().to_owned(),
             reason: "image edits (input images)".to_owned(),
         })
+    }
+
+    /// The image sizes the upstream is asked for when a request carries these
+    /// `extra` fields (`<width>x<height>` for a pair of sides). Only what
+    /// this provider sends counts: the price of an image can depend on it, and
+    /// a field that is not sent must neither be charged nor refused.
+    fn requested_sizes(&self, extra: &serde_json::Map<String, serde_json::Value>) -> Vec<String>;
+
+    /// How many upstream calls a request for `count` images is made of. Each
+    /// is billed the whole input, so admission and settlement count the input
+    /// that many times. One unless the provider sends a call per image.
+    fn upstream_calls(&self, count: u32) -> u32 {
+        let _ = count;
+        1
+    }
+
+    /// Whether the upstream is known to stop at the client's
+    /// `max_output_tokens`. Admission then reserves that value; otherwise a
+    /// value below the default allowance is not relied on. `false` unless the
+    /// vendor documents the field.
+    fn honours_max_output_tokens(&self) -> bool {
+        false
     }
 
     /// The configured provider name, for errors.

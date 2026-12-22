@@ -88,3 +88,41 @@ the same way from the console.
   as for team keys.
 - Audit: each write logs (`tracing::info!`) the provider and key id, never
   the secret. The control plane (the Lab) keeps the who-did-what audit trail.
+
+## Amendment 2026-12-22 - a bench as narrow as its cause
+
+One key state shared by every tenant and every model made an answer about one
+model, or about one request, take the key away from all of them. This replaces
+the bench rules of decision 3 (and those of ADR 018, which team pools share):
+
+1. **A 429 benches (key, model)**, for the provider's `Retry-After` capped at
+   60 s, or 30 s when it names none. The hint is the upstream's word (ADR 021),
+   so it is never trusted further than that; a shorter hint than 30 s is kept
+   as is, so the executor's retry finds the key free again. A platform pool of
+   one key is not benched without a hint: nothing else can serve, and the
+   executor's backoff applies as on a configured key.
+2. **A 402 or 403 benches (key, model)** for 10 minutes, once another key
+   served the same request. Providers also answer 403 for the content of a
+   request: when every key refuses it, no key is benched, the provider's own
+   error is returned, and the next request is tried normally. The cost is one
+   call per key for each such request.
+3. **Only a 401 benches the key**, for every model, for 10 minutes.
+4. **An exhausted pool answers with its cause.** When at least one key only
+   waits for a rate limit: `LM-3001` (429), `Retry-After` being the time until
+   the first key is free. When the keys were refused: `LM-3003` (502) with the
+   provider's status. An answer given without calling upstream is neither
+   retried nor counted by the circuit breaker, and a chain moves on from the
+   429 under `rate_limited`.
+5. **The cursor moves when a request starts**, not when it succeeds, so
+   requests in flight together are spread over the pool.
+
+The key's shown status stays its last observed health. A key refused for one
+model keeps showing `failing` for up to 10 minutes while it serves others, so
+the Lab gets one alert and not one per alternation.
+
+A platform key that cannot be decrypted (sealed with another master key) keeps
+its place in the pool, is shown as `failing` and serves nothing. When no enabled
+key can be decrypted, the request fails `LM-5002` (500) without calling
+upstream: the fault is the gateway's, not a rate limit of the provider. It is
+not retried and the breaker ignores it; a chain may move on under
+`provider_error`.

@@ -99,3 +99,23 @@ on a migrated database. If one is forced to run, it ignores the pools: BYOK
 teams would be served on the platform's keys and billed tokens. So roll back
 by disabling BYOK (the per-pool fallback flag cannot help), rather than by
 downgrading the binary.
+
+## Amendment (2026-12-22): fail closed at boot, live writes
+
+- A pool key that cannot be decrypted stays in its pool as a key that serves
+  nothing, so decision 2 holds for its team (fallback off: the request fails)
+  and no other team's keys are affected. It never counts as usable: with the
+  fallback on, the platform's cost is reserved and the platform's breaker
+  applies. The admin API shows it as `failing`, and the error log names the key
+  id. If the
+  key tables cannot be read at boot, the gateway refuses to start.
+- A pool write (key added or deleted, fallback switched, platform keys alike)
+  rebuilds the live pools before it answers, under the guard a reload's own
+  refresh takes, and does not depend on the config document being valid.
+- A key or fallback write for a group deleted meanwhile is `404 LM-1003`.
+
+## Amendment 2026-12-22 - bench rules
+
+The bench rules of decision 2 are replaced by the ones of the
+[ADR 019 amendment](019-platform-provider-key-pools.md#amendment-2026-12-22---a-bench-as-narrow-as-its-cause),
+which team and platform pools share.

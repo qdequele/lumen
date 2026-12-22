@@ -208,3 +208,14 @@ stalled body never delays a failover. A provider-key status is not
 persisted, so a restart may report a still-failing key once more.
 
 The operator view is [Lab integration](../operations/lab-integration.md#alerts).
+
+## Amendment 2026-12-22 - fractions of a micro-USD
+
+`provider_cost_micro_usd`, budgets and spend stay integers of micro-USD. A
+request often costs less than one (a short query embedding), so each key keeps
+the fraction its settled costs leave over and adds it to the next request: the
+running total is the exact one rounded to the nearest, whatever the size of the
+requests. It is one atomic per key, with no lock on the request path. The key,
+its groups and the event all get the same integer, so they still agree with
+each other and with the Lab, which rounds what it is sent once per event. The
+fraction lives in memory: a restart loses less than one micro-USD per key.

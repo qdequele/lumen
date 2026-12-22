@@ -31,7 +31,9 @@
 //!   message text, which could echo prompt content) and ends the stream.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -44,6 +46,8 @@ use crate::sse::SseEvent;
 pub(super) struct CohereTranslator {
     /// Message id from `message-start` (empty until then).
     id: String,
+    /// When the stream was opened (Cohere sends no creation timestamp).
+    created: u64,
     /// The requested model (Cohere does not echo a model id in stream events).
     model: String,
     /// The provider instance name, for in-stream upstream errors.
@@ -55,17 +59,25 @@ pub(super) struct CohereTranslator {
     /// Set once `message-end` or an `error` event was seen; later events are
     /// ignored.
     finished: bool,
+    /// What the last event read says was used, reported if it is a failure.
+    failed_usage: Option<lumen_core::Usage>,
+    /// The attempt this stream belongs to: told the thinking the client is
+    /// not sent, for a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl CohereTranslator {
     pub(super) fn new(requested_model: &str, provider_name: &str) -> Self {
         Self {
             id: String::new(),
+            created: crate::mapping::unix_timestamp(),
             model: requested_model.to_owned(),
             provider_name: provider_name.to_owned(),
             tool_indices: HashMap::new(),
             next_tool_index: 0,
             finished: false,
+            failed_usage: None,
+            attempt: attempt::current(),
         }
     }
 
@@ -79,7 +91,7 @@ impl CohereTranslator {
         ChatChunk {
             id: self.id.clone(),
             object: "chat.completion.chunk".to_owned(),
-            created: 0, // Cohere does not stream a creation timestamp.
+            created: self.created,
             model: self.model.clone(),
             choices: vec![ChatChunkChoice {
                 index: 0,
@@ -123,15 +135,21 @@ impl SseTranslator for CohereTranslator {
                     None,
                 ))])
             }
-            CohereEvent::ContentDelta { delta, .. } => Ok(vec![StreamItem::Chunk(self.chunk(
-                ChatDelta {
-                    role: None,
-                    content: Some(delta.message.content.text),
-                    extra: Map::new(),
-                },
-                None,
-                None,
-            ))]),
+            CohereEvent::ContentDelta { delta, .. } => {
+                let content = delta.message.content;
+                if let Some(attempt) = &self.attempt {
+                    attempt.note_hidden_output(content.thinking.map_or(0, |t| t.len()));
+                }
+                Ok(vec![StreamItem::Chunk(self.chunk(
+                    ChatDelta {
+                        role: None,
+                        content: Some(content.text),
+                        extra: Map::new(),
+                    },
+                    None,
+                    None,
+                ))])
+            }
             CohereEvent::ToolCallStart { index, delta } => {
                 let tool_index = self.next_tool_index;
                 self.next_tool_index += 1;
@@ -169,7 +187,9 @@ impl SseTranslator for CohereTranslator {
             CohereEvent::MessageEnd { delta } => {
                 self.finished = true;
                 let usage = delta.usage.map(usage_from_cohere);
-                let finish_reason = map_finish_reason(delta.finish_reason.as_deref());
+                self.failed_usage = usage;
+                let finish_reason =
+                    map_finish_reason(&self.provider_name, delta.finish_reason.as_deref())?;
                 Ok(vec![
                     StreamItem::Chunk(self.chunk(ChatDelta::default(), finish_reason, usage)),
                     StreamItem::Done,
@@ -192,6 +212,13 @@ impl SseTranslator for CohereTranslator {
             }
             CohereEvent::Ignored => Ok(Vec::new()),
         }
+    }
+
+    fn failed_usage(&self) -> Option<ChatChunk> {
+        self.failed_usage.map(|usage| ChatChunk {
+            choices: Vec::new(),
+            ..self.chunk(ChatDelta::default(), None, Some(usage))
+        })
     }
 }
 
@@ -244,6 +271,9 @@ struct ContentDeltaMessage {
 struct ContentDeltaContent {
     #[serde(default)]
     text: String,
+    /// Reasoning of a thinking model; not forwarded, but billed.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -615,5 +645,21 @@ mod tests {
         assert_eq!(finish.choices[0].finish_reason, None);
         assert_eq!(finish.usage, None);
         assert_eq!(items[1], StreamItem::Done);
+    }
+
+    /// ADR 030: thinking the client is not sent is still billed output.
+    #[tokio::test]
+    async fn a_stream_reports_its_thinking() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async {
+            CohereTranslator::new("m", "cohere-test")
+        })
+        .await;
+        let delta = json!({
+            "type": "content-delta", "index": 0,
+            "delta": { "message": { "content": { "type": "thinking", "thinking": "hmmm" } } }
+        });
+        feed(&mut t, &[event("content-delta", delta)]);
+        assert_eq!(attempt.hidden_output(), 4);
     }
 }

@@ -212,7 +212,12 @@ capabilities = ["chat"]
 - **Sampling**: current Claude models accept `temperature` or `top_p`, not
   both, and answer 400 to a request carrying the pair. When both are set the
   gateway sends `temperature` and drops `top_p` (logged at `debug`), with or
-  without `strict`.
+  without `strict`. Models from version 4.7 on (`claude-opus-4-7`,
+  `claude-sonnet-5`, `claude-haiku-5-5`, ...) take neither: both are dropped,
+  or a value other than 1 is rejected with 400 `LM-1001` when `strict = true`.
+  For the others, a `temperature` above 1 is sent as 1, or rejected when
+  strict. The version is read from `upstream_id`, so an id that does not name
+  one (a proxy's alias) gets the parameters as sent.
 - **`n`**: the Messages API returns one completion. `n > 1` is dropped (one
   completion comes back, logged at `debug`), or rejected with 400 `LM-1001`
   when `strict = true`.
@@ -246,9 +251,9 @@ capabilities = ["chat"]
   / `presence_penalty` to `generationConfig.frequencyPenalty` /
   `presencePenalty`; `logprobs` and `parallel_tool_calls` have no mapping - see
   [chat extras](#openai-chat-extras-on-translated-providers).
-- **Tool calls**: tool `parameters` schemas go through the same clean-up as
-  `responseSchema` (`additionalProperties` and `$schema` are stripped, so
-  they are dropped, not enforced). Gemini returns no tool-call id, so the
+- **Tool calls**: tool `parameters` schemas are converted like
+  `responseSchema` (see note 1 of
+  [chat extras](#openai-chat-extras-on-translated-providers)). Gemini returns no tool-call id, so the
   gateway makes one up per call, unique across responses. A `thoughtSignature`
   on a `functionCall` part is returned as
   `tool_calls[].extra_content.google.thought_signature` (the place Google's
@@ -256,6 +261,9 @@ capabilities = ["chat"]
   message back unchanged on the next turn and the gateway replays the
   signature with the call: Gemini 3 models answer 400 to a `functionCall`
   sent back without it.
+- **Cached tokens**: `usageMetadata.cachedContentTokenCount` (implicit and
+  explicit caching) is reported in `prompt_tokens_details.cached_tokens` and
+  priced at `cost_per_1m_cached_input` when the model sets it.
 - **Thinking tokens**: `usageMetadata.thoughtsTokenCount` is counted in
   `completion_tokens` and reported in
   `completion_tokens_details.reasoning_tokens`. It is absent, not `0`, when
@@ -320,7 +328,10 @@ cost_per_1m_input = 0.10
 - **base_url**: **required** - it carries the **GCP region** (e.g.
   `us-central1`), not a URL. The endpoint is derived from it:
   `https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:generateContent`
-  (and `:streamGenerateContent?alt=sse` when streaming).
+  (and `:streamGenerateContent?alt=sse` when streaming). `global` uses
+  `aiplatform.googleapis.com`, and the `us` and `eu` multi-regions
+  `aiplatform.{location}.rep.googleapis.com`. Anything but lowercase letters,
+  digits and `-` is a configuration error.
 - **Project id**: taken from the service-account JSON's `project_id`.
 - **Translation**: chat is identical to `google` (same `GenerateContent` wire
   schema), including streaming. Like Gemini, only inline base64 image data is
@@ -414,6 +425,12 @@ capabilities = ["embed"]
   `logprobs`, `parallel_tool_calls`, `frequency_penalty` or `presence_penalty`
   - see [chat extras](#openai-chat-extras-on-translated-providers) and the
   `strict` flag.
+- **Tools**: Converse has no `tool_choice: "none"`, so the tools are left out
+  instead. It needs them once the history holds a tool call or result: they
+  are then sent and the model may call one (logged at `debug`), or the request
+  is rejected with 400 `LM-1001` when `strict = true`.
+- **Blank text**: Converse refuses empty or whitespace-only text blocks, so
+  they are not sent. A tool result without text is sent as `(no output)`.
 - **Images**: only inline `data:` URIs are supported (Converse takes raw image
   bytes); a remote image URL is rejected (`LM-2004`) since Bedrock cannot fetch
   one.
@@ -1469,14 +1486,26 @@ so each of these is either **mapped** onto a native equivalent or explicitly
 | `parallel_tool_calls` | mapped⁴ | unsupported | unsupported | unsupported |
 | `frequency_penalty` | unsupported | mapped (`generationConfig.frequencyPenalty`) | unsupported | mapped |
 | `presence_penalty` | unsupported | mapped (`generationConfig.presencePenalty`) | unsupported | mapped |
+| `reasoning_effort` | unsupported | unsupported | unsupported | unsupported |
+| `n` above 1 | unsupported | unsupported | unsupported | unsupported |
+| `file`, `input_audio` content parts | unsupported | unsupported | unsupported | unsupported |
+| an image outside a plain user or assistant message⁶ | unsupported | unsupported | refused | unsupported |
 
 ¹ `{"type": "json_object"}` becomes `generationConfig.responseMimeType:
 "application/json"`; `{"type": "json_schema"}` additionally carries
-`json_schema.schema` as `generationConfig.responseSchema`, with JSON Schema
-keywords Gemini's OpenAPI-subset schema rejects (`additionalProperties`,
-`$schema`) stripped recursively. Note that `additionalProperties: false` is
+`json_schema.schema` as `generationConfig.responseSchema`, converted to
+Gemini's OpenAPI subset: `$ref` is inlined (a recursive one is cut to its
+type), `["string", "null"]` and a `null` branch become `nullable`, `oneOf`
+becomes `anyOf`, `allOf` is merged, a string `const` becomes a one-value
+`enum`, exclusive bounds become inclusive ones, and any other keyword it has
+no equivalent for is dropped. A request whose schemas, every
+tool and the `response_format` together, grow by more than about 4 MiB once
+their references are inlined is refused (400 `LM-1001`). What the client
+wrote itself does not count, nor does the first use of a definition, except
+for the objects, and lists of objects or lists, it carries as values
+(`default`, `example`). Note that `additionalProperties: false` is
 therefore **dropped, not enforced**, on Gemini: the model may still emit
-extra keys (each strip is logged at `debug` level).
+extra keys (each strip is logged at `debug` level, naming JSON Schema keywords only).
 
 ² Cohere v2 has no separate `json_schema` type: OpenAI's
 `{"type": "json_schema", "json_schema": {"schema": ...}}` collapses onto
@@ -1509,6 +1538,10 @@ would only allow `{}`. A schema feature Anthropic rejects that the gateway
 does not adapt (a recursive `$ref`, for example) comes back as an upstream
 400, reported as `502` `LM-3003`.
 
+⁶ An image in a system message, a tool result or an assistant message with
+`tool_calls` is sent as text only. Cohere takes images in user messages only.
+Bedrock refuses these images whatever `strict` says.
+
 What happens to an **unsupported** field depends on the provider's `strict`
 flag (the same switch Ollama uses for embeddings `dimensions`, issue #25):
 
@@ -1530,11 +1563,16 @@ An unrecognised `response_format` **shape** (an unknown `type` value) is
 dropped with a debug log on the mapping providers, matching how unknown
 `tool_choice` shapes are handled: dropped, not guessed.
 
-Three more translations sit outside the table:
+More translations sit outside the table:
 
-- **`n` on `anthropic`**: `n > 1` is unsupported and follows the `strict`
-  rule above (dropped by default, 400 `LM-1001` with `strict = true`). `n`
-  unset or `1` is always fine.
+- **`finish_reason`** is always one of OpenAI's values on these kinds. A
+  refusal (Claude `refusal`, Gemini `SPII`, `LANGUAGE` and image safety
+  reasons) is `content_filter`, a full context window is `length`, and an
+  unknown upstream reason is `stop` with a `debug` log. A generation the
+  provider reports as failed (Cohere `ERROR` and `TIMEOUT`, Claude
+  `schema_enforcement_failed`, a malformed Gemini function call with nothing
+  else in the answer) is a retryable upstream error.
+
 - **`top_p` on `anthropic`**: dropped whenever `temperature` is also set,
   whatever `strict` says. Claude accepts only one of the two, and
   `temperature` wins.
@@ -1700,11 +1738,20 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
 - A group holds up to 10 keys per provider, managed under
   `/admin/groups/{id}/byok` (keys are sealed at rest and only `label`, `last4`
   and status are ever returned).
-- Keys are used round-robin. A 429 benches a key for `max(Retry-After, 30s)`;
-  a 401/403 (rejected) or a 402 (out of quota or credit) marks it failing
-  for 10 minutes. In Lab mode the change to failing, and back to working, is
+- Keys are used round-robin, requests in flight together included. A key that
+  cannot serve is benched as narrowly as the cause, and the next one is tried:
+  - a 429 benches it for the model asked for, during the provider's
+    `Retry-After` (at most 60 s; 30 s when there is none);
+  - a 401 (rejected) benches it for every model during 10 minutes;
+  - a 402 or 403 (refused) benches it for the model during 10 minutes, once
+    another key served the same request. When every key refuses it, the
+    request itself is the likely cause and no key is benched.
+
+  A 401, 402 or 403 marks the key `failing`. In Lab mode the change to failing, and back to working, is
   reported to the Lab as `provider_key.status_changed`
-  ([Lab integration](operations/lab-integration.md#alerts)).
+  ([Lab integration](operations/lab-integration.md#alerts)). A stored key that
+  cannot be decrypted is `failing` too and is never used: delete it and add it
+  again.
 - When no team key is usable, the request goes to the platform's key only if
   the provider's `fallback` is on (default off); otherwise it fails with
   `LM-3021` (429) without calling upstream. With fallback off, later links of
@@ -1712,6 +1759,10 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
   reaches the platform's keys.
 - Team-served requests carry no token cost; the gateway bills bandwidth
   instead (request plus response bytes, only when an upstream call was sent).
+- With the fallback off, a request reserves no token cost. With it on, the
+  platform's cost is reserved, since the platform's key may serve, and settles
+  at 0 when a team key did
+  ([What a request reserves](operations/keys-budgets.md#what-a-request-reserves)).
 - A link served from a group's team keys has its own circuit breaker, keyed
   by (provider, model, group): platform-key failures (say a run of 429s on
   the platform key) never stop a team served on its own keys, and a team's
@@ -1733,14 +1784,19 @@ under `/admin/platform-keys` (platform-only: master key, no
   and status are ever returned.
 - Wherever the platform key served a request before (no team pool, or a team
   pool with the fallback on and no usable team key), the pool's enabled keys
-  are tried round-robin with the team-key rules: a 429 benches a key for
-  `max(Retry-After, 30s)`, a 401/403 or a 402 marks it failing for 10
-  minutes.
+  are tried round-robin with the team-key rules above. A pool of one key is
+  not benched by a 429 without `Retry-After`: the request is retried with
+  backoff, as on a configured key.
 - A provider with at least one platform key, enabled or not, has a pool, and
   its configured key (`api_key_env` or `PUT /admin/provider-keys/{name}`) is
-  then ignored. When no pool key is usable, the request ends with the last
-  pool error (a 429 when every key is benched). When every key is disabled,
-  it fails `LM-3022` (503) without calling upstream.
+  then ignored. When no pool key is usable, the request ends with the cause:
+  `LM-3001` (429) with the wait until the first key is free when at least one
+  only waits for a rate limit, else `LM-3003` (502) with the status the
+  provider refused the keys with. Neither counts against the circuit breaker
+  when no call was made. When every key is disabled,
+  it fails `LM-3022` (503) without calling upstream. When none of the enabled
+  keys can be decrypted (another `LUMEN_MASTER_KEY` sealed them), it fails
+  `LM-5002` (500).
 - Only once the provider's last platform key is deleted does its configured
   key serve again.
 - A team whose fallback is off never reaches the platform pool, directly or

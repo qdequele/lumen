@@ -249,6 +249,15 @@ impl ImageProvider for QuiverProvider {
         self.send("svgs/generations", &body, &cancel).await
     }
 
+    /// None: an SVG has no size, and no size field is sent.
+    fn requested_sizes(&self, _extra: &Map<String, Value>) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn honours_max_output_tokens(&self) -> bool {
+        true
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }
@@ -322,6 +331,7 @@ impl QuiverProvider {
                     total_tokens: u
                         .total_tokens
                         .max(u.input_tokens.saturating_add(u.output_tokens)),
+                    input_tokens_details: None,
                     estimated: None,
                 }),
         })

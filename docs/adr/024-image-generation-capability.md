@@ -53,6 +53,20 @@ restarted three times: six minutes, three generations billed upstream, then a
 and proxies commonly drop a response with no header) and is **never retried
 on the same model**. Fallback targets still run.
 
+## Amendment (2026-12-22): prices by size and for image input
+
+A single `cost_per_image` cannot follow vendors that charge several times
+more for a larger image. A model may set `cost_per_image_by_size`, a map from
+requested size to price. A size it does not list is refused (`LM-1001`)
+rather than billed at a price nobody set; a request without a size, or with
+`auto`, costs `cost_per_image`. Each provider says which sizes it sends
+upstream (`ImageProvider::requested_sizes`), and only those count: a field it
+drops is neither charged nor refused. OpenAI also prices the image part of an edit's input apart
+from its text: `cost_per_1m_image_input` applies to
+`usage.input_tokens_details.image_tokens`, and defaults to the input price.
+The reservation and the settlement of a call that did not finish use both
+prices ([ADR 030](030-settling-unfinished-calls.md)).
+
 ## Consequences
 
 - `GET /v1/models` can list `"capabilities": ["image_generation"]`, and the
@@ -76,3 +90,11 @@ on the same model**. Fallback targets still run.
   name in the same model entry.
 - Returning the SVG as a raw string in a new `svg` field: every OpenAI SDK
   client would need special handling for one vendor.
+
+## Amendment 2026-12-22 - `max_output_tokens` in the reservation
+
+D6 reserved the request's `max_output_tokens` whatever the provider did with
+it, and most ignore it or never receive it. The provider now says whether its
+upstream stops there (`ImageProvider::honours_max_output_tokens`, QuiverAI
+only). Elsewhere a value under the 8192 default does not lower the
+reservation; a larger one still raises it. 0 is no cap.

@@ -85,15 +85,16 @@ impl Triggers {
             }
             | ProviderError::Unavailable { .. }
             | ProviderError::EmptyStream { .. }
-            // A platform pool with every key disabled: this provider cannot
-            // serve, another link of the chain may.
-            | ProviderError::PlatformKeysDisabled { .. } => self.contains(Trigger::ProviderError),
+            // A platform pool with every key disabled, or none it can decrypt:
+            // this provider cannot serve, another link of the chain may.
+            | ProviderError::PlatformKeysDisabled { .. }
+            | ProviderError::PlatformKeysUnreadable { .. } => self.contains(Trigger::ProviderError),
             // An exhausted team key pool moves on like a rate limit; the next
             // link refuses on its own unless the team serves it with its own
             // keys (BYOK), so this never reaches the platform's keys.
-            ProviderError::RateLimited { .. } | ProviderError::TeamKeysExhausted { .. } => {
-                self.contains(Trigger::RateLimited)
-            }
+            ProviderError::RateLimited { .. }
+            | ProviderError::PlatformKeysRateLimited { .. }
+            | ProviderError::TeamKeysExhausted { .. } => self.contains(Trigger::RateLimited),
             ProviderError::Timeout { .. }
             | ProviderError::ConnectTimeout { .. }
             | ProviderError::FirstTokenTimeout { .. } => self.contains(Trigger::Timeout),

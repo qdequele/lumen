@@ -5,7 +5,7 @@
 //! other non-2xx → fatal upstream error. Providers translate their own success
 //! bodies but share this failure classification.
 
-use lumen_core::{EmbedInput, ProviderError};
+use lumen_core::{ChatMessage, ChatRequest, EmbedInput, MessageContent, ProviderError};
 use std::future::Future;
 use std::time::Duration;
 
@@ -66,6 +66,127 @@ pub fn check_unsupported_chat_fields(
         }
     }
     Ok(())
+}
+
+/// Pre-flight of a chat request on a translated provider: everything the
+/// provider's wire schema cannot express is refused in strict mode (400,
+/// `LM-1001`) and dropped with a `debug!` trace otherwise, never lost
+/// invisibly. Covers the `unsupported` fields
+/// ([`check_unsupported_chat_fields`]), several completions (`n > 1`) and
+/// content parts: any part that is neither text nor an image (`file`,
+/// `input_audio`, ...), and an image in a message `carries_images` says the
+/// provider sends as text only. No content is ever logged.
+///
+/// # Errors
+///
+/// In strict mode, [`ProviderError::UnsupportedField`] or
+/// [`ProviderError::UnsupportedInput`] naming the first offender.
+pub fn check_chat_request(
+    provider: &str,
+    strict: bool,
+    req: &ChatRequest,
+    unsupported: &[&str],
+    carries_images: impl Fn(&ChatMessage) -> bool,
+) -> Result<(), ProviderError> {
+    check_unsupported_chat_fields(provider, strict, &req.extra, unsupported)?;
+    if req.n.is_some_and(|n| n > 1) {
+        if strict {
+            return Err(ProviderError::UnsupportedField {
+                provider: provider.to_owned(),
+                field: "n".to_owned(),
+            });
+        }
+        tracing::debug!(
+            provider,
+            n = req.n,
+            "this provider returns one completion; `n` is dropped"
+        );
+    }
+    for message in &req.messages {
+        let Some(MessageContent::Parts(parts)) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            let what = if part.image_url.is_some() {
+                if carries_images(message) {
+                    continue;
+                }
+                format!("an image in a `{}` message", shown_token(&message.role))
+            } else if part.kind == "text" {
+                continue;
+            } else {
+                format!("a `{}` content part", shown_token(&part.kind))
+            };
+            if strict {
+                return Err(ProviderError::UnsupportedInput {
+                    provider: provider.to_owned(),
+                    reason: what,
+                });
+            }
+            tracing::debug!(
+                provider,
+                what,
+                "dropping message content this provider cannot take"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The OpenAI `finish_reason` for an upstream reason with no equivalent:
+/// `stop`, with a trace naming the reason. Clients validate the field against
+/// OpenAI's values, so an upstream one is never passed through.
+#[must_use]
+pub fn unknown_finish_reason(provider: &str, reason: &str) -> String {
+    tracing::debug!(
+        provider,
+        reason = shown_token(reason),
+        "finish reason without an OpenAI equivalent, reported as `stop`"
+    );
+    "stop".to_owned()
+}
+
+/// The error for a generation the upstream itself reports as failed in a 200
+/// answer (Cohere's `ERROR`, a malformed Gemini function call): a retryable
+/// upstream failure, so a retry or a fallback can answer instead of an empty
+/// success.
+#[must_use]
+pub fn failed_generation(provider: &str, reason: &str) -> ProviderError {
+    tracing::warn!(
+        provider,
+        reason = shown_token(reason),
+        "the upstream reported a failed generation"
+    );
+    classify_status(provider, 502, None)
+}
+
+/// Whether a message is translated with its images by the providers that
+/// carry them in user and plain assistant messages only: not a system
+/// message, a tool result, or an assistant message with `tool_calls`.
+#[must_use]
+pub fn is_plain_turn(message: &ChatMessage) -> bool {
+    !message.is_system_role()
+        && message.role != "tool"
+        && !(message.role == "assistant"
+            && message
+                .extra
+                .get("tool_calls")
+                .is_some_and(serde_json::Value::is_array))
+}
+
+/// A client-sent identifier fit to name in an error or a trace: a short
+/// token of letters, digits, `_` and `-`, else `unknown`.
+pub(crate) fn shown_token(token: &str) -> &str {
+    let fits = !token.is_empty()
+        && token.len() <= 40
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if fits {
+        token
+    } else {
+        "unknown"
+    }
 }
 
 /// Classify a non-success upstream status into a [`ProviderError`].
@@ -238,13 +359,13 @@ const REQUEST_ECHO_MARKERS: &[&str] = &["'input'", "\"input\"", "input_value", "
 /// glued to the text before it, `u003dhttps://`, is still a URL), `data:`
 /// only where it starts a word and is followed by a character that is not
 /// whitespace (so `Invalid data: ...` or `...base64.data: The image ...` is
-/// prose, not a URI). Only the calls that carry a document cut there (OCR,
-/// ADR 027 D13 and D15, through [`with_error_detail_cuts`]): elsewhere an upstream's URL (a docs link, a
-/// console page) stays readable on purpose.
+/// prose, not a URI). Every logged upstream message is cut there: chat and
+/// embedding calls carry client image URLs, and OCR calls documents (ADR 016,
+/// ADR 027 D13 and D15).
 pub const DOCUMENT_URL_MARKERS: &[&str] = &["http://", "https://", "data:"];
 
 tokio::task_local! {
-    /// Extra cut markers for the upstream error details logged while a
+    /// The cut markers for the upstream error details logged while a
     /// [`with_error_detail_cuts`] future runs.
     static EXTRA_DETAIL_CUTS: &'static [&'static str];
 }
@@ -262,10 +383,12 @@ pub async fn with_error_detail_cuts<F: Future>(
     EXTRA_DETAIL_CUTS.scope(markers, fut).await
 }
 
-/// The extra cut markers of the running [`with_error_detail_cuts`] scope,
-/// none outside one.
+/// The cut markers of the running [`with_error_detail_cuts`] scope,
+/// [`DOCUMENT_URL_MARKERS`] outside one.
 fn ambient_detail_cuts() -> &'static [&'static str] {
-    EXTRA_DETAIL_CUTS.try_with(|m| *m).unwrap_or(&[])
+    EXTRA_DETAIL_CUTS
+        .try_with(|m| *m)
+        .unwrap_or(DOCUMENT_URL_MARKERS)
 }
 
 /// The upstream's own error message, made safe for the log: the vendor's
@@ -462,9 +585,9 @@ fn preceding_key(before: &str) -> Option<&str> {
 /// [`ProviderError::ContextLengthExceeded`] / [`ProviderError::ContentFiltered`]
 /// (ADR 014). The body is never returned to a client; its message, bounded
 /// and with credentials redacted ([`upstream_error_detail`]), is logged at
-/// `warn` under the request span so an upstream 4xx can be diagnosed;
-/// inside a [`with_error_detail_cuts`] scope (an OCR call) it is also cut
-/// at that scope's markers.
+/// `warn` under the request span so an upstream 4xx can be diagnosed, cut at
+/// the first URL or `data:` URI ([`DOCUMENT_URL_MARKERS`], or the markers of a
+/// running [`with_error_detail_cuts`] scope).
 #[must_use]
 pub fn classify_error(
     provider: &str,
@@ -652,7 +775,7 @@ mod tests {
             upstream_error_detail_cut(signed, DOCUMENT_URL_MARKERS).as_deref(),
             Some("Could not fetch document_url")
         );
-        // Without the markers the URL stays readable (other capabilities).
+        // Without the markers the URL stays readable (nothing logs this form).
         assert!(upstream_error_detail(signed)
             .unwrap()
             .contains("docs.example.com"));
@@ -720,11 +843,10 @@ mod tests {
     #[tokio::test]
     async fn the_document_markers_hold_for_classify_error_inside_their_scope() {
         let body = br#"{"message":"bad url https://x/a.pdf?sig=SECRET"}"#;
-        let inside =
-            with_error_detail_cuts(DOCUMENT_URL_MARKERS, async { ambient_detail_cuts().len() })
-                .await;
-        assert_eq!(inside, DOCUMENT_URL_MARKERS.len());
-        assert_eq!(ambient_detail_cuts().len(), 0);
+        let inside = with_error_detail_cuts(&["marker"], async { ambient_detail_cuts() }).await;
+        assert_eq!(inside, ["marker"]);
+        // Every call outside a scope cuts at URLs too.
+        assert_eq!(ambient_detail_cuts(), DOCUMENT_URL_MARKERS);
         // Same classification either way.
         let err = with_error_detail_cuts(DOCUMENT_URL_MARKERS, async {
             classify_error("p", 422, None, body)

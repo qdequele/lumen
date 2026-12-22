@@ -132,8 +132,9 @@ fn jitter01() -> f64 {
 /// timeout and passes that `deadline` here, so a backoff that would end past it
 /// is never started (the upstream error is returned instead of a certain total
 /// timeout). A failure whose wait hint exceeds [`RetryPolicy::max_retry_after`]
-/// is returned at once. Cancellation (client disconnect) aborts immediately,
-/// mid-attempt or mid-backoff.
+/// is returned at once, and so is a first-token or read timeout: the call may
+/// still be running, and billed, at the provider (ADR 030). Cancellation (client
+/// disconnect) aborts immediately, mid-attempt or mid-backoff.
 pub async fn retry<F, Fut, T>(
     policy: &RetryPolicy,
     cancel: &CancellationToken,
@@ -153,7 +154,10 @@ where
             Ok(value) => return Ok(value),
             Err(error) => {
                 let next_attempt = failed + 1;
-                if !error.is_retryable() || next_attempt >= policy.max_attempts {
+                if !error.is_retryable()
+                    || next_attempt >= policy.max_attempts
+                    || error.is_outcome_unknown()
+                {
                     return Err(error);
                 }
                 let hint = error.retry_after();
@@ -273,7 +277,7 @@ mod tests {
         let start = Instant::now();
         let cancel = CancellationToken::new();
         let _ = retry(&policy(), &cancel, None, || async {
-            Err::<(), _>(ProviderError::Timeout {
+            Err::<(), _>(ProviderError::ConnectTimeout {
                 provider: "p".to_owned(),
             })
         })

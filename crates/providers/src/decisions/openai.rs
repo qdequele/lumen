@@ -408,8 +408,12 @@ fn convert(a: WireAnswer, q: &Question, i: usize) -> Result<Answer, ProviderErro
                 .into_iter()
                 .map(|p| (p.value.into_choice(), p.probability))
                 .collect();
+            // Without the chosen option there is no distribution to report, and
+            // zeros would read as one.
+            let known = got.iter().any(|(v, _)| *v == choice);
             let probabilities = choices
                 .iter()
+                .filter(|_| known)
                 .map(|c| {
                     (
                         c.value.clone(),
@@ -595,6 +599,23 @@ mod tests {
         {"type":"choice","name":null,"choice":false,"probabilities":[{"value":false,"probability":0.9},{"value":"a","probability":0.1}],"confidence":0.9},
         {"type":"refusal","name":null}],
         "usage":{"input_tokens":20,"input_tokens_details":{"cached_tokens":4,"cache_write_tokens":0},"output_tokens":3,"output_tokens_details":{"reasoning_tokens":1},"total_tokens":23}}"#;
+
+    #[test]
+    fn a_choice_without_its_probability_has_no_distribution() {
+        for sent in ["[]", r#"[{"value":"a","probability":0.1}]"#] {
+            let out = OUT.replace(
+                r#"[{"value":false,"probability":0.9},{"value":"a","probability":0.1}],"confidence":0.9"#,
+                sent,
+            );
+            let resp = decode(out.as_bytes(), &req3()).unwrap();
+            assert!(
+                matches!(&resp.answers[1], Answer::Choice { probabilities, confidence: None, .. }
+                    if probabilities.is_empty()),
+                "{:?}",
+                resp.answers[1]
+            );
+        }
+    }
 
     #[test]
     fn decode_reads_answers_by_position() {

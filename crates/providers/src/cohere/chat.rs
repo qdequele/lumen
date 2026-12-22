@@ -42,7 +42,9 @@
 //! equivalent and are handled by the strict/lenient pre-flight in the provider
 //! (`super`).
 
-use lumen_core::{ChatChoice, ChatMessage, ChatRequest, ChatResponse, MessageContent, Usage};
+use lumen_core::{
+    ChatChoice, ChatMessage, ChatRequest, ChatResponse, MessageContent, ProviderError, Usage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -267,7 +269,7 @@ fn translate_response_format(format: &Value) -> Option<Value> {
         )),
         other => {
             tracing::debug!(
-                response_format_type = other,
+                response_format_type = other.map(crate::mapping::shown_token),
                 "cohere chat: unrecognised response_format shape dropped"
             );
             None
@@ -279,13 +281,6 @@ fn translate_response_format(format: &Value) -> Option<Value> {
 /// `stream` is set explicitly by the calling path, never taken from the
 /// client's request (the gateway decides which upstream mode it needs).
 pub(super) fn translate_request(req: &ChatRequest, stream: bool) -> CohereChatRequest {
-    if req.n.is_some_and(|n| n > 1) {
-        tracing::debug!(
-            n = req.n,
-            "cohere chat: `n` (multiple completions) has no v2 chat equivalent; only one \
-             completion will be returned"
-        );
-    }
     CohereChatRequest {
         model: req.model.clone(),
         messages: req.messages.iter().map(translate_message).collect(),
@@ -387,19 +382,43 @@ pub(super) fn usage_from_cohere(usage: CohereUsage) -> Usage {
 }
 
 /// Translate a Cohere `finish_reason` to an OpenAI `finish_reason`.
-pub(super) fn map_finish_reason(finish_reason: Option<&str>) -> Option<String> {
-    match finish_reason {
-        Some("COMPLETE" | "STOP_SEQUENCE") => Some("stop".to_owned()),
-        Some("MAX_TOKENS") => Some("length".to_owned()),
-        Some("TOOL_CALL") => Some("tool_calls".to_owned()),
-        Some(other) => Some(other.to_lowercase()),
-        None => None,
-    }
+///
+/// # Errors
+/// A retryable upstream error for `ERROR` and `TIMEOUT`: the generation
+/// failed, whatever text came before.
+pub(super) fn map_finish_reason(
+    provider: &str,
+    finish_reason: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    let Some(reason) = finish_reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        "COMPLETE" | "STOP_SEQUENCE" => "stop".to_owned(),
+        "MAX_TOKENS" => "length".to_owned(),
+        "TOOL_CALL" => "tool_calls".to_owned(),
+        "ERROR" | "TIMEOUT" => return Err(crate::mapping::failed_generation(provider, reason)),
+        other => crate::mapping::unknown_finish_reason(provider, other),
+    }))
 }
 
 /// Build an OpenAI-shaped [`ChatResponse`] from a Cohere v2 response. Cohere
 /// does not echo the model id in the response, so the requested one is used.
-pub(super) fn translate_response(resp: CohereChatResponse, requested_model: &str) -> ChatResponse {
+///
+/// # Errors
+/// [`map_finish_reason`]'s.
+pub(super) fn translate_response(
+    resp: CohereChatResponse,
+    requested_model: &str,
+    provider_name: &str,
+) -> Result<ChatResponse, ProviderError> {
+    let usage = resp.usage.map(usage_from_cohere);
+    let finish_reason = map_finish_reason(provider_name, resp.finish_reason.as_deref())
+        .inspect_err(|_| {
+            if let Some(usage) = &usage {
+                crate::chat::note_failed_usage(usage);
+            }
+        })?;
     let mut content = String::new();
     for block in &resp.message.content {
         if block.block_type == "text" || block.block_type.is_empty() {
@@ -421,10 +440,11 @@ pub(super) fn translate_response(resp: CohereChatResponse, requested_model: &str
         Some(MessageContent::Text(content))
     };
 
-    ChatResponse {
+    Ok(ChatResponse {
         id: resp.id,
         object: "chat.completion".to_owned(),
-        created: 0, // Cohere does not return a creation timestamp.
+        // Cohere does not return a creation timestamp.
+        created: crate::mapping::unix_timestamp(),
         model: requested_model.to_owned(),
         choices: vec![ChatChoice {
             index: 0,
@@ -434,11 +454,11 @@ pub(super) fn translate_response(resp: CohereChatResponse, requested_model: &str
                 name: None,
                 extra,
             },
-            finish_reason: map_finish_reason(resp.finish_reason.as_deref()),
+            finish_reason,
         }],
-        usage: resp.usage.map(usage_from_cohere),
+        usage,
         extra: Map::new(),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -731,7 +751,7 @@ mod tests {
                 }),
             }),
         };
-        let out = translate_response(resp, "command-r-plus");
+        let out = translate_response(resp, "command-r-plus", "cohere").unwrap();
         assert_eq!(out.object, "chat.completion");
         assert_eq!(out.model, "command-r-plus");
         assert_eq!(
@@ -779,7 +799,7 @@ mod tests {
             },
             usage: None,
         };
-        let out = translate_response(resp, "command-r-plus");
+        let out = translate_response(resp, "command-r-plus", "cohere").unwrap();
         assert!(out.usage.is_none());
     }
 
@@ -798,7 +818,7 @@ mod tests {
             },
             usage: None,
         };
-        let out = translate_response(resp, "command-r-plus");
+        let out = translate_response(resp, "command-r-plus", "cohere").unwrap();
         assert_eq!(out.choices[0].message.content, None);
         assert_eq!(out.choices[0].finish_reason.as_deref(), Some("tool_calls"));
         let calls = out.choices[0].message.extra["tool_calls"]
@@ -908,5 +928,35 @@ mod tests {
         req.extra.insert("max_completion_tokens".into(), json!(500));
         let out = translate_request(&req, false);
         assert_eq!(out.max_tokens, Some(500));
+    }
+
+    #[test]
+    fn finish_reasons_stay_in_openais_set_and_a_failed_generation_is_an_error() {
+        let map = |r| map_finish_reason("cohere", Some(r));
+        assert_eq!(map("COMPLETE").unwrap().as_deref(), Some("stop"));
+        assert_eq!(map("MAX_TOKENS").unwrap().as_deref(), Some("length"));
+        assert_eq!(map("SOMETHING_NEW").unwrap().as_deref(), Some("stop"));
+        for failed in ["ERROR", "TIMEOUT"] {
+            assert!(matches!(
+                map(failed),
+                Err(ProviderError::Upstream {
+                    retryable: true,
+                    ..
+                })
+            ));
+        }
+    }
+
+    /// ADR 030: a failed generation settles the tokens it reported.
+    #[tokio::test]
+    async fn a_failed_generation_notes_its_usage() {
+        let resp: CohereChatResponse = serde_json::from_value(serde_json::json!({
+            "id": "i", "finish_reason": "ERROR", "message": { "role": "assistant", "content": [] },
+            "usage": { "tokens": { "input_tokens": 25, "output_tokens": 5 } }
+        }))
+        .unwrap();
+        let settled =
+            crate::chat::settled_on_error(|| translate_response(resp, "m", "cohere")).await;
+        assert_eq!(settled, (25, 5));
     }
 }

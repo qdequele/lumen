@@ -103,7 +103,10 @@ Precisely which cancellation paths this covers:
   documentation notes it only observes completed requests). There is nothing
   to relabel on this path: it never polluted any metric, and it still
   produces no sample. Making it observable would need a disconnect-aware
-  middleware, out of scope here.
+  middleware, out of scope here. (Since
+  [ADR 030](030-settling-unfinished-calls.md) such a request leaves a
+  `usage_log` row with status 499 when its upstream call had been sent;
+  it still produces no latency sample.)
 - **Server shutdown dropping in-flight streams** is indistinguishable from a
   client disconnect at this layer and is also recorded as 499. Acceptable:
   it is rare, and "the stream was cut before its end through no fault of the

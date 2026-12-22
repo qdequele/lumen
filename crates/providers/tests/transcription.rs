@@ -269,6 +269,34 @@ async fn a_whisper_host_is_always_asked_for_verbose_json() {
     assert_eq!(field(&fields, "prompt"), ["Lumen, Meilisearch"]);
 }
 
+/// The length ElevenLabs reports wins over the last word (silence is billed
+/// too) and is there without word timings.
+#[tokio::test]
+async fn elevenlabs_duration_is_the_reported_audio_length() {
+    for words in [
+        json!([{ "text": "Hello", "start": 0.0, "end": 5.0, "type": "word" }]),
+        json!([{ "text": "Hello", "type": "word" }]),
+        json!([]),
+    ] {
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/speech-to-text"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "text": "Hello",
+                "words": words,
+                "audio_duration_secs": 60.0
+            })))
+            .mount(&mock)
+            .await;
+        let resp = elevenlabs(&mock)
+            .transcribe(request(json!({})), CancellationToken::new())
+            .await
+            .expect("transcribed");
+        assert_eq!(resp.upstream_seconds, Some(60.0));
+        assert_eq!(resp.duration, Some(60.0));
+    }
+}
+
 #[tokio::test]
 async fn elevenlabs_maps_fields_words_and_duration() {
     let mock = MockServer::start().await;

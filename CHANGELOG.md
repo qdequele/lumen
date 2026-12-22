@@ -6,12 +6,28 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `cost_per_1m_decision_output` on a model: USD per million output tokens of
+  `/v1/decisions` calls, for a vendor that bills them.
+- `cost_per_1m_image_input` on a model: USD per million image tokens in an
+  image call's input (the images of an edit). Unset, they cost
+  `cost_per_1m_input` as before. The response's `usage` now carries the
+  upstream's `input_tokens_details`; without a usable count in it, the image
+  part is estimated.
+- `cost_per_image_by_size` on a model: USD per generated image by requested
+  size, used by the budget reservation and the settled cost. Once set, a size
+  it does not list is refused with `LM-1001`. Only a size the provider sends
+  upstream counts (`image_size` on `google`), and `auto` names none.
+
 ### Changed
 
 - **Request limits.** Each is refused with `400 LM-1001` before any upstream
   call:
   - on every route, a JSON body of more than 100,000 objects and arrays or
-    1,000,000 values (checked before it is parsed);
+    1,000,000 values (checked before it is parsed). On Anthropic, Bedrock,
+    Gemini and Vertex AI the JSON inside tool call arguments counts with it,
+    and so do the tool results sent as objects to Gemini and Vertex AI;
   - `/v1/embeddings`: more than 2048 inputs (new
     `server.max_embedding_inputs`) or a `user` over 4096 bytes. A client that
     sends longer lists must split them, or the operator raise the setting;
@@ -29,14 +45,226 @@ All notable changes to LUMEN are documented here. The format is based on
 - `GET /admin/config/virtual_models/{id}/plan` expands a virtual model that
   is reached several times once; its other targets carry `"repeated": true`
   instead of `plan`.
+- **Key and group bodies refuse unknown fields.** A create, patch or grant of a
+  key or a group with a field Lumen does not know is `400 LM-1001` instead of
+  succeeding without it. Upgrade note: a client that sends extra fields must
+  stop.
+- A path called with a method it does not take answers `405 LM-1005` (new
+  code) in the usual error envelope, with the `Allow` header.
+- `POST /admin/groups` for a project that already has a live project group
+  answers `200` with that group, unchanged, when `parent_id`, `project_ref`
+  and `name` are the same and `budget_max` is absent or equal to the group's
+  current one, so a create whose answer was lost can be sent again. Any other
+  create for that project stays `400 LM-1001`.
+- `x-request-id` is kept only when it is 1 to 128 characters of
+  `[A-Za-z0-9._-]`; anything else is replaced with a generated id.
+- **Team keys fail closed at boot.** A stored team or platform key that cannot
+  be decrypted (sealed with another master key) keeps its place in its pool and
+  serves nothing, so its team is not served on the platform's key unless it
+  turned the fallback on; the log names the key's id and the admin API lists it
+  as `failing`. A provider none of whose platform keys can be decrypted answers
+  `500 LM-5002` (new code), not a rate limit, and its chains move on. If the key
+  tables cannot be read at all, the gateway refuses to start.
+- `PUT /admin/provider-keys/{name}` refuses, with `400 LM-1001`, a key the
+  provider's kind cannot use (service-account credentials that do not parse),
+  and config writes are validated with the stored keys a restart would use.
+- Migration 0024 adds an index on `usage_log (group_id, ts)`: account and
+  project usage reports read only their time window. It is built at the first
+  boot, in time proportional to the usage log.
+- **Decision output is free** unless the model sets
+  `cost_per_1m_decision_output`: a model serving both chat and decisions no
+  longer applies its `cost_per_1m_output` to decisions. The output tokens are
+  still recorded.
+- Virtual models: an override that sets `max_tokens` or
+  `max_completion_tokens` replaces the client's value under either name,
+  instead of sending both to an OpenAI-compatible provider.
+- **A call that was sent and not answered is charged**
+  ([ADR 030](docs/adr/030-settling-unfinished-calls.md)). When the gateway
+  timed out, the client left or the gateway stopped, a call made on a platform
+  key is settled at an estimate marked `estimated`: the input, plus only the
+  output already seen, never the output reserved; for models priced per image,
+  page, second of audio or search unit, the units asked for. A call the
+  provider refused, or whose connection failed, still costs nothing, and so
+  does any call on a team's own key. A call abandoned while its connection is
+  being set up counts as sent. Such a call has its own `usage_log` row (`504`
+  or `499`), so a request that timed out and fell back can have two rows.
+- A call that ran into the first-token or read timeout is not sent again to the
+  same target, whether it streams or not. Fallback targets are still tried, and
+  a connection that failed or timed out is still retried.
+- The local input estimate of a chat request, used for admission and when the
+  provider reports no usage, now counts tool definitions and earlier tool
+  calls. **Upgrade note:** it is also what the `input_tokens` condition of a
+  `switch` virtual model compares, so a request with large tools can match a
+  higher threshold than before, and go to another model. Check the thresholds of
+  rules that serve requests with tools.
+- At the end of the 30 s shutdown drain, the requests still running are closed
+  and settled before the final accounting write. A clean stop can take up to
+  8 s after the drain, 38 s in all: set the supervisor's stop timeout to 45 s
+  (it was documented as 40).
+- **Provider key pools bench a key only for what it was refused**
+  ([ADR 019](docs/adr/019-platform-provider-key-pools.md), team and platform
+  pools). A 429 sets the key aside for the model asked for, during the
+  provider's `Retry-After` (at most 60 s; 30 s when there is none); a 402 or
+  403 for that model during 10 minutes, once another key served the same
+  request; only a 401 for every model.
+- When no key of a platform pool can serve, the answer names the cause:
+  `LM-3001` (429) with a `Retry-After` that tells when a key is free, or
+  `LM-3003` (502) with the provider's status when the keys were refused.
+  Answers given without calling the provider no longer count against its
+  circuit breaker.
+- **A request reserves what it may really cost**
+  ([What a request reserves](docs/operations/keys-budgets.md#what-a-request-reserves)):
+  the dearest target of a virtual model instead of the first one; for chat, the
+  output of each of the `n` completions; for images, the price of the requested
+  size, the image input price, and the input once per upstream call; for
+  decisions, an output estimate when the model prices it. A team pool with the
+  platform fallback on now reserves the platform's price (settled at $0 when a
+  team key serves), so a group without budget left gets `402 LM-4001` there;
+  with the fallback off its own keys still cost it nothing.
+- Chat requests with `n` outside 1 to 128 are refused with `400 LM-1001`.
+- **OCR of a document sent as a URL without `pages`** reserves 50 pages of
+  budget (new `server.ocr_remote_document_pages`) instead of one, and settles
+  at the pages really processed. A key with less budget left than that is
+  refused: name the `pages`, or lower the setting ([OCR](docs/ocr.md)).
+- `/v1/ocr` refuses an inline `image_url` that does not hold an image with
+  `400 LM-1001` for every provider, not only for chat-backed models.
+- An image request reserves at least 8192 output tokens per image, unless its
+  `max_output_tokens` is lower and the provider is known to stop there
+  (QuiverAI).
+- A request estimated at more tokens than its key's whole `tpm_limit` is a
+  `400 LM-1001` giving the estimate and the limit, instead of a
+  `429 LM-4003` with a `Retry-After`: waiting could not help.
+- The usage log keeps at most 60 refused requests (`402`, `429`) per key and
+  minute; the rest are counted in the new
+  `lumen_usage_refusals_unlogged_total` metric, so served requests always have
+  room in the log.
 
 ### Fixed
 
+- An admin write runs to its end when the client disconnects, so the running
+  gateway always matches what was stored. Deleting a key or a team key again
+  also evicts it if it was still live.
+- Team and platform key changes, and the fallback switch, are live before the
+  call answers, and apply even while the config document is invalid. They
+  cannot be undone by a reload in progress, nor land in a group that was
+  deleted meanwhile (`404`).
+- Two writes that disable the same key at once send one `key.disabled` event,
+  and concurrent `/admin/webhooks` writes always end on the stored settings.
+- `total_timeout_ms` and the global `connect_timeout_ms` above their boot value
+  are honoured after a reload, and a provider's longer `total_timeout_ms` is no
+  longer cut at the global one.
+- A config file that cannot be watched no longer turns off reloads by `SIGHUP`
+  and by admin writes, and a config reached through a symlink (a Kubernetes
+  ConfigMap) reloads when the link or its target changes.
+- A blank `api_key_env` variable counts as unset, so the stored key is used.
+- `accurate` token counting handles very long runs of the same kind of
+  character, whitespace included, in linear time.
+- Upstream error messages in the logs leave out signed URLs, and webhook log
+  lines name only the receiver's scheme, host and port.
+- An embeddings request refused while fetching its images is counted in the
+  metrics and the usage log like any other failure.
+- Multipart `/v1/images/edits`: the API's string fields (`prompt`, `user`,
+  `size`...) are forwarded exactly as sent.
+- Docs: the statuses of the admin routes in `openapi.yaml`, what a usage row's
+  `cost` leaves out, how to end a scheduled usage export, what
+  `--check-config` does not cover in db mode, and the event units and lease
+  formula of the Lab integration.
+- A crash or a forced stop no longer leaves the estimates of in-flight
+  requests in the stored budget of a key or a group: only settled spend is
+  written to the database ([ADR 030](docs/adr/030-settling-unfinished-calls.md)).
+- Requests still running when the shutdown drain ends, and answers whose
+  tokens are still being recounted by the accurate tokenizer, are recorded in
+  budgets, usage events and `usage_log`.
+- When a split request (embedding batches, a rerank over several decision
+  calls, several images) fails part way, the calls that completed are charged
+  at their reported usage and the ones still in flight at their estimate. A
+  provider that could not be reached costs nothing. A refused or filtered OCR
+  page, image or rerank whose reply reports the tokens it was billed is charged
+  at that usage too, and so is a chat generation the provider reports as failed,
+  on each attempt (its cached tokens at their own price), and so is an embeddings reply that holds the wrong number
+  of vectors.
+- A chat stream that ends without a usage report counts all the output seen
+  (content, reasoning, refusals, tool calls) by the length of its text, parts
+  of a content list included, and uses the prompt usage the provider reported at
+  the start of the stream.
+- A chat reply made of tool calls or reasoning, from a provider that reports
+  no usage, no longer counts zero output tokens.
 - Memory use of split embedding requests and of reranking through a decision
   model no longer grows with the number of upstream calls: each call is built
   when it is sent.
 - Resolving a virtual model whose nested targets are all skipped no longer
   walks a shared child once per path.
+- JSON objects keep the key order the client sent, end to end: a structured
+  output or tool schema reaches every provider with its `properties` in the
+  order they were written, which models follow when they generate.
+- Gemini and Vertex AI: full JSON Schema works in structured outputs and tool
+  parameters. `$ref`, `const`, `["string", "null"]`, `oneOf`, `allOf` and
+  exclusive bounds are rewritten for Gemini's schema type, and keywords it has
+  no equivalent for are dropped. A request whose schemas (every tool and
+  the response format together) grow by more than about 4 MiB once their
+  references are resolved is refused with `LM-1001`.
+- Anthropic, Gemini, Vertex AI, Cohere and Bedrock: with `strict = true`, a
+  request is refused with `LM-1001` when it carries something the provider
+  cannot take: a `file` or `input_audio` content part, an image in a message
+  sent as text only (a tool result, for example), `reasoning_effort`, or
+  `n > 1`. Without `strict` these are still dropped, now with a `debug` log
+  that names the kind of content, never the content.
+- Vertex AI: the `global` location and the `us` and `eu` multi-regions reach
+  their own endpoints, and a location that is not a region name is a
+  configuration error.
+- Gemini and Vertex AI: tokens read from the provider's cache are reported in
+  `prompt_tokens_details.cached_tokens` and priced at
+  `cost_per_1m_cached_input` when the model sets it.
+- `finish_reason` is always one of OpenAI's values on Anthropic, Gemini,
+  Vertex AI, Cohere and Bedrock: refusals are `content_filter`, a full context
+  window is `length`, and a tool call cut by the token limit is `length`. A
+  generation the provider reports as failed is a retryable upstream error, so
+  retries and fallbacks run. Once a stream has begun it ends with the error
+  frame, after a usage chunk when the provider reported the tokens used: they
+  are what is settled. OpenAI-compatible providers do the same.
+- Gemini and Vertex AI: an error sent inside a stream is returned as the
+  upstream error it is, and before any chunk when the stream opens on it.
+- Gemini, Vertex AI and Cohere answers carry a real `created` time, and Gemini
+  ones a non-empty `id`, the same on every chunk of a stream.
+- ElevenLabs transcriptions are measured by the audio length ElevenLabs
+  reports (`audio_duration_secs`), silence included, with or without word
+  timings. The end of the last word is used only when there is no length.
+- Anthropic: `temperature` and `top_p` are no longer sent to the Claude models
+  that take neither (version 4.7 and later), and a `temperature` above 1 is
+  sent as 1. With `strict = true` such a value is refused with `LM-1001`.
+- Bedrock: an empty tool result or message no longer makes the request fail,
+  and `tool_choice: "none"` is honoured. Once the history holds a tool call it
+  cannot be: the request is then refused with `LM-1001` when `strict = true`.
+- Image fetching and webhooks: benchmarking (`198.18.0.0/15`), site-local
+  (`fec0::/10`) and IPv6 documentation addresses are treated as non-public. An
+  image URL whose host is an IPv6 address is fetched, or refused with
+  `LM-2006` when the address is not public.
+- Decisions: a choice whose probability the upstream did not send is returned
+  with an empty `probabilities` and no `confidence`, not with zeros.
+- Streaming from OpenAI-compatible providers, Azure and Mistral: a stream that
+  opens on an `error` event, or that holds only comments, is retried or served
+  by a fallback, as any failure before the first content. An `error` event
+  later in the stream ends it with the gateway's own error frame; an empty
+  `error` (`null`, `false`, `""` or `{}`) is none. `[DONE]` is forwarded as
+  soon as it is complete, with or without a line feed. An upstream
+  that sends only comments for longer than `first_token_timeout_ms` now times
+  out.
+- Requests in flight together are spread over the keys of a pool.
+- A pool of one platform key retries a rate-limited call with backoff, as a
+  configured key does.
+- The duration of a WAV file is computed from its sample rate, channels and
+  sample size, the values a decoder reads; a WAV holding a compressed codec is
+  timed by its size.
+- A rerank served by a decision model through a `remap` reserves the tokens of
+  the template's questions, and uses them as the estimate when the upstream
+  reports no count.
+- A chat stream whose upstream goes silent after it started ends with an
+  `LM-3005` error frame after five minutes without a byte (new
+  `server.stream_idle_timeout_ms`). Thinking and keepalive events that are not
+  forwarded count as bytes.
+- Costs under one micro-USD add up: a key carries the fraction over to its next
+  request instead of rounding each request on its own, so spend, budgets and
+  usage events follow the real cost of many small requests.
 
 ## [0.16.0] - 2026-12-17
 

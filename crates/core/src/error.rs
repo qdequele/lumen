@@ -161,6 +161,19 @@ pub enum ProviderError {
         provider: String,
     },
 
+    /// No key of the provider's platform pool (ADR 019) can serve the model
+    /// right now, and at least one only waits for a rate limit to pass.
+    /// Decided by the gateway without calling upstream: never retried, never
+    /// a provider fault (the breaker is untouched); a fallback chain may move
+    /// on under its `rate_limited` trigger. Maps to LM-3001.
+    #[error("every platform key for provider '{provider}' is rate-limited")]
+    PlatformKeysRateLimited {
+        /// The provider whose platform pool is exhausted.
+        provider: String,
+        /// When the first key may serve again.
+        retry_after: Option<Duration>,
+    },
+
     /// The provider has a platform key pool (ADR 019) but every key of it is
     /// disabled. The pool replaces the deployment's configured key, so no
     /// key is left to serve the request. Decided by the gateway: never
@@ -169,6 +182,17 @@ pub enum ProviderError {
     #[error("every platform key for provider '{provider}' is disabled")]
     PlatformKeysDisabled {
         /// The provider whose platform pool has no enabled key.
+        provider: String,
+    },
+
+    /// No enabled key of the provider's platform pool (ADR 019) can be
+    /// decrypted with this gateway's master key. A fault of the gateway, found
+    /// without calling upstream: never retried, never a provider fault (the
+    /// breaker is untouched); a fallback chain may move on under its
+    /// `provider_error` trigger. Maps to LM-5002.
+    #[error("no platform key for provider '{provider}' can be decrypted")]
+    PlatformKeysUnreadable {
+        /// The provider whose platform keys cannot be decrypted.
         provider: String,
     },
 }
@@ -198,8 +222,25 @@ impl ProviderError {
             | ProviderError::ContextLengthExceeded { .. }
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
-            | ProviderError::PlatformKeysDisabled { .. } => false,
+            | ProviderError::PlatformKeysRateLimited { .. }
+            | ProviderError::PlatformKeysDisabled { .. }
+            | ProviderError::PlatformKeysUnreadable { .. } => false,
         }
+    }
+
+    /// Whether the request may have been served although no answer came back:
+    /// the gateway stopped waiting, or the client left. Such a call is settled
+    /// at an estimate, and not sent again to the same target (ADR 030). Every
+    /// other error is either an answer from the provider or a call that never
+    /// reached it.
+    #[must_use]
+    pub const fn is_outcome_unknown(&self) -> bool {
+        matches!(
+            self,
+            ProviderError::Timeout { .. }
+                | ProviderError::FirstTokenTimeout { .. }
+                | ProviderError::Cancelled
+        )
     }
 
     /// Whether this failure indicates the *provider* is unhealthy and should
@@ -224,7 +265,9 @@ impl ProviderError {
             | ProviderError::ContextLengthExceeded { .. }
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
-            | ProviderError::PlatformKeysDisabled { .. } => false,
+            | ProviderError::PlatformKeysRateLimited { .. }
+            | ProviderError::PlatformKeysDisabled { .. }
+            | ProviderError::PlatformKeysUnreadable { .. } => false,
         }
     }
 
@@ -235,6 +278,7 @@ impl ProviderError {
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
             ProviderError::RateLimited { retry_after, .. }
+            | ProviderError::PlatformKeysRateLimited { retry_after, .. }
             | ProviderError::Upstream { retry_after, .. } => *retry_after,
             _ => None,
         }
@@ -333,6 +377,11 @@ pub enum GatewayError {
     /// nor discloses which routes exist.
     #[error("no route matches the request method and path")]
     RouteNotFound,
+
+    /// The path is a known route, but not with this method. The response keeps
+    /// the `Allow` header that names the methods the route takes.
+    #[error("this route does not support the request method; see the `Allow` header")]
+    MethodNotAllowed,
 
     /// The route matched but the admin resource it names (a virtual key, a
     /// budget group, a provider) does not exist. Same `LM-1003` 404 as
@@ -487,6 +536,12 @@ pub enum GatewayError {
     #[error("No key is enabled for provider '{provider}' on this gateway.")]
     PlatformKeysDisabled { provider: String },
 
+    /// No enabled key of the provider's platform key pool (ADR 019) can be
+    /// decrypted: a fault of this gateway (its master key, or the stored
+    /// row), which an operator must fix. Never names a key.
+    #[error("This gateway cannot read the keys it stores for provider '{provider}'.")]
+    PlatformKeysUnreadable { provider: String },
+
     // ---- Auth / budget errors (LM-4xxx, codes pinned by the M5 spec) --------
     /// A hard budget the key is subject to is exhausted: its own
     /// `budget_max`, or its budget group's shared pool (ADR 009). Enforced
@@ -539,6 +594,7 @@ impl GatewayError {
             GatewayError::ConfigStale(_) => "LM-1004",
             GatewayError::PayloadTooLarge { .. } => "LM-1002",
             GatewayError::RouteNotFound | GatewayError::NotFound(_) => "LM-1003",
+            GatewayError::MethodNotAllowed => "LM-1005",
             GatewayError::ModelNotFound(_) => "LM-2001",
             GatewayError::UnsupportedCapability { .. } => "LM-2002",
             GatewayError::ImageInputNotSupported { .. } => "LM-2003",
@@ -575,6 +631,7 @@ impl GatewayError {
             GatewayError::Unauthorized => "LM-4004",
             GatewayError::PlatformOnly => "LM-4005",
             GatewayError::Internal(_) => "LM-5001",
+            GatewayError::PlatformKeysUnreadable { .. } => "LM-5002",
             GatewayError::ClientCancelled => "LM-6001",
         }
     }
@@ -602,6 +659,7 @@ impl GatewayError {
             GatewayError::ModelNotFound(_)
             | GatewayError::RouteNotFound
             | GatewayError::NotFound(_) => 404,
+            GatewayError::MethodNotAllowed => 405,
             GatewayError::PayloadTooLarge { .. } => 413,
             GatewayError::ConfigStale(_) => 412,
             GatewayError::QuotaExceeded { .. }
@@ -612,7 +670,7 @@ impl GatewayError {
             // exists for logs/metrics, not for anything the client reads. Not
             // a 5xx - never counted against internal-error rates (issue #11).
             GatewayError::ClientCancelled => 499,
-            GatewayError::Internal(_) => 500,
+            GatewayError::Internal(_) | GatewayError::PlatformKeysUnreadable { .. } => 500,
             GatewayError::Upstream { .. }
             | GatewayError::UpstreamInvalidResponse { .. }
             | GatewayError::UpstreamStreamInterrupted { .. }
@@ -634,6 +692,7 @@ impl GatewayError {
             GatewayError::InvalidRequest(_)
             | GatewayError::ConfigStale(_)
             | GatewayError::RouteNotFound
+            | GatewayError::MethodNotAllowed
             | GatewayError::NotFound(_)
             | GatewayError::ModelNotFound(_)
             | GatewayError::UnsupportedCapability { .. }
@@ -664,7 +723,9 @@ impl GatewayError {
             | GatewayError::TeamKeysExhausted { .. }
             | GatewayError::PlatformKeysDisabled { .. }
             | GatewayError::UpstreamRateLimited { .. } => ErrorType::UpstreamError,
-            GatewayError::Internal(_) => ErrorType::Internal,
+            GatewayError::Internal(_) | GatewayError::PlatformKeysUnreadable { .. } => {
+                ErrorType::Internal
+            }
             GatewayError::ClientCancelled => ErrorType::ClientCancelled,
         }
     }
@@ -758,6 +819,10 @@ impl GatewayError {
             ProviderError::RateLimited {
                 provider: p,
                 retry_after,
+            }
+            | ProviderError::PlatformKeysRateLimited {
+                provider: p,
+                retry_after,
             } => GatewayError::UpstreamRateLimited {
                 provider: p_or(provider, p),
                 retry_after,
@@ -803,6 +868,11 @@ impl GatewayError {
             },
             ProviderError::PlatformKeysDisabled { provider: p } => {
                 GatewayError::PlatformKeysDisabled {
+                    provider: p_or(provider, p),
+                }
+            }
+            ProviderError::PlatformKeysUnreadable { provider: p } => {
+                GatewayError::PlatformKeysUnreadable {
                     provider: p_or(provider, p),
                 }
             }
@@ -864,6 +934,8 @@ mod tests {
         assert_eq!(GatewayError::InvalidRequest("x".into()).code(), "LM-1001");
         assert_eq!(GatewayError::PayloadTooLarge { limit: 1 }.code(), "LM-1002");
         assert_eq!(GatewayError::RouteNotFound.code(), "LM-1003");
+        assert_eq!(GatewayError::MethodNotAllowed.code(), "LM-1005");
+        assert_eq!(GatewayError::MethodNotAllowed.http_status(), 405);
         // Routing errors (pinned by the M2 spec).
         assert_eq!(GatewayError::ModelNotFound("x".into()).code(), "LM-2001");
         assert_eq!(
@@ -1125,6 +1197,23 @@ mod tests {
         assert_eq!(
             ge.public_message(),
             "No key is enabled for provider 'openai' on this gateway."
+        );
+    }
+
+    #[test]
+    fn unreadable_platform_keys_are_an_internal_lm_5002_that_never_retries() {
+        let err = ProviderError::PlatformKeysUnreadable {
+            provider: "openai".into(),
+        };
+        assert!(!err.is_retryable());
+        assert!(!err.is_provider_fault(), "the breaker must ignore it");
+        let ge = GatewayError::from_provider("ignored", err);
+        assert_eq!(ge.code(), "LM-5002");
+        assert_eq!(ge.http_status(), 500);
+        assert_eq!(ge.error_type(), ErrorType::Internal);
+        assert_eq!(
+            ge.public_message(),
+            "This gateway cannot read the keys it stores for provider 'openai'."
         );
     }
 

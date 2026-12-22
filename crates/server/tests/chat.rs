@@ -2128,6 +2128,7 @@ async fn first_token_timeout_non_streaming_is_504_fg3011() {
     let guards = lumen_server::StreamGuards {
         first_token_timeout: Duration::from_millis(150),
         heartbeat_interval: Duration::from_secs(15),
+        idle_timeout: Duration::from_secs(300),
     };
     let base = common::spawn_with_guards(openai_registry(&upstream.uri()), LIMIT, guards).await;
 
@@ -2161,6 +2162,7 @@ async fn first_token_timeout_streaming_before_headers_is_504_fg3011() {
     let guards = lumen_server::StreamGuards {
         first_token_timeout: Duration::from_millis(150),
         heartbeat_interval: Duration::from_secs(15),
+        idle_timeout: Duration::from_secs(300),
     };
     let base = common::spawn_with_guards(openai_registry(&upstream.uri()), LIMIT, guards).await;
 

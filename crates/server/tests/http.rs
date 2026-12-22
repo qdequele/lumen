@@ -187,3 +187,32 @@ async fn an_over_limit_chunked_body_is_a_413_lm_1002() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_client_request_id_is_kept_only_when_short_and_plain() {
+    let base = common::spawn().await;
+    let client = reqwest::Client::new();
+    let echoed = |id: String| {
+        let request = client
+            .get(format!("{base}/health"))
+            .header("x-request-id", id);
+        async move {
+            let resp = request.send().await.expect("send");
+            resp.headers()["x-request-id"]
+                .to_str()
+                .expect("ascii")
+                .to_owned()
+        }
+    };
+    for kept in [
+        "0192f3c1-7c2e-7b1a-9f00-3c9d2e4a5b61".to_owned(),
+        "a".repeat(128),
+    ] {
+        assert_eq!(echoed(kept.clone()).await, kept);
+    }
+    for replaced in ["a".repeat(129), "a b".to_owned(), "{\"a\":1}".to_owned()] {
+        let id = echoed(replaced.clone()).await;
+        assert_ne!(id, replaced);
+        assert_eq!(id.len(), 36, "a generated UUID: {id}");
+    }
+}

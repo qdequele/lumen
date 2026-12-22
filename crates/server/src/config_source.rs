@@ -16,6 +16,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use lumen_auth::crypto::MasterKey;
 use lumen_auth::store::KeyStore;
 use lumen_providers::RegistryError;
 
@@ -494,12 +495,20 @@ impl ConfigContext {
     /// as dead code now that this method is the sole validator on the apply
     /// path.
     ///
+    /// `stored_keys` (the auth database and its master key) supplies the
+    /// provider keys a reload and a restart would add to the document, so a
+    /// provider whose kind cannot use its stored key is refused here too.
+    ///
     /// # Errors
     /// [`ConfigLoadError::Config`] if `text` does not parse or fails
     /// validation; [`ConfigLoadError::Registry`] if a registry cannot be
     /// built from it. Never [`ConfigLoadError::Source`]: no [`ConfigSource`]
     /// method is called.
-    pub async fn validate_document(&self, text: &str) -> Result<(), ConfigLoadError> {
+    pub async fn validate_document(
+        &self,
+        text: &str,
+        stored_keys: Option<(&KeyStore, &MasterKey)>,
+    ) -> Result<(), ConfigLoadError> {
         let config = match self.kind {
             ConfigSourceKind::File => {
                 let text = text.to_owned();
@@ -520,8 +529,23 @@ impl ConfigContext {
         // A throwaway client: this runs on an admin route, never the hot
         // path. Off the runtime worker is not required here (no file/DB
         // I/O, just in-memory routing-table construction).
+        let mut specs = config.provider_specs();
+        if let Some((store, master)) = stored_keys {
+            for spec in specs.iter_mut().filter(|spec| spec.api_key.is_none()) {
+                match store.load_provider_key(&spec.name, master).await {
+                    Ok(key) => spec.api_key = key,
+                    // Not this document's fault, and refusing it could block
+                    // the very write that repairs the gateway.
+                    Err(error) => tracing::warn!(
+                        provider = %spec.name,
+                        %error,
+                        "stored provider key unreadable; validating the document without it"
+                    ),
+                }
+            }
+        }
         lumen_providers::Registry::build(
-            config.provider_specs(),
+            specs,
             lumen_providers::http::build_client(),
             std::time::Duration::from_secs(300),
         )?;
@@ -829,12 +853,13 @@ mod tests {
             id = "openai/gpt"
             capabilities = ["chat"]
             "#,
+            None,
         )
         .await
         .expect("a config that both parses and builds a registry is accepted");
 
         let err = ctx
-            .validate_document(CANDIDATE_MISSING_BASE_URL)
+            .validate_document(CANDIDATE_MISSING_BASE_URL, None)
             .await
             .expect_err("a config that parses but cannot build a registry must be rejected");
         assert!(
@@ -860,12 +885,13 @@ mod tests {
             id = "openai/gpt"
             capabilities = ["chat"]
             "#,
+            None,
         )
         .await
         .expect("a candidate dynamic document that builds a registry is accepted");
 
         let err = ctx
-            .validate_document(CANDIDATE_MISSING_BASE_URL)
+            .validate_document(CANDIDATE_MISSING_BASE_URL, None)
             .await
             .expect_err("a candidate dynamic document the registry rejects must be rejected too");
         assert!(

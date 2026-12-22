@@ -24,6 +24,9 @@ use serde_json::{Map, Value};
 use std::fmt;
 use std::sync::Arc;
 
+/// How a PDF (`%PDF-`) starts once encoded in base64.
+const PDF_BASE64_PREFIX: &str = "JVBERi";
+
 /// Bytes of document counted as one expected page at admission when the
 /// request names no `pages` (ADR 027, D10).
 pub const BYTES_PER_EXPECTED_PAGE: u64 = 100 * 1024;
@@ -187,6 +190,19 @@ impl<'a> InlineDocument<'a> {
         })
     }
 
+    /// Whether this is an image: an `image/*` media type, over bytes that are
+    /// not a PDF's (some upstreams read the bytes and ignore the type).
+    #[must_use]
+    pub fn is_image(&self) -> bool {
+        has_prefix(self.media_type, "image/") && !self.is_pdf()
+    }
+
+    /// Whether the bytes start like a PDF's, whatever the media type says.
+    #[must_use]
+    pub fn is_pdf(&self) -> bool {
+        self.base64.trim_start().starts_with(PDF_BASE64_PREFIX)
+    }
+
     /// The decoded size in bytes, computed from the payload's length without
     /// decoding it (padding excluded).
     #[must_use]
@@ -284,7 +300,8 @@ impl OcrDocument {
     /// # Errors
     /// `LM-1001`: a missing or non-object document, a `file` document (the
     /// gateway has no Files API), an unknown `type`, a missing or non-string
-    /// URL, any other URL scheme, or a malformed `data:` URI.
+    /// URL, any other URL scheme, a malformed `data:` URI, or an inline
+    /// `image_url` that does not hold an image.
     pub fn check(&self) -> Result<DocumentSource<'_>, GatewayError> {
         let invalid = |msg: &str| Err(GatewayError::InvalidRequest(msg.to_owned()));
         let map = match self.raw.as_ref() {
@@ -330,10 +347,23 @@ impl OcrDocument {
         };
         let source = DocumentSource { kind, url };
         if source.is_inline() {
-            if source.inline().is_none() {
+            let Some(inline) = source.inline() else {
                 return invalid(
                     "the document's `data:` URI must be `data:<media type>;base64,<data>`",
                 );
+            };
+            // An image is one page, reserved and priced as such, so what is
+            // sent as one must be one.
+            if kind == DocumentKind::Image && !inline.is_image() {
+                let held = if inline.is_pdf() {
+                    "application/pdf"
+                } else {
+                    shown_media_type(inline.media_type)
+                };
+                return invalid(&format!(
+                    "an `image_url` data URI must hold an image (`data:image/...`), not \
+                     {held}; send a PDF or another document as a `document_url`"
+                ));
             }
         } else {
             // A remote URL needs something after its own scheme: `http://a`
@@ -644,6 +674,18 @@ impl OcrRequest {
                 .max(1)
         })
     }
+
+    /// The pages a budget reserves: [`expected_pages`](Self::expected_pages),
+    /// but `unknown_length` for a remote document whose request names no
+    /// `pages`, since nothing tells its length before it is billed.
+    #[must_use]
+    pub fn reserved_pages(&self, unknown_length: u64) -> u64 {
+        if self.pages.is_none() && self.is_document() && self.is_remote() {
+            unknown_length.max(1)
+        } else {
+            self.expected_pages()
+        }
+    }
 }
 
 /// The body a native (Mistral-format) upstream receives: `model`, the
@@ -898,7 +940,7 @@ pub struct OcrInputSupport {
     pub remote_urls: bool,
     /// The most pages one call processes and bills, when the target has a
     /// limit (Textract's `DetectDocumentText`: 1). Admission reserves no
-    /// more than this ([`expected_pages`](Self::expected_pages)).
+    /// more than this ([`reserved_pages`](Self::reserved_pages)).
     pub max_pages: Option<u64>,
     /// The inline image media types the target takes, when it takes only
     /// some (lowercase; a chat-backed model on Bedrock Converse: PNG, JPEG,
@@ -938,12 +980,22 @@ impl OcrInputSupport {
         self
     }
 
-    /// The pages admission reserves for `req` on this target (ADR 027,
-    /// D10): [`OcrRequest::expected_pages`], capped at
+    /// The pages `req` is known to take on this target (ADR 027, D10):
+    /// [`OcrRequest::expected_pages`], capped at
     /// [`max_pages`](Self::max_pages), at least 1.
     #[must_use]
     pub fn expected_pages(&self, req: &OcrRequest) -> u64 {
-        let pages = req.expected_pages();
+        self.capped(req.expected_pages())
+    }
+
+    /// The pages a budget reserves for `req` on this target (ADR 027, D10):
+    /// [`OcrRequest::reserved_pages`], capped the same way.
+    #[must_use]
+    pub fn reserved_pages(&self, req: &OcrRequest, unknown_length: u64) -> u64 {
+        self.capped(req.reserved_pages(unknown_length))
+    }
+
+    fn capped(&self, pages: u64) -> u64 {
         self.max_pages.map_or(pages, |max| pages.min(max)).max(1)
     }
 
@@ -1269,6 +1321,26 @@ mod tests {
                 .expected_pages(&pdf),
             1
         );
+    }
+
+    #[test]
+    fn a_remote_document_reserves_the_unknown_length_unless_pages_are_named() {
+        let remote = "https://example.com/a.pdf";
+        let whole = req(json!({ "model": "m", "document": { "document_url": remote } }));
+        assert_eq!(whole.reserved_pages(50), 50);
+        assert_eq!(whole.expected_pages(), 1, "what is known, for a settlement");
+        let named = req(json!({
+            "model": "m", "document": { "document_url": remote }, "pages": "0-9"
+        }));
+        assert_eq!(named.reserved_pages(50), 10);
+        let image = req(json!({
+            "model": "m", "document": { "image_url": "https://example.com/a.png" }
+        }));
+        assert_eq!(image.reserved_pages(50), 1);
+        let inline = req(json!({ "model": "m", "document": { "document_url": PDF } }));
+        assert_eq!(inline.reserved_pages(50), inline.expected_pages());
+        let one = OcrInputSupport::ANY.with_max_pages(1);
+        assert_eq!(one.reserved_pages(&whole, 50), 1);
     }
 
     #[test]

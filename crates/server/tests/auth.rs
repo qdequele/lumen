@@ -668,10 +668,67 @@ async fn jev_rerank_is_billed_per_input_token() {
     );
 }
 
+/// A remapped rerank bills the template's questions, not only the query and
+/// the documents: that is what a budget reserves, and what stands in for a
+/// count the upstream did not report.
 #[tokio::test]
-async fn decisions_reservation_is_refunded_on_upstream_error_and_disconnect() {
-    // ADR 003 / ADR 013: an admitted request that never settles (upstream
-    // 502, or the client hanging up mid-call) leaves the key's spend at 0.
+async fn a_remapped_rerank_reserves_and_estimates_its_template() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/systemone"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "jev-1.13.0",
+            "answers": { "0": { "type": "noul", "noul": 0.7 } }
+        })))
+        .mount(&upstream)
+        .await;
+    let instructions = "word ".repeat(400); // about 500 tokens, $1 each
+    let routing: Config = toml::from_str(&format!(
+        r#"
+        [[providers]]
+        name = "typesafe"
+        kind = "typesafe"
+        [[providers.models]]
+        id = "typesafe/jev"
+        capabilities = ["decisions"]
+        [[virtual_models]]
+        id = "lumen/jev-rerank"
+        capability = "rerank"
+        strategy = "single"
+        targets = [{{ model = "typesafe/jev", remap = {{ instructions = "{instructions}" }} }}]
+        "#
+    ))
+    .expect("valid routing config");
+    let h = spawn_auth_routed(
+        full_registry(&upstream.uri()),
+        ResilienceRuntime::from_config(&routing, None),
+    )
+    .await;
+    let post = |key: String| {
+        h.client
+            .post(format!("{}/v1/rerank", h.base))
+            .bearer_auth(key)
+            .json(&json!({ "model": "jev-rerank", "query": "q", "documents": ["d"] }))
+            .send()
+    };
+
+    let small = h.create_key(Some(400.0), None, None).await;
+    assert_eq!(post(small).await.expect("send").status(), 402);
+    assert!(upstream.received_requests().await.expect("reqs").is_empty());
+
+    let key = h.create_key(Some(2_000.0), None, None).await;
+    let resp = post(key).await.expect("send");
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.expect("json");
+    assert_eq!(body["usage"]["tokens_estimated"], true);
+    let tokens = body["usage"]["total_tokens"].as_u64().expect("tokens");
+    assert!((500..700).contains(&tokens), "{tokens}");
+}
+
+#[tokio::test]
+async fn decisions_are_refunded_on_an_upstream_error_and_settled_on_a_disconnect() {
+    // ADR 030: a request the upstream refused leaves the key's spend at 0; one
+    // the client abandoned mid-call settles its input estimate.
     let failing = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
@@ -723,18 +780,16 @@ async fn decisions_reservation_is_refunded_on_upstream_error_and_disconnect() {
         .send()
         .await;
     assert!(result.is_err(), "client should have timed out");
-    // The upstream call was in flight, so the reservation was live...
     assert_eq!(slow.received_requests().await.expect("reqs").len(), 1);
-    // ...and the dropped handler refunds it.
-    let mut refunded = false;
-    for _ in 0..100 {
-        if entry.spent_micro() == 0 {
-            refunded = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(refunded, "refunded after the client hung up");
+    h.wait_usage_rows(1).await;
+    let (cost, estimated, status): (f64, bool, i64) =
+        sqlx::query_as("SELECT cost, estimated, status FROM usage_log")
+            .fetch_one(h.store.pool())
+            .await
+            .expect("row");
+    assert!(cost > 0.0);
+    assert_eq!((estimated, status), (true, 499));
+    assert_eq!(entry.spent_micro(), lumen_auth::state::usd_to_micro(cost));
 }
 
 #[tokio::test]
@@ -980,6 +1035,53 @@ async fn rejected_requests_land_in_the_usage_log_with_the_rejection_status() {
 
     // Still no upstream traffic (the refusal is before any provider call).
     assert!(upstream.received_requests().await.expect("reqs").is_empty());
+}
+
+/// Refusals are free and fast, and the usage log is shared: past 60 a minute
+/// a key's refusals are counted, not logged, and served requests always are.
+#[tokio::test]
+async fn a_key_logs_a_bounded_number_of_refusals_a_minute() {
+    let upstream = MockServer::start().await;
+    mount_openai_embeddings(&upstream, 1).await;
+    let h = spawn_auth(full_registry(&upstream.uri()), &[]).await;
+    let refused = h.create_key(Some(0.5), None, None).await;
+    let served = h.create_key(None, None, None).await;
+    let post = |key: &str| {
+        h.client
+            .post(format!("{}/v1/embeddings", h.base))
+            .bearer_auth(key)
+            .json(&embed_body())
+            .send()
+    };
+    for _ in 0..200 {
+        assert_eq!(post(&refused).await.expect("send").status(), 402);
+    }
+    assert_eq!(post(&served).await.expect("send").status(), 200);
+
+    // The served row is the last one queued: once it is there, all are.
+    let mut dump = String::new();
+    for _ in 0..200 {
+        dump = h.store.debug_dump().await.expect("dump");
+        if dump.contains("|200|") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(dump.contains("|200|"), "the served request is logged");
+    // The minute may turn over during the loop: at most two windows.
+    let logged = dump.matches("|402|").count();
+    assert!((60..=120).contains(&logged), "{logged}");
+    let metrics = h
+        .client
+        .get(format!("{}/metrics", h.base))
+        .send()
+        .await
+        .expect("send")
+        .text()
+        .await
+        .expect("text");
+    let unlogged = format!("lumen_usage_refusals_unlogged_total {}", 200 - logged);
+    assert!(metrics.contains(&unlogged), "{unlogged}\n{metrics}");
 }
 
 #[tokio::test]
