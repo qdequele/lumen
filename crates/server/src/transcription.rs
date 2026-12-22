@@ -119,7 +119,7 @@ async fn run(
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
+    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name, &primary) {
         0.0
     } else {
         pricing.token_cost(&primary, estimated_input, reserved_output)

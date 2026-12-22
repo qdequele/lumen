@@ -47,6 +47,17 @@ All notable changes to LUMEN are documented here. The format is based on
   and settled before the final accounting write. A clean stop can take up to
   8 s after the drain: set the supervisor's stop timeout to 45 s (it was
   documented as 40).
+- **Provider key pools bench a key only for what it was refused**
+  ([ADR 019](docs/adr/019-platform-provider-key-pools.md), team and platform
+  pools). A 429 sets the key aside for the model asked for, during the
+  provider's `Retry-After` (at most 60 s; 30 s when there is none); a 402 or
+  403 for that model during 10 minutes, once another key served the same
+  request; only a 401 for every model.
+- When no key of a platform pool can serve, the answer names the cause:
+  `LM-3001` (429) with a `Retry-After` that tells when a key is free, or
+  `LM-3003` (502) with the provider's status when the keys were refused.
+  Answers given without calling the provider no longer count against its
+  circuit breaker.
 
 ### Fixed
 
@@ -70,6 +81,9 @@ All notable changes to LUMEN are documented here. The format is based on
   when it is sent.
 - Resolving a virtual model whose nested targets are all skipped no longer
   walks a shared child once per path.
+- Requests in flight together are spread over the keys of a pool.
+- A pool of one platform key retries a rate-limited call with backoff, as a
+  configured key does.
 
 ## [0.16.0] - 2026-12-17
 

@@ -13,10 +13,10 @@
 //! 1. no pool for the provider: the platform key, unless an earlier link of
 //!    the same request found its pool exhausted with the fallback off (then
 //!    the attempt is refused, so a chain never reaches the platform's keys);
-//! 2. a pool: its keys round-robin; a rate-limited key is benched
-//!    `max(retry_after, 30s)`, a key answering 401/403 (rejected) or 402
-//!    (out of quota or credit) is marked failing and benched 10 minutes, and
-//!    the next key is tried; any other result is the attempt's result;
+//! 2. a pool: its keys round-robin. A key the provider rate-limits, rejects
+//!    (401) or refuses (402, 403) is passed over for the next one, and
+//!    benched as narrowly as the cause (below); any other result is the
+//!    attempt's result;
 //! 3. no usable key left: the platform key when the group turned the
 //!    fallback on, else `LM-3021` ([`ProviderError::TeamKeysExhausted`]).
 //!
@@ -24,6 +24,16 @@
 //! one, that is at least one platform key, enabled or not; the configured key
 //! (`api_key_env` / `provider_keys`) is then ignored. Only a provider with no
 //! platform key at all uses its configured key.
+//!
+//! A bench is as narrow as its cause (ADR 019 amendment):
+//!
+//! - a 429 benches the key **for the model asked for**, for the wait the
+//!   provider asked, at most [`MAX_RATE_LIMIT_BENCH`], or
+//!   [`RATE_LIMIT_BENCH`] when it named none;
+//! - a 402 or 403 benches the key for the model for [`FAILING_BENCH`], and
+//!   only once another key served the same request: a refusal every key gives
+//!   is about the request, not about a key;
+//! - a 401 benches the key for every model for [`FAILING_BENCH`].
 //!
 //! In Lab mode a team key that starts failing, and one that works again
 //! after failing, is reported once per change as
@@ -57,9 +67,13 @@ use zeroize::Zeroizing;
 use crate::attempts::Called;
 use crate::auth::AuthedKey;
 
-/// Shortest bench for a rate-limited key.
-const MIN_RATE_LIMIT_BENCH: Duration = Duration::from_secs(30);
-/// Bench for a key the provider rejected (401/403) or refused for quota (402).
+/// Bench for a rate-limited key whose provider named no wait.
+const RATE_LIMIT_BENCH: Duration = Duration::from_secs(30);
+/// Longest bench for a rate-limited key: the wait is the upstream's word, and
+/// trying the key again costs one call.
+const MAX_RATE_LIMIT_BENCH: Duration = Duration::from_secs(60);
+/// Bench for a key the provider rejected (401), or refused for one model while
+/// another key was served (402, 403).
 const FAILING_BENCH: Duration = Duration::from_secs(600);
 
 /// Which key served an attempt.
@@ -74,17 +88,86 @@ pub enum Served {
     },
 }
 
-/// The last observed health of a team key.
+/// The last observed health of a pool key, as the admin API shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Health {
     /// Never used since the gateway started.
     Unused,
     /// Its last call succeeded.
     Ok,
-    /// The provider rate-limited it; benched until `until_ms`.
-    RateLimited { until_ms: i64 },
-    /// The provider rejected it; benched until `until_ms`.
-    Failing { until_ms: i64, reason: String },
+    /// The provider rate-limited its last call.
+    RateLimited,
+    /// The provider rejected it.
+    Failing {
+        /// What the provider answered, without any secret.
+        reason: String,
+        /// The model it was refused for; `None` when the key itself was
+        /// rejected (401).
+        model: Option<String>,
+        /// Until when a success on another model leaves this status shown.
+        until_ms: i64,
+    },
+}
+
+/// Why a key is benched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The provider answered 429.
+    RateLimited,
+    /// The provider refused the key with this status.
+    Refused(u16),
+}
+
+/// A key set aside until `until_ms`.
+#[derive(Debug, Clone, Copy)]
+struct Bench {
+    until_ms: i64,
+    cause: Cause,
+}
+
+impl Bench {
+    fn new(length: Duration, cause: Cause) -> Self {
+        Self {
+            until_ms: now_ms().saturating_add(duration_ms(length)),
+            cause,
+        }
+    }
+}
+
+/// What is known of a key: its last health, and what it is benched for.
+#[derive(Debug)]
+struct KeyState {
+    health: Health,
+    /// Benched for every model.
+    key: Option<Bench>,
+    /// Benched for one model (gateway id). Expired entries go on the next
+    /// insert, so the map holds at most the models refused lately.
+    models: HashMap<String, Bench>,
+}
+
+impl KeyState {
+    /// The live bench that keeps the key from serving `model`, if any.
+    fn bench(&self, now_ms: i64, model: &str) -> Option<Bench> {
+        [self.key, self.models.get(model).copied()]
+            .into_iter()
+            .flatten()
+            .filter(|bench| now_ms < bench.until_ms)
+            .max_by_key(|bench| bench.until_ms)
+    }
+
+    /// Bench the key for `model`, unless it already is for longer.
+    fn bench_model(&mut self, model: &str, bench: Bench) {
+        let now = now_ms();
+        self.models.retain(|_, b| now < b.until_ms);
+        self.models
+            .entry(model.to_owned())
+            .and_modify(|b| {
+                if b.until_ms < bench.until_ms {
+                    *b = bench;
+                }
+            })
+            .or_insert(bench);
+    }
 }
 
 /// One team key of a pool.
@@ -93,7 +176,7 @@ pub struct PoolKey {
     /// The key's label, for a Lab alert; refreshed by every reload.
     label: ArcSwap<String>,
     secret: Zeroizing<String>,
-    health: Mutex<Health>,
+    state: Mutex<KeyState>,
     /// A `failing` status was reported to the Lab and no `ok` since: the
     /// edge that makes `provider_key.status_changed` fire on changes only.
     reported_failing: AtomicBool,
@@ -108,7 +191,7 @@ impl std::fmt::Debug for PoolKey {
         f.debug_struct("PoolKey")
             .field("id", &self.id)
             .field("secret", &"<redacted>")
-            .field("health", &*lock(&self.health))
+            .field("state", &*lock(&self.state))
             .finish_non_exhaustive()
     }
 }
@@ -119,7 +202,11 @@ impl PoolKey {
             id,
             label: ArcSwap::from_pointee(label),
             secret,
-            health: Mutex::new(Health::Unused),
+            state: Mutex::new(KeyState {
+                health: Health::Unused,
+                key: None,
+                models: HashMap::new(),
+            }),
             reported_failing: AtomicBool::new(false),
             cached: Mutex::new(None),
         }
@@ -193,17 +280,71 @@ impl PoolKey {
         alerts.push(LabAlert::provider_key(account, data, now_ms()));
     }
 
-    fn benched(&self, now_ms: i64) -> bool {
-        match &*lock(&self.health) {
-            Health::RateLimited { until_ms } | Health::Failing { until_ms, .. } => {
-                now_ms < *until_ms
+    /// The live bench that keeps this key from serving `model`, if any.
+    fn bench(&self, now_ms: i64, model: &str) -> Option<Bench> {
+        lock(&self.state).bench(now_ms, model)
+    }
+
+    /// Record a success on `model`. Returns whether the key now counts as
+    /// healthy: a call that was in flight when the key was benched, or a
+    /// success on another model than the one refused lately, says nothing
+    /// about that failure.
+    fn succeeded(&self, model: &str) -> bool {
+        let now = now_ms();
+        let mut state = lock(&self.state);
+        let still_failing = match &state.health {
+            Health::Failing {
+                model: refused,
+                until_ms,
+                ..
+            } => {
+                let same = refused.as_deref().is_none_or(|refused| refused == model);
+                (!same && now < *until_ms)
+                    || (same
+                        && state
+                            .bench(now, model)
+                            .is_some_and(|b| matches!(b.cause, Cause::Refused(_))))
             }
-            Health::Unused | Health::Ok => false,
+            _ => false,
+        };
+        if !still_failing {
+            state.health = Health::Ok;
+        }
+        !still_failing
+    }
+
+    /// Record a 429 on `model`, benching the key for it for `length`.
+    fn rate_limited(&self, model: &str, length: Option<Duration>) {
+        let mut state = lock(&self.state);
+        if !matches!(state.health, Health::Failing { until_ms, .. } if now_ms() < until_ms) {
+            state.health = Health::RateLimited;
+        }
+        if let Some(length) = length {
+            state.bench_model(model, Bench::new(length, Cause::RateLimited));
         }
     }
 
-    fn set_health(&self, health: Health) {
-        *lock(&self.health) = health;
+    /// Record a refusal (401, 402 or 403) on `model`. A 401 benches the key
+    /// itself; the caller benches the others once it knows the key is the
+    /// cause ([`refused_for`](Self::refused_for)).
+    fn refused(&self, model: &str, status: u16, reason: String) {
+        let bench = Bench::new(FAILING_BENCH, Cause::Refused(status));
+        let whole_key = status == 401;
+        let mut state = lock(&self.state);
+        state.health = Health::Failing {
+            reason,
+            model: (!whole_key).then(|| model.to_owned()),
+            until_ms: bench.until_ms,
+        };
+        if whole_key {
+            state.key = Some(bench);
+        }
+    }
+
+    /// Bench this key for `model`: it was refused a request that another key
+    /// was served.
+    fn refused_for(&self, model: &str, status: u16) {
+        lock(&self.state).bench_model(model, Bench::new(FAILING_BENCH, Cause::Refused(status)));
     }
 
     /// This key's provider instances for the live registry, rebuilt when the
@@ -228,6 +369,76 @@ pub struct Pool {
     keys: Vec<Arc<PoolKey>>,
     fallback: bool,
     cursor: AtomicUsize,
+}
+
+impl Pool {
+    /// Whether a key of the pool can serve `model` right now.
+    fn usable(&self, model: &str) -> bool {
+        let now = now_ms();
+        self.keys.iter().any(|k| k.bench(now, model).is_none())
+    }
+
+    /// How long until a key rate-limited for `model` may serve it again: the
+    /// soonest of them, `None` when no key is benched for that cause.
+    fn rate_limit_wait(&self, model: &str) -> Option<Duration> {
+        let now = now_ms();
+        self.keys
+            .iter()
+            .filter_map(|k| k.bench(now, model))
+            .filter(|b| b.cause == Cause::RateLimited)
+            .map(|b| b.until_ms.saturating_sub(now))
+            .min()
+            .map(|ms| Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
+    }
+
+    /// The error of a platform pool none of whose keys can serve `model`,
+    /// named after its cause: a rate limit while at least one key only waits
+    /// for one, else the refusal the provider gave (never a rate limit).
+    fn exhausted(&self, provider: &str, model: &str, last: Option<ProviderError>) -> ProviderError {
+        let wait = self.rate_limit_wait(model);
+        match (last, wait) {
+            // The provider's own 429, with the wait after which a key is free
+            // (it may be another key than the last one tried).
+            (
+                Some(ProviderError::RateLimited {
+                    provider,
+                    retry_after: Some(_),
+                }),
+                Some(wait),
+            ) => ProviderError::RateLimited {
+                provider,
+                retry_after: Some(wait),
+            },
+            (Some(error @ ProviderError::RateLimited { .. }), _) | (Some(error), None) => error,
+            (_, Some(wait)) => ProviderError::PlatformKeysRateLimited {
+                provider: provider.to_owned(),
+                retry_after: Some(wait),
+            },
+            (None, None) => {
+                let now = now_ms();
+                let status = self
+                    .keys
+                    .iter()
+                    .find_map(|k| match k.bench(now, model)?.cause {
+                        Cause::Refused(status) => Some(status),
+                        Cause::RateLimited => None,
+                    });
+                match status {
+                    Some(status) => ProviderError::Upstream {
+                        provider: provider.to_owned(),
+                        status,
+                        retryable: false,
+                        retry_after: None,
+                    },
+                    // The last bench ended since the pass over the keys.
+                    None => ProviderError::PlatformKeysRateLimited {
+                        provider: provider.to_owned(),
+                        retry_after: None,
+                    },
+                }
+            }
+        }
+    }
 }
 
 /// group id -> provider name -> pool.
@@ -478,11 +689,10 @@ impl TeamPools {
 /// A key's health as the admin API shows it: a status and a secret-free
 /// detail when it is not healthy.
 fn health_status(key: &PoolKey) -> (&'static str, Option<String>) {
-    let health = lock(&key.health).clone();
-    match health {
+    match lock(&key.state).health.clone() {
         Health::Unused => ("unused", None),
         Health::Ok => ("ok", None),
-        Health::RateLimited { .. } => (
+        Health::RateLimited => (
             "rate_limited",
             Some("the provider rate-limited this key".to_owned()),
         ),
@@ -590,26 +800,23 @@ impl RequestKeys {
     }
 
     /// Give each link the request serves from a team pool its own circuit
-    /// breaker scope (the group, ADR 018): a link whose provider has a
-    /// usable team pool (see [`has_usable_pool`](Self::has_usable_pool)) of
-    /// an eligible kind. Every other link keeps the platform breaker.
+    /// breaker scope (the group, ADR 018): a link whose provider has a team
+    /// pool of an eligible kind with a key usable for the link's model. Every
+    /// other link keeps the platform breaker.
     pub fn scope_links(&self, registry: &Registry, links: &mut [Link]) {
-        let now = now_ms();
         for link in links {
             let usable = self
                 .team_pool(registry, &link.provider_name)
-                .is_some_and(|pool| pool.keys.iter().any(|k| !k.benched(now)));
+                .is_some_and(|pool| pool.usable(&link.model_id));
             link.breaker_scope = self.group.clone().filter(|_| usable);
         }
     }
 
-    /// Whether the group has a pool for `provider` with a key not benched
-    /// right now (the admission estimate then reserves no token cost).
+    /// Whether the group has a pool for `provider` with a key usable for
+    /// `model` right now (the admission estimate then reserves no token cost).
     #[must_use]
-    pub fn has_usable_pool(&self, provider: &str) -> bool {
-        let now = now_ms();
-        self.pool(provider)
-            .is_some_and(|pool| pool.keys.iter().any(|k| !k.benched(now)))
+    pub fn has_usable_pool(&self, provider: &str, model: &str) -> bool {
+        self.pool(provider).is_some_and(|pool| pool.usable(model))
     }
 
     fn pool(&self, provider: &str) -> Option<&Arc<Pool>> {
@@ -679,7 +886,7 @@ impl RequestKeys {
             *lock(&self.locked) = Some(provider.to_owned());
         }
 
-        match rotate(
+        let refused = match rotate(
             pool,
             registry,
             called,
@@ -690,13 +897,19 @@ impl RequestKeys {
         {
             Rotation::Served(value, key_id) => return Ok((value, Served::Team { key_id })),
             Rotation::Failed(error) => return Err(error),
-            Rotation::Exhausted(_) => {}
-        }
+            Rotation::Exhausted { refused, .. } => refused,
+        };
 
         if pool.fallback {
-            return self
+            let outcome = self
                 .serve_platform(registry, called, platform, &mut keyed)
                 .await;
+            if outcome.is_ok() {
+                // The platform key was served what the team's keys were
+                // refused: they are the cause.
+                bench_refused(&refused, called.model);
+            }
+            return outcome;
         }
         Err(ProviderError::TeamKeysExhausted {
             provider: provider.to_owned(),
@@ -707,8 +920,8 @@ impl RequestKeys {
     /// for `provider` round-robin when it has one, else the provider's
     /// configured key (`platform`). A pool, even with every key disabled,
     /// replaces the configured key: an exhausted pool ends the attempt with
-    /// its last error (a rate limit when every key was already benched), and
-    /// a pool with no enabled key with [`ProviderError::PlatformKeysDisabled`].
+    /// an error naming the cause ([`Pool::exhausted`]), and a pool with no
+    /// enabled key with [`ProviderError::PlatformKeysDisabled`].
     async fn serve_platform<T, P, PF, K, KF>(
         &self,
         registry: &Registry,
@@ -730,17 +943,13 @@ impl RequestKeys {
             match rotate(pool, registry, called, Owner::Platform, keyed).await {
                 Rotation::Served(value, _) => return Ok((value, Served::Platform)),
                 Rotation::Failed(error) => return Err(error),
-                Rotation::Exhausted(Some(last)) => return Err(last),
-                Rotation::Exhausted(None) if pool.keys.is_empty() => {
+                Rotation::Exhausted { .. } if pool.keys.is_empty() => {
                     return Err(ProviderError::PlatformKeysDisabled {
                         provider: provider.to_owned(),
                     });
                 }
-                Rotation::Exhausted(None) => {
-                    return Err(ProviderError::RateLimited {
-                        provider: provider.to_owned(),
-                        retry_after: None,
-                    });
+                Rotation::Exhausted { last, .. } => {
+                    return Err(pool.exhausted(provider, called.model, last));
                 }
             }
         }
@@ -768,13 +977,28 @@ enum Rotation<T> {
     /// A key returned an error that is not about the key: the attempt's
     /// result.
     Failed(ProviderError),
-    /// No key is usable any more; the last key error, when a key was tried.
-    Exhausted(Option<ProviderError>),
+    /// No key is usable any more.
+    Exhausted {
+        /// The last key error, when a key was tried.
+        last: Option<ProviderError>,
+        /// The keys refused with a 402 or 403, with the status.
+        refused: Vec<(Arc<PoolKey>, u16)>,
+    },
 }
 
-/// One pass over `pool`, from its cursor: each key not benched is tried
-/// with `keyed`; a rate limit benches it `max(retry_after, 30s)`, a 401/403
-/// or a 402 marks it failing for 10 minutes, and the next key is tried.
+/// Bench for `model` the keys that were refused a request another key served.
+fn bench_refused(refused: &[(Arc<PoolKey>, u16)], model: &str) {
+    for (key, status) in refused {
+        key.refused_for(model, *status);
+    }
+}
+
+/// One pass over `pool`, from its cursor: each key not benched for
+/// `called.model` is tried with `keyed`; a key that is rate-limited, rejected
+/// or refused is benched per the module rules and the next one is tried.
+///
+/// The cursor moves when the pass starts, so requests in flight together
+/// start on different keys.
 async fn rotate<T, K, KF>(
     pool: &Pool,
     registry: &Registry,
@@ -786,20 +1010,24 @@ where
     K: FnMut(Arc<ProviderSet>) -> KF,
     KF: Future<Output = Result<T, ProviderError>>,
 {
-    let provider = called.provider;
+    let Called {
+        provider, model, ..
+    } = called;
     let (who, team) = match owner {
         Owner::Team(team) => ("team", team),
         Owner::Platform => ("platform", None),
     };
     let count = pool.keys.len();
-    let start = pool.cursor.load(Ordering::Relaxed);
+    let start = pool.cursor.fetch_add(1, Ordering::Relaxed) % count.max(1);
     let mut last = None;
+    // Allocates only once a key is refused.
+    let mut refused = Vec::new();
     for step in 0..count {
         let index = (start + step) % count;
         let Some(key) = pool.keys.get(index) else {
             continue;
         };
-        if key.benched(now_ms()) {
+        if key.bench(now_ms(), model).is_some() {
             continue;
         }
         let Some(set) = key.providers(registry, provider) else {
@@ -811,18 +1039,22 @@ where
         };
         match result {
             Ok(value) => {
-                key.set_health(Health::Ok);
-                key.report_ok(team, provider);
-                pool.cursor.store((index + 1) % count, Ordering::Relaxed);
+                if key.succeeded(model) {
+                    key.report_ok(team, provider);
+                }
+                bench_refused(&refused, model);
                 return Rotation::Served(value, key.id.clone());
             }
             Err(error @ ProviderError::RateLimited { retry_after, .. }) => {
-                let bench =
-                    retry_after.map_or(MIN_RATE_LIMIT_BENCH, |r| r.max(MIN_RATE_LIMIT_BENCH));
-                key.set_health(Health::RateLimited {
-                    until_ms: now_ms().saturating_add(duration_ms(bench)),
-                });
-                tracing::info!(provider, key_id = %key.id, pool = who, "provider key rate-limited; trying the next one");
+                let bench = match (retry_after, owner) {
+                    (Some(wait), _) => Some(wait.min(MAX_RATE_LIMIT_BENCH)),
+                    // Nothing else can serve: leave the key to the executor's
+                    // backoff, as a configured key would be.
+                    (None, Owner::Platform) if count == 1 => None,
+                    (None, _) => Some(RATE_LIMIT_BENCH),
+                };
+                key.rate_limited(model, bench);
+                tracing::info!(provider, model, key_id = %key.id, pool = who, "provider key rate-limited; trying the next one");
                 last = Some(error);
             }
             Err(error @ ProviderError::Upstream { status, .. }) if matches!(status, 401..=403) => {
@@ -840,17 +1072,17 @@ where
                     )
                 };
                 key.report_failing(team, provider, status, code, &reason);
-                key.set_health(Health::Failing {
-                    until_ms: now_ms().saturating_add(duration_ms(FAILING_BENCH)),
-                    reason,
-                });
-                tracing::warn!(provider, key_id = %key.id, pool = who, status, "provider key refused by the provider; trying the next one");
+                key.refused(model, status, reason);
+                if status != 401 {
+                    refused.push((Arc::clone(key), status));
+                }
+                tracing::warn!(provider, model, key_id = %key.id, pool = who, status, "provider key refused by the provider; trying the next one");
                 last = Some(error);
             }
             Err(error) => return Rotation::Failed(error),
         }
     }
-    Rotation::Exhausted(last)
+    Rotation::Exhausted { last, refused }
 }
 
 /// Lock, recovering from a poisoned mutex rather than panicking (CLAUDE.md
@@ -996,7 +1228,7 @@ mod tests {
         assert_eq!(pools.platform_status("pk2").0, "ok");
         assert_eq!(pools.platform_status("nope").0, "unused");
         assert!(
-            !keys.has_usable_pool("p"),
+            !keys.has_usable_pool("p", "p/m"),
             "a platform pool is not a team pool: admission still reserves token cost"
         );
     }
@@ -1031,25 +1263,238 @@ mod tests {
         let configured = AtomicUsize::new(0);
 
         // The pool's own failure is the answer, configured key or not.
-        let err = platform_attempt(&pools, &reg, &configured, || Err(rate_limited()))
-            .await
-            .unwrap_err();
+        let err = platform_attempt(&pools, &reg, &configured, || {
+            Err(ProviderError::RateLimited {
+                provider: "p".to_owned(),
+                retry_after: Some(Duration::from_secs(20)),
+            })
+        })
+        .await
+        .unwrap_err();
         assert!(matches!(err, ProviderError::RateLimited { ref provider, .. } if provider == "p"));
         // Benched only: a rate limit without calling upstream.
         let err = platform_attempt(&pools, &reg, &configured, || Ok(()))
             .await
             .unwrap_err();
-        assert!(matches!(err, ProviderError::RateLimited { ref provider, .. } if provider == "p"));
+        assert!(
+            matches!(err, ProviderError::PlatformKeysRateLimited { ref provider, .. } if provider == "p")
+        );
         let keyless = registry_with(ProviderKind::Openai, None);
         let err = platform_attempt(&pools, &keyless, &configured, || Ok(()))
             .await
             .unwrap_err();
-        assert!(matches!(err, ProviderError::RateLimited { .. }));
+        assert!(matches!(err, ProviderError::PlatformKeysRateLimited { .. }));
         assert_eq!(
             configured.load(Ordering::SeqCst),
             0,
             "a pool replaces the configured key"
         );
+    }
+
+    impl PoolKey {
+        /// Forget every bench, as if they had all expired.
+        fn unbench(&self) {
+            let mut state = lock(&self.state);
+            state.key = None;
+            state.models.clear();
+        }
+    }
+
+    fn refused(status: u16) -> ProviderError {
+        ProviderError::Upstream {
+            provider: "p".to_owned(),
+            status,
+            retryable: false,
+            retry_after: None,
+        }
+    }
+
+    fn limited(retry_after: Duration) -> ProviderError {
+        ProviderError::RateLimited {
+            provider: "p".to_owned(),
+            retry_after: Some(retry_after),
+        }
+    }
+
+    /// One platform request for `model`; the pool keys answer `answers` in
+    /// order, then succeed. Returns the outcome and the upstream calls made.
+    async fn platform_call(
+        pools: &Arc<TeamPools>,
+        model: &str,
+        answers: Vec<ProviderError>,
+    ) -> (Result<(), ProviderError>, usize) {
+        let reg = registry(ProviderKind::Openai);
+        let calls = AtomicUsize::new(0);
+        let outcome = RequestKeys::new(pools, None)
+            .attempt(
+                &reg,
+                0,
+                Called {
+                    model,
+                    ..called("p")
+                },
+                || async { Ok::<_, ProviderError>(()) },
+                |_| {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    let answer = answers.get(n).cloned();
+                    async move { answer.map_or(Ok(()), Err) }
+                },
+            )
+            .await
+            .map(|(value, _)| value);
+        (outcome, calls.into_inner())
+    }
+
+    fn two_platform_keys() -> Arc<TeamPools> {
+        let pools = Arc::new(TeamPools::default());
+        pools.replace_platform(vec![
+            platform_record("pk1", true),
+            platform_record("pk2", true),
+        ]);
+        pools
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_benches_the_key_for_that_model_only() {
+        let pools = two_platform_keys();
+        let hint = Duration::from_secs(20);
+        let (outcome, calls) =
+            platform_call(&pools, "p/a", vec![limited(hint), limited(hint)]).await;
+        assert!(outcome.is_err());
+        assert_eq!(calls, 2);
+        // Same model: benched, no upstream call, and the wait is told.
+        let (outcome, calls) = platform_call(&pools, "p/a", vec![]).await;
+        assert_eq!(calls, 0);
+        let error = outcome.unwrap_err();
+        assert!(!error.is_provider_fault(), "never opens the breaker");
+        assert!(error
+            .retry_after()
+            .is_some_and(|d| d <= hint && d > Duration::from_secs(15)));
+        assert_eq!(
+            lumen_core::GatewayError::from_provider("p", error).code(),
+            "LM-3001"
+        );
+        // Another model of the provider is not affected.
+        let (outcome, calls) = platform_call(&pools, "p/b", vec![]).await;
+        assert!(outcome.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn an_upstream_wait_is_capped_and_a_short_one_is_kept() {
+        let pools = two_platform_keys();
+        let day = Duration::from_secs(86_400);
+        platform_call(&pools, "p/a", vec![limited(day), limited(day)])
+            .await
+            .0
+            .unwrap_err();
+        let error = platform_call(&pools, "p/a", vec![]).await.0.unwrap_err();
+        assert!(error
+            .retry_after()
+            .is_some_and(|d| d <= Duration::from_secs(60)));
+
+        let short = Duration::from_millis(40);
+        platform_call(&pools, "p/b", vec![limited(short), limited(short)])
+            .await
+            .0
+            .unwrap_err();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(platform_call(&pools, "p/b", vec![]).await.0.is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_pool_of_one_key_retries_like_a_configured_key() {
+        let pools = Arc::new(TeamPools::default());
+        pools.replace_platform(vec![platform_record("pk1", true)]);
+        let (outcome, _) = platform_call(&pools, "p/a", vec![rate_limited()]).await;
+        assert!(outcome.unwrap_err().is_retryable());
+        let (outcome, calls) = platform_call(&pools, "p/a", vec![]).await;
+        assert!(outcome.is_ok(), "no wait was asked for: the key is tried");
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_every_key_gives_benches_none_of_them() {
+        let pools = two_platform_keys();
+        let (outcome, calls) = platform_call(&pools, "p/a", vec![refused(403), refused(403)]).await;
+        assert!(matches!(
+            outcome,
+            Err(ProviderError::Upstream { status: 403, .. })
+        ));
+        assert_eq!(calls, 2);
+        // The next request, same model or not, reaches the provider.
+        for model in ["p/a", "p/b"] {
+            let (outcome, calls) = platform_call(&pools, model, vec![]).await;
+            assert!(outcome.is_ok());
+            assert_eq!(calls, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_another_key_does_not_give_benches_that_key_for_the_model() {
+        let pools = two_platform_keys();
+        let (outcome, calls) = platform_call(&pools, "p/a", vec![refused(403)]).await;
+        assert!(outcome.is_ok());
+        assert_eq!(calls, 2);
+        assert_eq!(pools.platform_status("pk1").0, "failing");
+        // pk1 is skipped for this model, whatever the cursor says.
+        for _ in 0..2 {
+            let (outcome, calls) = platform_call(&pools, "p/a", vec![refused(500)]).await;
+            assert_eq!(calls, 1);
+            assert!(outcome.is_err());
+        }
+        // And still used for another one: two refusals, so two keys tried.
+        let (_, calls) = platform_call(&pools, "p/b", vec![refused(403), refused(403)]).await;
+        assert_eq!(calls, 2);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_benched_for_every_model_and_is_not_a_rate_limit() {
+        let pools = two_platform_keys();
+        let (outcome, _) = platform_call(&pools, "p/a", vec![refused(401), refused(401)]).await;
+        assert!(outcome.is_err());
+        for model in ["p/a", "p/b"] {
+            let (outcome, calls) = platform_call(&pools, model, vec![]).await;
+            assert_eq!(calls, 0);
+            let error = outcome.unwrap_err();
+            assert!(
+                matches!(error, ProviderError::Upstream { status: 401, .. }),
+                "{error:?}"
+            );
+            assert!(!error.is_provider_fault() && !error.is_retryable());
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_are_spread_over_the_pool() {
+        let reg = registry(ProviderKind::Openai);
+        let pools = TeamPools::default();
+        let names = ["k1", "k2", "k3", "k4"];
+        pools.replace(names.iter().map(|k| record(k, "g")).collect(), &[]);
+        let served = futures::future::join_all((0..40).map(|_| async {
+            let ((), served) = keys_for(&pools, "g")
+                .attempt(
+                    &reg,
+                    0,
+                    called("p"),
+                    || async { Ok::<_, ProviderError>(()) },
+                    |_| async {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(())
+                    },
+                )
+                .await
+                .expect("served");
+            served
+        }))
+        .await;
+        for name in names {
+            let count = served
+                .iter()
+                .filter(|s| matches!(s, Served::Team { key_id } if key_id == name))
+                .count();
+            assert_eq!(count, 10, "{name}");
+        }
     }
 
     #[tokio::test]
@@ -1214,7 +1659,7 @@ mod tests {
                 key_id: "k2".into()
             }
         );
-        assert!(keys.has_usable_pool("p"));
+        assert!(keys.has_usable_pool("p", "p/m"));
     }
 
     #[tokio::test]
@@ -1237,7 +1682,7 @@ mod tests {
         assert!(
             matches!(err, ProviderError::TeamKeysExhausted { ref provider } if provider == "p")
         );
-        assert!(!keys.has_usable_pool("p"));
+        assert!(!keys.has_usable_pool("p", "p/m"));
         // A provider without a pool is refused for the rest of this request.
         let err = keys
             .attempt(
@@ -1408,7 +1853,7 @@ mod tests {
         keys.team = Some(entry);
         let unbench = || {
             let group = pools.group("g").expect("pool");
-            group["p"].keys[0].set_health(Health::Unused);
+            group["p"].keys[0].unbench();
         };
 
         team_attempt(&reg, &keys, 401).await;
@@ -1486,7 +1931,7 @@ mod tests {
         let mut keys = keys_for(&pools, "g");
         keys.team = Some(entry);
         let group = pools.group("g").expect("pool");
-        group["p"].keys[0].set_health(Health::Unused);
+        group["p"].keys[0].unbench();
         team_attempt(&reg, &keys, 401).await;
         assert_eq!(statuses(&operator), [] as [serde_json::Value; 0]);
     }
@@ -1496,9 +1941,9 @@ mod tests {
         let pools = Arc::new(TeamPools::default());
         pools.replace(vec![record("k1", "g")], &[]);
         let no_group = RequestKeys::new(&pools, None);
-        assert!(!no_group.has_usable_pool("p"));
+        assert!(!no_group.has_usable_pool("p", "p/m"));
         let other_group = keys_for(&pools, "h");
-        assert!(!other_group.has_usable_pool("p"));
+        assert!(!other_group.has_usable_pool("p", "p/m"));
 
         let vllm = registry(ProviderKind::Vllm);
         let keys = keys_for(&pools, "g");
@@ -1634,7 +2079,7 @@ mod tests {
         // A snapshot taken before the delete still holds both keys.
         assert_eq!(before.pool("p").map(|p| p.keys.len()), Some(2));
         pools.remove("g", "p", "k2");
-        assert!(!keys_for(&pools, "g").has_usable_pool("p"));
+        assert!(!keys_for(&pools, "g").has_usable_pool("p", "p/m"));
         pools.remove("nope", "p", "k2");
     }
 
@@ -1685,9 +2130,7 @@ mod tests {
         // Every key benched: the link runs on the platform key, or refuses.
         if let Some(pool) = pools.group("g").and_then(|g| g.get("p").cloned()) {
             for key in &pool.keys {
-                key.set_health(Health::RateLimited {
-                    until_ms: now_ms() + 60_000,
-                });
+                key.rate_limited("m", Some(MAX_RATE_LIMIT_BENCH));
             }
         }
         let mut links = vec![link("p")];

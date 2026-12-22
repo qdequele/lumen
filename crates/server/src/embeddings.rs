@@ -157,7 +157,7 @@ pub async fn embeddings(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_embed_input(&req);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
+    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name, &primary) {
         0.0
     } else {
         pricing.token_cost(&primary, estimated_input, 0)

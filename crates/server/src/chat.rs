@@ -143,7 +143,7 @@ pub async fn chat(
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_chat_prompt(&req);
     let reserved_output = reserved_output_tokens(&decision, &req);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
+    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name, &primary) {
         0.0
     } else {
         pricing.token_cost(&primary, estimated_input, reserved_output)

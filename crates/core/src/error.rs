@@ -161,6 +161,19 @@ pub enum ProviderError {
         provider: String,
     },
 
+    /// No key of the provider's platform pool (ADR 019) can serve the model
+    /// right now, and at least one only waits for a rate limit to pass.
+    /// Decided by the gateway without calling upstream: never retried, never
+    /// a provider fault (the breaker is untouched); a fallback chain may move
+    /// on under its `rate_limited` trigger. Maps to LM-3001.
+    #[error("every platform key for provider '{provider}' is rate-limited")]
+    PlatformKeysRateLimited {
+        /// The provider whose platform pool is exhausted.
+        provider: String,
+        /// When the first key may serve again.
+        retry_after: Option<Duration>,
+    },
+
     /// The provider has a platform key pool (ADR 019) but every key of it is
     /// disabled. The pool replaces the deployment's configured key, so no
     /// key is left to serve the request. Decided by the gateway: never
@@ -198,6 +211,7 @@ impl ProviderError {
             | ProviderError::ContextLengthExceeded { .. }
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
+            | ProviderError::PlatformKeysRateLimited { .. }
             | ProviderError::PlatformKeysDisabled { .. } => false,
         }
     }
@@ -239,6 +253,7 @@ impl ProviderError {
             | ProviderError::ContextLengthExceeded { .. }
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
+            | ProviderError::PlatformKeysRateLimited { .. }
             | ProviderError::PlatformKeysDisabled { .. } => false,
         }
     }
@@ -250,6 +265,7 @@ impl ProviderError {
     pub const fn retry_after(&self) -> Option<Duration> {
         match self {
             ProviderError::RateLimited { retry_after, .. }
+            | ProviderError::PlatformKeysRateLimited { retry_after, .. }
             | ProviderError::Upstream { retry_after, .. } => *retry_after,
             _ => None,
         }
@@ -771,6 +787,10 @@ impl GatewayError {
                 provider: p_or(provider, p),
             },
             ProviderError::RateLimited {
+                provider: p,
+                retry_after,
+            }
+            | ProviderError::PlatformKeysRateLimited {
                 provider: p,
                 retry_after,
             } => GatewayError::UpstreamRateLimited {

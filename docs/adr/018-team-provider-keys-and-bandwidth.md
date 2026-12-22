@@ -99,3 +99,9 @@ on a migrated database. If one is forced to run, it ignores the pools: BYOK
 teams would be served on the platform's keys and billed tokens. So roll back
 by disabling BYOK (the per-pool fallback flag cannot help), rather than by
 downgrading the binary.
+
+## Amendment 2026-12-22 - bench rules
+
+The bench rules of decision 2 are replaced by the ones of the
+[ADR 019 amendment](019-platform-provider-key-pools.md#amendment-2026-12-22---a-bench-as-narrow-as-its-cause),
+which team and platform pools share.

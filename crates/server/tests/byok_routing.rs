@@ -1530,3 +1530,44 @@ async fn a_projects_keys_use_its_project_group_team_keys_only() {
     assert_eq!(hits(&a, TEAM_1).await, 1);
     assert_eq!(hits(&a, TEAM_2).await, 1);
 }
+
+/// A platform pool with no usable key answers with the cause, without calling
+/// upstream and without opening the breaker of the model.
+#[tokio::test]
+async fn an_exhausted_platform_pool_names_its_cause_and_never_opens_the_breaker() {
+    for (template, status, code, retry_after) in [
+        (ResponseTemplate::new(401), 502, "LM-3003", false),
+        (
+            ResponseTemplate::new(429).insert_header("retry-after", "86400"),
+            429,
+            "LM-3001",
+            true,
+        ),
+    ] {
+        let (a, b) = servers().await;
+        mount(&a, "/chat/completions", "sk-pool-ONE-secret-1111", template).await;
+        let h = harness(&a, &b).await;
+        h.add_platform_key("a", "sk-pool-ONE-secret-1111").await;
+        for n in 0..8 {
+            let resp = reqwest::Client::new()
+                .post(format!("{}/v1/chat/completions", h.base))
+                .bearer_auth(&h.key_b)
+                .json(&json!({ "model": "a/model-a", "messages": [{ "role": "user", "content": "hi" }] }))
+                .send()
+                .await
+                .expect("send");
+            assert_eq!(resp.status().as_u16(), status, "request {n}");
+            if retry_after && n > 0 {
+                let wait: u64 = resp.headers()["retry-after"]
+                    .to_str()
+                    .expect("ascii")
+                    .parse()
+                    .expect("seconds");
+                assert!((1..=60).contains(&wait), "{wait}");
+            }
+            let body = resp.text().await.expect("body");
+            assert!(body.contains(code), "request {n}: {body}");
+        }
+        assert_eq!(hits(&a, "sk-pool-ONE-secret-1111").await, 1);
+    }
+}

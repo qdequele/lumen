@@ -52,7 +52,7 @@ retried on a fallback before surfacing.
 
 | Code      | HTTP | Meaning                                                        |
 |-----------|------|----------------------------------------------------------------|
-| `LM-3001` | 429  | An upstream provider rate limited the request.                 |
+| `LM-3001` | 429  | An upstream provider rate limited the request, or every platform key of the provider (ADR 019) that could serve the model is waiting for a rate limit to pass; `Retry-After` is then when the first one is free. A pool whose keys were all rejected answers `LM-3003` with the provider's status instead. |
 | `LM-3002` | 502  | An upstream provider returned an unparseable/malformed response. Also a response that parses but cannot be matched to the request: an embeddings response whose vector count differs from the input count, or whose `index` values in a sub-batch are not exactly `0..n`; a rerank response with an `index` out of range or repeated; a `choice` rerank remap answer with no option probabilities to rank by. Also an OCR success that carries no result (`POST /v1/ocr`, [OCR](ocr.md#errors)): a Mistral answer with no `pages`, a Textract answer with neither `Blocks` nor `DocumentMetadata`, a Document AI answer with no `document` (or one with neither text nor pages), a chat-backed model's reply with no choice, and a document service answer whose page ranges cover its text more than twice; never an empty page that is counted and billed. A `succeeded` Azure Document Intelligence analysis with no `analyzeResult`, or one with no `content` or no page, is `LM-3003` (502, naming the provider). |
 | `LM-3003` | 502  | An upstream provider returned an error status. Also a Cloudflare Workers AI decisions call answered HTTP 200 with `success: false` (the upstream `errors[].message` is kept out of the client response), and a Perplexity 413 (body over 32 MiB) or 504 (no answer within about 60 s; the 504 is retryable). For an upstream 4xx, the provider's own message is usually in the preceding `upstream returned an error` log line (field `upstream_error`, same `request_id`; bounded, credentials redacted, never sent to the client). That line is absent when the upstream body carries no JSON message string. |
 | `LM-3004` | 503  | The upstream provider could not be reached at all (DNS failure, connection refused, TLS error), as opposed to answering with an error status. An exhausted fallback chain does not turn into this code: it returns the last link's own error. |
@@ -90,9 +90,9 @@ The mapping between a failure and the code that eventually surfaces:
   a group's team keys (BYOK) has its own breaker, apart from the platform
   key's, so one never opens the other.
 - **`LM-3021` (429)** - the caller's group brought its own keys for the
-  provider and none is usable right now (rate-limited keys are benched for
-  `max(Retry-After, 30s)`, keys the provider rejects with 401/402/403 for
-  10 minutes). Decided by the gateway, so it is never retried and never counts
+  provider and none is usable for this model right now (each is rate-limited,
+  rejected or refused, see
+  [Team provider keys](providers.md#team-provider-keys-byok)). Decided by the gateway, so it is never retried and never counts
   against the circuit breaker. A fallback chain may move on under its
   `rate_limited` trigger, but a later link only runs if the group also serves
   it with its own keys: with the fallback off, no link reaches the platform's
