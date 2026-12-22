@@ -74,11 +74,12 @@ advertised. The three timeouts (`LM-3011` first-token, `LM-3012` connect,
 
 The `3xxx` codes are what a client sees only *after* the resilience machinery
 has given up. Before surfacing, a retryable failure (`LM-3001` 429,
-`LM-3003` 5xx, `LM-3005`/`LM-3012` timeouts) is retried with exponential
+`LM-3003` 5xx, `LM-3004`, the `LM-3012` connect timeout) is retried with exponential
 backoff (floored at a 429/503 `Retry-After` or a Hugging Face loading
 `estimated_time`; a hint above `retry_after_max_ms`, or a wait that would end
 past the total timeout, is not waited for and the `LM-3001`/`LM-3003` surfaces
-at once, see [ADR 021](adr/021-upstream-cold-start-retry.md)), then the request fails over to the next target of the virtual model (its `fallback_on` triggers decide which failures move on, see [Virtual models](virtual-models.md#3-fallback_on-triggers)).
+at once, see [ADR 021](adr/021-upstream-cold-start-retry.md)). A call that was
+sent and timed out (`LM-3005`, `LM-3011`) is not retried. Then the request fails over to the next target of the virtual model (its `fallback_on` triggers decide which failures move on, see [Virtual models](virtual-models.md#3-fallback_on-triggers)).
 The mapping between a failure and the code that eventually surfaces:
 
 - **`LM-3020` (503)** - the chain reached a link whose circuit is open and
@@ -120,9 +121,9 @@ The mapping between a failure and the code that eventually surfaces:
   being called when the deadline fired, and that link's circuit breaker
   records a failure.
 - **`LM-3011` / `LM-3012` (504)** - first-token and connect timeouts. A connect
-  timeout is retried before it surfaces, and so is a first-token timeout while
-  opening a stream. A non-streaming call is not sent again to the target it
-  timed out on; a fallback target is still tried. The timed-out call is
+  timeout is retried before it surfaces. After a first-token timeout the call,
+  streaming or not, is not sent again to the same target; a fallback target is
+  still tried. The timed-out call is
   settled at an input estimate
   ([ADR 030](adr/030-settling-unfinished-calls.md)).
 

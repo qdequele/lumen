@@ -75,11 +75,12 @@ earlier messages, at admission as at settlement.
 
 ### 5. A timed-out attempt is not repeated on the same target
 
-A non-streaming call that ran into the gateway's first-token, total or
-read timeout is not retried on the same target: the first call is still
-running at the provider, and a second one would take as long and cost as much.
-Moving to another target of the chain stays allowed. A connect timeout is
-still retried, since nothing was sent, and so is opening a stream.
+A call that ran into the gateway's first-token, total or read timeout is not
+retried on the same target, whether it asked for a whole answer or for a
+stream: the first call is still running at the provider, and a second one would
+take as long and cost as much. Moving to another target of the chain stays
+allowed. A connect timeout is still retried, since the provider never got the
+request.
 
 ### 6. Shutdown and crash
 

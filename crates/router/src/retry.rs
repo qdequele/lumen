@@ -132,14 +132,13 @@ fn jitter01() -> f64 {
 /// timeout and passes that `deadline` here, so a backoff that would end past it
 /// is never started (the upstream error is returned instead of a certain total
 /// timeout). A failure whose wait hint exceeds [`RetryPolicy::max_retry_after`]
-/// is returned at once, and so is a retryable one `may_retry` turns down (a
-/// timeout whose call may still be running, ADR 030). Cancellation (client
+/// is returned at once, and so is a first-token or read timeout: the call may
+/// still be running, and billed, at the provider (ADR 030). Cancellation (client
 /// disconnect) aborts immediately, mid-attempt or mid-backoff.
 pub async fn retry<F, Fut, T>(
     policy: &RetryPolicy,
     cancel: &CancellationToken,
     deadline: Option<Instant>,
-    may_retry: impl Fn(&ProviderError) -> bool,
     mut attempt_fn: F,
 ) -> Result<T, ProviderError>
 where
@@ -157,7 +156,7 @@ where
                 let next_attempt = failed + 1;
                 if !error.is_retryable()
                     || next_attempt >= policy.max_attempts
-                    || !may_retry(&error)
+                    || error.is_outcome_unknown()
                 {
                     return Err(error);
                 }
@@ -253,27 +252,21 @@ mod tests {
     async fn retries_until_success_then_stops() {
         let calls = AtomicU32::new(0);
         let cancel = CancellationToken::new();
-        let result = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if n < 2 {
-                        Err(ProviderError::Upstream {
-                            provider: "p".to_owned(),
-                            status: 500,
-                            retryable: true,
-                            retry_after: None,
-                        })
-                    } else {
-                        Ok::<u32, ProviderError>(n)
-                    }
+        let result = retry(&policy(), &cancel, None, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n < 2 {
+                    Err(ProviderError::Upstream {
+                        provider: "p".to_owned(),
+                        status: 500,
+                        retryable: true,
+                        retry_after: None,
+                    })
+                } else {
+                    Ok::<u32, ProviderError>(n)
                 }
-            },
-        )
+            }
+        })
         .await;
         assert_eq!(result.unwrap(), 2);
         assert_eq!(calls.load(Ordering::SeqCst), 3, "500,500,200 → three calls");
@@ -283,17 +276,11 @@ mod tests {
     async fn backoff_delays_are_actually_waited() {
         let start = Instant::now();
         let cancel = CancellationToken::new();
-        let _ = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || async {
-                Err::<(), _>(ProviderError::Timeout {
-                    provider: "p".to_owned(),
-                })
-            },
-        )
+        let _ = retry(&policy(), &cancel, None, || async {
+            Err::<(), _>(ProviderError::ConnectTimeout {
+                provider: "p".to_owned(),
+            })
+        })
         .await;
         // Two backoffs (after attempts 1 and 2), each ≥ exp/2 = 100 ms, 200 ms.
         assert!(
@@ -309,25 +296,19 @@ mod tests {
         let start = Instant::now();
         let cancel = CancellationToken::new();
         let calls = AtomicU32::new(0);
-        let result = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if n == 0 {
-                        Err(ProviderError::RateLimited {
-                            provider: "p".to_owned(),
-                            retry_after: Some(Duration::from_secs(3)),
-                        })
-                    } else {
-                        Ok::<u32, ProviderError>(n)
-                    }
+        let result = retry(&policy(), &cancel, None, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(ProviderError::RateLimited {
+                        provider: "p".to_owned(),
+                        retry_after: Some(Duration::from_secs(3)),
+                    })
+                } else {
+                    Ok::<u32, ProviderError>(n)
                 }
-            },
-        )
+            }
+        })
         .await;
         assert_eq!(result.unwrap(), 1);
         assert!(
@@ -341,23 +322,17 @@ mod tests {
     async fn client_4xx_is_never_retried() {
         let calls = AtomicU32::new(0);
         let cancel = CancellationToken::new();
-        let result: Result<(), _> = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async {
-                    Err(ProviderError::Upstream {
-                        provider: "p".to_owned(),
-                        status: 400,
-                        retryable: false,
-                        retry_after: None,
-                    })
-                }
-            },
-        )
+        let result: Result<(), _> = retry(&policy(), &cancel, None, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                Err(ProviderError::Upstream {
+                    provider: "p".to_owned(),
+                    status: 400,
+                    retryable: false,
+                    retry_after: None,
+                })
+            }
+        })
         .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 1, "4xx must not retry");
@@ -372,17 +347,11 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
             child.cancel();
         });
-        let result: Result<(), _> = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || async {
-                Err(ProviderError::Unavailable {
-                    provider: "p".to_owned(),
-                })
-            },
-        )
+        let result: Result<(), _> = retry(&policy(), &cancel, None, || async {
+            Err(ProviderError::Unavailable {
+                provider: "p".to_owned(),
+            })
+        })
         .await;
         assert!(matches!(result, Err(ProviderError::Cancelled)));
     }
@@ -393,22 +362,16 @@ mod tests {
         let start = Instant::now();
         let cancel = CancellationToken::new();
         let calls = AtomicU32::new(0);
-        let result = retry(
-            &policy(),
-            &cancel,
-            None,
-            |_| true,
-            || {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                async move {
-                    if n == 0 {
-                        Err(unavailable_503(Some(Duration::from_secs(20))))
-                    } else {
-                        Ok::<u32, ProviderError>(n)
-                    }
+        let result = retry(&policy(), &cancel, None, || {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(unavailable_503(Some(Duration::from_secs(20))))
+                } else {
+                    Ok::<u32, ProviderError>(n)
                 }
-            },
-        )
+            }
+        })
         .await;
         assert_eq!(result.unwrap(), 1);
         assert!(start.elapsed() >= Duration::from_secs(20));
@@ -423,16 +386,10 @@ mod tests {
             max_retry_after: Duration::from_secs(30),
             ..policy()
         };
-        let result: Result<(), _> = retry(
-            &p,
-            &cancel,
-            None,
-            |_| true,
-            || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { Err(unavailable_503(Some(Duration::from_secs(120)))) }
-            },
-        )
+        let result: Result<(), _> = retry(&p, &cancel, None, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(unavailable_503(Some(Duration::from_secs(120)))) }
+        })
         .await;
         assert!(matches!(
             result,
@@ -442,16 +399,10 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::ZERO, "and no wait");
         // Exactly at the cap is still waited for.
         let calls = AtomicU32::new(0);
-        let _: Result<(), _> = retry(
-            &p,
-            &cancel,
-            None,
-            |_| true,
-            || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { Err(unavailable_503(Some(Duration::from_secs(30)))) }
-            },
-        )
+        let _: Result<(), _> = retry(&p, &cancel, None, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(unavailable_503(Some(Duration::from_secs(30)))) }
+        })
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
@@ -462,16 +413,10 @@ mod tests {
         let cancel = CancellationToken::new();
         let calls = AtomicU32::new(0);
         let deadline = Some(start + Duration::from_secs(5));
-        let result: Result<(), _> = retry(
-            &policy(),
-            &cancel,
-            deadline,
-            |_| true,
-            || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { Err(unavailable_503(Some(Duration::from_secs(10)))) }
-            },
-        )
+        let result: Result<(), _> = retry(&policy(), &cancel, deadline, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(unavailable_503(Some(Duration::from_secs(10)))) }
+        })
         .await;
         // The real cause comes back at once, not a sleep into the deadline.
         assert!(matches!(
@@ -483,16 +428,10 @@ mod tests {
 
         // A short backoff that fits before the deadline still runs.
         let calls = AtomicU32::new(0);
-        let _: Result<(), _> = retry(
-            &policy(),
-            &cancel,
-            deadline,
-            |_| true,
-            || {
-                calls.fetch_add(1, Ordering::SeqCst);
-                async { Err(unavailable_503(None)) }
-            },
-        )
+        let _: Result<(), _> = retry(&policy(), &cancel, deadline, || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Err(unavailable_503(None)) }
+        })
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }

@@ -64,12 +64,6 @@ pub struct Link {
 pub struct ExecConfig {
     /// Retry policy applied per link.
     pub retry: RetryPolicy,
-    /// Whether an attempt whose outcome is unknown (a first-token or read
-    /// timeout) is sent again to the same link. Only right while opening a
-    /// stream: a whole call that timed out may still be running, and billed,
-    /// at the provider, and a second one would take as long (ADR 030). The
-    /// fallbacks are tried either way.
-    pub retry_timeouts: bool,
     /// Per-attempt first-token deadline (whole call for non-streaming; time to
     /// the opened stream for streaming). A link's own
     /// [`Link::first_token`] takes precedence.
@@ -258,9 +252,7 @@ where
         });
         let first_token = link.first_token.unwrap_or(config.first_token);
         let policy = link.retry.unwrap_or(config.retry);
-        let may_retry =
-            |error: &ProviderError| config.retry_timeouts || !error.is_outcome_unknown();
-        let outcome = retry(&policy, cancel, Some(deadline), may_retry, || {
+        let outcome = retry(&policy, cancel, Some(deadline), || {
             // Invoke the call synchronously so the returned future is owned and
             // does not hold a borrow of `call` across the await (which an FnMut
             // closure cannot let escape).
@@ -389,7 +381,6 @@ mod tests {
                 max: Duration::from_secs(5),
                 ..RetryPolicy::default()
             },
-            retry_timeouts: true,
             first_token: Duration::from_secs(30),
             total: Duration::from_secs(600),
         }
@@ -456,36 +447,31 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 
-    // ADR 030: a whole call that timed out may still be running at the
-    // provider, so only the fallback is tried; a connect timeout never left.
+    // ADR 030: a call that timed out may still be running at the provider, so
+    // only the fallback is tried; one that could not connect never left.
     #[tokio::test(start_paused = true)]
     async fn a_timed_out_call_goes_to_the_fallback_and_never_back_to_its_target() {
         let chain = links(&[("openai", "gpt-4o"), ("anthropic", "claude")]);
-        let whole_call = ExecConfig {
-            retry_timeouts: false,
-            ..config(3)
-        };
-        for (connect, stream, primary_calls) in
-            [(false, false, 1), (true, false, 3), (false, true, 3)]
-        {
+        // A read timeout, then a first-token one (30 s in `config`).
+        for (connect, after, primary_calls) in [(false, 20, 1), (false, 40, 1), (true, 5, 3)] {
             let cb = breakers();
             let cancel = CancellationToken::new();
             let calls = AtomicUsize::new(0);
-            let exec = if stream { config(3) } else { whole_call };
-            let out = execute(&chain, &cb, &exec, &cancel, |i| {
+            let out = execute(&chain, &cb, &config(3), &cancel, |i| {
                 if i == 0 {
                     calls.fetch_add(1, Ordering::SeqCst);
                 }
                 async move {
-                    let provider = "openai".to_owned();
-                    match (i, connect) {
-                        (0, true) => Err(ProviderError::ConnectTimeout { provider }),
-                        (0, false) => {
-                            tokio::time::sleep(Duration::from_secs(40)).await;
-                            Err(ProviderError::Timeout { provider })
-                        }
-                        _ => Ok("fallback"),
+                    if i == 1 {
+                        return Ok("fallback");
                     }
+                    tokio::time::sleep(Duration::from_secs(after)).await;
+                    let provider = "openai".to_owned();
+                    Err(if connect {
+                        ProviderError::ConnectTimeout { provider }
+                    } else {
+                        ProviderError::Timeout { provider }
+                    })
                 }
             })
             .await
@@ -608,7 +594,6 @@ mod tests {
         let cancel = CancellationToken::new();
         let cfg = ExecConfig {
             retry: RetryPolicy::never(),
-            retry_timeouts: true,
             first_token: Duration::from_secs(30),
             total: Duration::from_millis(100),
         };
@@ -643,11 +628,23 @@ mod tests {
         }
     }
 
+    /// Link 0 fails at once, link 1 times out connecting after `ms`.
+    async fn primary_fails_fallback_cannot_connect(i: usize, ms: u64) -> Result<(), ProviderError> {
+        if i == 0 {
+            return Err(upstream_500());
+        }
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        Err(ProviderError::ConnectTimeout {
+            provider: "anthropic".to_owned(),
+        })
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_total_timeout_names_and_charges_the_link_in_flight() {
-        // The primary fails at once; the fallback outlives its first-token
-        // timeout (40 ms, retried) until the total timeout. LM-3013 names the
-        // fallback, and its breaker (threshold 1 here) records the failure.
+        // The primary fails at once; the fallback cannot connect, attempt
+        // after attempt, past its first-token timeout (40 ms) and until the
+        // total one. LM-3013 names the fallback, and its breaker (threshold 1
+        // here) records the failure.
         let chain = links(&[("openai", "gpt-4o"), ("anthropic", "claude")]);
         let cb = fragile_breakers();
         let cfg = ExecConfig {
@@ -657,17 +654,12 @@ mod tests {
                 max: Duration::from_millis(1),
                 ..RetryPolicy::default()
             },
-            retry_timeouts: true,
             first_token: Duration::from_millis(40),
             total: Duration::from_millis(100),
         };
-        let err = execute(
-            &chain,
-            &cb,
-            &cfg,
-            &CancellationToken::new(),
-            primary_fails_fallback_hangs,
-        )
+        let err = execute(&chain, &cb, &cfg, &CancellationToken::new(), |i| {
+            primary_fails_fallback_cannot_connect(i, 30)
+        })
         .await
         .unwrap_err();
         assert!(
@@ -677,7 +669,7 @@ mod tests {
         assert_eq!(
             cb.get("anthropic", "claude").state(),
             crate::circuit::CircuitState::Open,
-            "the hanging link is charged"
+            "the link in flight is charged"
         );
     }
 
@@ -690,7 +682,6 @@ mod tests {
         let cb = fragile_breakers();
         let cfg = ExecConfig {
             retry: RetryPolicy::never(),
-            retry_timeouts: true,
             first_token: Duration::from_secs(30),
             total: Duration::from_millis(100),
         };
@@ -739,7 +730,6 @@ mod tests {
         let cb = fragile_breakers();
         let cfg = ExecConfig {
             retry: RetryPolicy::never(),
-            retry_timeouts: true,
             first_token: Duration::from_secs(30),
             total: Duration::from_millis(100),
         };
@@ -752,7 +742,7 @@ mod tests {
                 if i == 0 {
                     tokio::time::sleep(Duration::from_millis(80)).await;
                 }
-                primary_fails_fallback_hangs(i).await
+                primary_fails_fallback_cannot_connect(i, 6).await
             },
         )
         .await
@@ -776,7 +766,6 @@ mod tests {
         tokio::time::advance(BreakerConfig::default().cooldown + Duration::from_secs(1)).await;
         let cfg = ExecConfig {
             retry: RetryPolicy::never(),
-            retry_timeouts: true,
             first_token: Duration::from_secs(30),
             total: Duration::from_millis(100),
         };
@@ -812,7 +801,6 @@ mod tests {
         let cancel = CancellationToken::new();
         let cfg = ExecConfig {
             retry: RetryPolicy::never(),
-            retry_timeouts: true,
             first_token: Duration::from_millis(50),
             total: Duration::from_secs(600),
         };

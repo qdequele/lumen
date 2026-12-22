@@ -134,10 +134,7 @@ pub async fn chat(
         &decision,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
-    let mut exec = state.resilience.exec_config(&primary);
-    // Opening a stream that stayed silent is tried again: no output was
-    // produced yet (ADR 005). A whole completion is not (ADR 030).
-    exec.retry_timeouts = req.stream;
+    let exec = state.resilience.exec_config(&primary);
     // Each link is retried on its own provider's policy (ADR 021).
     state.resilience.apply_retry_overrides(&mut links);
 

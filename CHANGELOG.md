@@ -38,8 +38,9 @@ All notable changes to LUMEN are documented here. The format is based on
   provider refused, or that was never sent, still costs nothing, and so does
   any call on a team's own key. Such a call has its own `usage_log` row (`504`
   or `499`), so a request that timed out and fell back can have two rows.
-- A non-streaming call that ran into the first-token or read timeout is no
-  longer sent again to the same target. Fallback targets are still tried.
+- A call that ran into the first-token or read timeout is not sent again to the
+  same target, whether it streams or not. Fallback targets are still tried, and
+  a connection that failed or timed out is still retried.
 - The local input estimate of a chat request, used for admission and when the
   provider reports no usage, now counts tool definitions and earlier tool
   calls.

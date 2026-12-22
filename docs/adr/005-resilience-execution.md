@@ -407,10 +407,11 @@ one more reason a provider call takes longer, not a second resilience layer.
 
 [ADR 030](030-settling-unfinished-calls.md) section 5. A first-token or read
 timeout stays retryable as a class (`is_retryable()`, the breaker and the
-fallback triggers are unchanged), but the retry loop no longer sends a
-non-streaming call again to the target it timed out on
-(`ExecConfig::retry_timeouts`), and neither does the sub-batch retry. Connect
-timeouts and stream openings are retried as before.
+fallback triggers are unchanged), but neither the retry loop nor the sub-batch
+retry sends a call again to the target it timed out on, and that includes a
+stream that did not open in time: the provider has the request and may be
+working on it. Connect timeouts are retried as before, and so is a stream that
+opened and closed with no content.
 
 ## Amendment 2026-12-22: a started stream has an idle timeout
 

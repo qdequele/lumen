@@ -218,9 +218,9 @@ impl ProviderError {
 
     /// Whether the request may have been served although no answer came back:
     /// the gateway stopped waiting, or the client left. Such a call is settled
-    /// at an estimate instead of being refunded, and a non-streaming one is not
-    /// sent again to the same target (ADR 030). Every other error is either an
-    /// answer from the provider or a call that never reached it.
+    /// at an estimate, and not sent again to the same target (ADR 030). Every
+    /// other error is either an answer from the provider or a call that never
+    /// reached it.
     #[must_use]
     pub const fn is_outcome_unknown(&self) -> bool {
         matches!(

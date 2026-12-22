@@ -293,9 +293,9 @@ mode = "heuristic"                # "heuristic" (default) or "accurate"
 # Face loading 503. A hint above `retry_after_max_ms` is not waited for (the
 # error is returned or failed over at once), and no wait starts that would end
 # past the total timeout (ADR 021). While streaming, a retry happens only if
-# no chunk has yet reached the client. A non-streaming call that ran into the
-# first-token or read timeout is not sent again to the same target (the
-# provider may still be running and billing it); a fallback target still is.
+# no chunk has yet reached the client. A call, streaming or not, that ran into
+# the first-token or read timeout is not sent again to the same target (the
+# provider may still be running and billing it); a fallback target is tried.
 # All four retry knobs can be overridden per provider (see the ollama-local
 # block).
 # An embeddings request split into several upstream calls (more inputs than

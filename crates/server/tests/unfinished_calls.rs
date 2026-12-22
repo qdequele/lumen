@@ -317,6 +317,32 @@ async fn a_timed_out_call_is_sent_once_and_settled_once() {
 }
 
 #[tokio::test]
+async fn a_stream_that_never_opened_is_asked_for_once_per_target() {
+    let slow = mock(silent()).await;
+    let gw = gateway(&slow.uri(), &slow.uri(), 60_000, 100).await;
+    let base = gw.spawn().await;
+    let mut body = chat("main/chat");
+    body["stream"] = json!(true);
+    let resp = gw
+        .post(&base, "/v1/chat/completions", &body)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 504);
+    assert_eq!(slow.received_requests().await.expect("calls").len(), 1);
+    assert_eq!(gw.entry.spent_micro(), CHAT_INPUT * DOLLAR);
+    // The next target of a virtual model is still tried, once too.
+    body["model"] = json!("team/chat");
+    let resp = gw
+        .post(&base, "/v1/chat/completions", &body)
+        .send()
+        .await
+        .expect("send");
+    assert_eq!(resp.status(), 504);
+    assert_eq!(slow.received_requests().await.expect("calls").len(), 3);
+}
+
+#[tokio::test]
 async fn a_call_cut_by_the_total_timeout_is_settled_too() {
     let upstream = mock(silent()).await;
     let gw = gateway(&upstream.uri(), &upstream.uri(), 300, 60_000).await;
