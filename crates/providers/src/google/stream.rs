@@ -14,8 +14,8 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    completion_id, map_finish_reason, new_tool_call_id_prefix, prompt_block_error, with_thought_signature,
-    GeminiPromptFeedback, GeminiUsage,
+    completion_id, map_finish_reason, new_tool_call_id_prefix, prompt_block_error,
+    with_thought_signature, GeminiPromptFeedback, GeminiUsage,
 };
 use crate::chat::{SseTranslator, StreamItem};
 use crate::sse::SseEvent;
@@ -23,7 +23,8 @@ use crate::sse::SseEvent;
 /// Translator state for one Gemini stream. Bounded by construction.
 pub(super) struct GoogleTranslator {
     /// The completion id every chunk carries: the first fragment's
-    /// `responseId`, else a synthesized one. Empty until then.
+    /// `responseId`, else a synthesized one. Empty until the initial
+    /// `role: assistant` chunk is emitted.
     id: String,
     /// When the stream was opened (Gemini sends no creation timestamp).
     created: u64,
@@ -31,8 +32,6 @@ pub(super) struct GoogleTranslator {
     model: String,
     /// The provider instance name, for error attribution.
     provider_name: String,
-    /// Whether the initial `role: assistant` chunk was emitted yet.
-    started: bool,
     /// Set once a `finishReason` was seen; later events are ignored.
     finished: bool,
     /// Next OpenAI tool-call index to allocate (Gemini has no block indices).
@@ -54,7 +53,6 @@ impl GoogleTranslator {
             created: crate::mapping::unix_timestamp(),
             model: requested_model.to_owned(),
             provider_name: provider_name.to_owned(),
-            started: false,
             finished: false,
             next_tool_index: 0,
             tool_call_id_prefix: new_tool_call_id_prefix(),
@@ -81,6 +79,28 @@ impl GoogleTranslator {
             }],
             usage,
         }
+    }
+
+    /// The OpenAI `finish_reason` of a fragment, noting what it carries.
+    /// Latches the stream when the generation failed ([`map_finish_reason`]).
+    fn finish_reason(
+        &mut self,
+        candidate: &GeminiStreamCandidate,
+    ) -> Result<Option<String>, ProviderError> {
+        let parts = &candidate.content.parts;
+        self.saw_text |= parts.iter().any(|p| !p.text.is_empty());
+        self.saw_tool_call |= parts.iter().any(|p| p.function_call.is_some());
+        let finish = map_finish_reason(
+            &self.provider_name,
+            candidate.finish_reason.as_deref(),
+            self.saw_text || self.saw_tool_call,
+        )
+        .inspect_err(|_| self.finished = true)?;
+        // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
+        if self.saw_tool_call && finish.as_deref() == Some("stop") {
+            return Ok(Some("tool_calls".to_owned()));
+        }
+        Ok(finish)
     }
 
     /// A delta carrying only a `tool_calls` array.
@@ -128,30 +148,14 @@ impl SseTranslator for GoogleTranslator {
 
         // A failed generation is an error too, also decided before any chunk.
         let candidate = parsed.candidates.into_iter().next();
-        let mut finish = None;
-        if let Some(candidate) = &candidate {
-            let parts = &candidate.content.parts;
-            self.saw_text |= parts.iter().any(|p| !p.text.is_empty());
-            self.saw_tool_call |= parts.iter().any(|p| p.function_call.is_some());
-            finish = map_finish_reason(
-                &self.provider_name,
-                candidate.finish_reason.as_deref(),
-                self.saw_text || self.saw_tool_call,
-            )
-            .inspect_err(|_| self.finished = true)?;
-        }
-        // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
-        if self.saw_tool_call && finish.as_deref() == Some("stop") {
-            finish = Some("tool_calls".to_owned());
-        }
-
-        if self.id.is_empty() {
-            self.id = completion_id(parsed.response_id);
-        }
+        let finish = match &candidate {
+            Some(candidate) => self.finish_reason(candidate)?,
+            None => None,
+        };
 
         let mut items = Vec::new();
-        if !self.started {
-            self.started = true;
+        if self.id.is_empty() {
+            self.id = completion_id(parsed.response_id);
             items.push(StreamItem::Chunk(self.chunk(
                 ChatDelta {
                     role: Some("assistant".to_owned()),
@@ -604,8 +608,7 @@ mod tests {
                 .translate(&event(json!({
                     "error": { "code": code, "message": "SECRET", "status": "X" }
                 })))
-                .err()
-                .expect("an error, not a role chunk");
+                .expect_err("an error, not a role chunk");
             assert_eq!(
                 matches!(err, ProviderError::RateLimited { .. }),
                 rate_limited,
@@ -618,7 +621,7 @@ mod tests {
                     json!({ "candidates": [{ "content": { "parts": [{ "text": "x" }] } }] }),
                 ))
                 .unwrap();
-            assert!(after.is_empty());
+            assert_eq!(after.len(), 0);
         }
     }
 
@@ -659,7 +662,7 @@ mod tests {
                 .iter()
                 .filter_map(|i| match i {
                     StreamItem::Chunk(c) => Some(c),
-                    _ => None,
+                    StreamItem::Done => None,
                 })
                 .collect();
             assert!(chunks.len() >= 3);

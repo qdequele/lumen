@@ -29,8 +29,8 @@
 
 use async_trait::async_trait;
 use lumen_core::{
-    ImageData, ImageEditRequest, ImageInput, ImageInputTokensDetails, ImageProvider, ImageRequest, ImageResponse,
-    ImageUsage, ProviderError,
+    ImageData, ImageEditRequest, ImageInput, ImageInputTokensDetails, ImageProvider, ImageRequest,
+    ImageResponse, ImageUsage, ProviderError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};

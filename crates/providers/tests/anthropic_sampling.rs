@@ -164,12 +164,7 @@ async fn sampling_follows_what_the_model_accepts() {
             Some(0.5),
             json!({ "top_p": 0.5 }),
         ),
-        (
-            "my-claude",
-            Some(0.5),
-            None,
-            json!({ "temperature": 0.5 }),
-        ),
+        ("my-claude", Some(0.5), None, json!({ "temperature": 0.5 })),
     ] {
         let mut req = request();
         req.model = model.to_owned();
@@ -186,8 +181,7 @@ async fn sampling_follows_what_the_model_accepts() {
         }
 
         // Strict refuses exactly what lenient changed.
-        let changed =
-            json!(temperature) != body["temperature"] || json!(top_p) != body["top_p"];
+        let changed = json!(temperature) != body["temperature"] || json!(top_p) != body["top_p"];
         let strict = provider(&upstream, true)
             .chat(req, CancellationToken::new())
             .await;

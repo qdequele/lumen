@@ -519,7 +519,9 @@ mod tests {
     #[test]
     fn combinators_and_type_lists_map_to_any_of() {
         assert_eq!(
-            convert(json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] })),
+            convert(
+                json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }, { "type": "null" }] })
+            ),
             json!({ "nullable": true, "anyOf": [{ "type": "string" }, { "type": "integer" }] })
         );
         assert_eq!(

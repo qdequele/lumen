@@ -214,12 +214,14 @@ async fn run(
         .iter()
         .map(|link| {
             let model = &link.model_id;
-            pricing.image_unit_price(model, job.extra()).map_err(|sizes| {
-                lumen_core::GatewayError::InvalidRequest(format!(
-                    "the requested image size is not available on model '{model}' \
+            pricing
+                .image_unit_price(model, job.extra())
+                .map_err(|sizes| {
+                    lumen_core::GatewayError::InvalidRequest(format!(
+                        "the requested image size is not available on model '{model}' \
                      (available: {sizes})"
-                ))
-            })
+                    ))
+                })
         })
         .collect::<Result<Vec<f64>, _>>()?;
     let estimated_input = job.estimated_input();

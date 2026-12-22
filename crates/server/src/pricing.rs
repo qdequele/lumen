@@ -262,14 +262,12 @@ impl CostTable {
         };
         let mut price: Option<f64> = None;
         for size in requested_image_sizes(extra) {
-            match priced.get(&size) {
-                Some(p) => price = Some(price.map_or(*p, |q| q.max(*p))),
-                None => {
-                    let mut offered: Vec<&str> = priced.keys().map(String::as_str).collect();
-                    offered.sort_unstable();
-                    return Err(offered.join(", "));
-                }
-            }
+            let Some(p) = priced.get(&size) else {
+                let mut offered: Vec<&str> = priced.keys().map(String::as_str).collect();
+                offered.sort_unstable();
+                return Err(offered.join(", "));
+            };
+            price = Some(price.map_or(*p, |q| q.max(*p)));
         }
         Ok(price.unwrap_or(base))
     }

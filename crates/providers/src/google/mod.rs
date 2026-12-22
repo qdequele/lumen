@@ -566,9 +566,7 @@ fn map_finish_reason(
         | "IMAGE_SAFETY"
         | "IMAGE_PROHIBITED_CONTENT"
         | "IMAGE_RECITATION" => "content_filter".to_owned(),
-        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE"
-            if !answered =>
-        {
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE" if !answered => {
             return Err(crate::mapping::failed_generation(provider, reason));
         }
         other => crate::mapping::unknown_finish_reason(provider, other),

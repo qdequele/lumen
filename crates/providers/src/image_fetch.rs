@@ -688,8 +688,8 @@ mod tests {
         assert!(!is_public_ip(&"2001:0:abcd::".parse().unwrap())); // Teredo
         assert!(!is_public_ip(&"::7f00:1".parse().unwrap())); // IPv4-compatible
         for special in [
-            "192.0.2.1",       // documentation
-            "198.18.0.1",      // benchmarking, both ends
+            "192.0.2.1",  // documentation
+            "198.18.0.1", // benchmarking, both ends
             "198.19.255.254",
             "198.51.100.1",    // documentation
             "203.0.113.1",     // documentation

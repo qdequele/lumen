@@ -526,7 +526,9 @@ fn map_finish_reason(provider: &str, stop_reason: Option<&str>) -> Option<String
         Some("end_turn" | "stop_sequence") => Some("stop".to_owned()),
         Some("max_tokens" | "model_context_window_exceeded") => Some("length".to_owned()),
         Some("tool_use") => Some("tool_calls".to_owned()),
-        Some("content_filtered" | "guardrail_intervened" | "refusal") => Some("content_filter".to_owned()),
+        Some("content_filtered" | "guardrail_intervened" | "refusal") => {
+            Some("content_filter".to_owned())
+        }
         Some(other) => Some(crate::mapping::unknown_finish_reason(provider, other)),
         None => None,
     }
@@ -1518,8 +1520,12 @@ mod tests {
                 extra: serde_json::Map::new(),
             }])
         };
-        let err =
-            serialize_body(&image("data:image/tiff;base64,SUkqAAgAAAA="), "bedrock", false).unwrap_err();
+        let err = serialize_body(
+            &image("data:image/tiff;base64,SUkqAAgAAAA="),
+            "bedrock",
+            false,
+        )
+        .unwrap_err();
         match &err {
             ProviderError::UnsupportedInput { provider, reason } => {
                 assert_eq!(provider, "bedrock");
@@ -1532,7 +1538,8 @@ mod tests {
             lumen_core::GatewayError::from_provider("bedrock", err).code(),
             "LM-1001"
         );
-        let remote = serialize_body(&image("https://x.example/a.png"), "bedrock", false).unwrap_err();
+        let remote =
+            serialize_body(&image("https://x.example/a.png"), "bedrock", false).unwrap_err();
         assert!(
             matches!(remote, ProviderError::UnsupportedInput { .. }),
             "{remote:?}"
@@ -1627,7 +1634,10 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping_covers_known_values() {
-        assert_eq!(map_finish_reason("b", Some("end_turn")).as_deref(), Some("stop"));
+        assert_eq!(
+            map_finish_reason("b", Some("end_turn")).as_deref(),
+            Some("stop")
+        );
         assert_eq!(
             map_finish_reason("b", Some("tool_use")).as_deref(),
             Some("tool_calls")
