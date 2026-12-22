@@ -388,10 +388,6 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
             "/admin/webhooks/signing-key",
             put(admin::put_webhook_signing_key).delete(admin::delete_webhook_signing_key),
         )
-        .route(
-            "/admin/config",
-            get(admin::get_config).put(admin::put_config),
-        )
         // Granular config endpoints (ADR 012 Task 8). The `providers`
         // routes are registered BEFORE the `{section}` catch-all below:
         // matchit (axum's router) always prefers a static segment
@@ -414,12 +410,20 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         // `/admin`, but platform-only and master-key gated like it.
         .route("/openapi.json", get(openapi::openapi_json))
         .route_layer(middleware::from_fn(admin_scope::platform_only));
+    // The whole document is TOML, so the JSON check does not apply to it.
+    let document = Router::new()
+        .route(
+            "/admin/config",
+            get(admin::get_config).put(admin::put_config),
+        )
+        .route_layer(middleware::from_fn(admin_scope::platform_only));
     account
         .merge(platform)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             json_shape::limit_json_shape,
         ))
+        .merge(document)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_master_key,

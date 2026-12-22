@@ -17,6 +17,10 @@ const MASTER: &str = "admin-master-token";
 const LIMIT: usize = 1024;
 
 async fn spawn() -> String {
+    spawn_with(LIMIT).await
+}
+
+async fn spawn_with(limit: usize) -> String {
     let runtime = Arc::new(AuthRuntime {
         keys: AuthState::load(Vec::new(), Vec::new()),
         store: KeyStore::in_memory().await.unwrap(),
@@ -28,7 +32,7 @@ async fn spawn() -> String {
     let latency = LatencyMetrics::register(&metrics).unwrap();
     let state =
         AppState::new(metrics, common::empty_registry(), tokens, latency).with_auth(runtime);
-    common::spawn_state(state, LIMIT).await
+    common::spawn_state(state, limit).await
 }
 
 /// Send `body` chunked (no `Content-Length`), so only the handler's
@@ -131,4 +135,34 @@ async fn a_malformed_admin_body_is_still_lm_1001() {
     .await;
     assert_eq!(status, 400, "{json}");
     assert_eq!(json["error"]["code"], "LM-1001", "{json}");
+}
+
+/// The JSON shape check covers the JSON admin routes, not the config
+/// document, which is TOML: brackets in its comments mean nothing.
+#[tokio::test]
+async fn the_json_shape_check_skips_the_toml_document() {
+    let base = spawn_with(1024 * 1024).await;
+    let client = reqwest::Client::new();
+    let brackets = "[".repeat(100_001);
+    let send = |method: reqwest::Method, path: &str, body: String| {
+        client
+            .request(method, format!("{base}{path}"))
+            .bearer_auth(MASTER)
+            .header("content-type", "application/json")
+            .header("if-match", "any")
+            .body(body)
+            .send()
+    };
+
+    let toml = send(
+        reqwest::Method::PUT,
+        "/admin/config",
+        format!("# {brackets}\n"),
+    );
+    let text = toml.await.unwrap().text().await.unwrap();
+    assert!(!text.contains("objects and arrays"), "{text}");
+
+    let json = send(reqwest::Method::POST, "/admin/keys", brackets.clone());
+    let text = json.await.unwrap().text().await.unwrap();
+    assert!(text.contains("objects and arrays"), "{text}");
 }

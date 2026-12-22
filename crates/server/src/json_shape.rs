@@ -17,7 +17,7 @@ use crate::state::AppState;
 
 /// Most objects and arrays in one body.
 pub const MAX_CONTAINERS: usize = 100_000;
-/// Most values in one body, counted by their separators.
+/// Most values in one body, objects and arrays included.
 pub const MAX_VALUES: usize = 1_000_000;
 /// A smaller body is not checked: it cannot hold more than a few MiB once
 /// parsed, and nearly every request is one.
@@ -32,9 +32,19 @@ pub fn check(json: &[u8]) -> Result<(), GatewayError> {
     if json.len() < UNCHECKED_BYTES {
         return Ok(());
     }
-    let (mut containers, mut separators) = (0_usize, 0_usize);
+    // A container that is not empty holds one value more than its commas;
+    // the document itself is one value.
+    let (mut containers, mut values) = (0_usize, 1_usize);
+    // Whether nothing but whitespace followed the last opening bracket.
+    let mut just_opened = false;
     let mut bytes = json.iter();
     while let Some(byte) = bytes.next() {
+        if just_opened && !byte.is_ascii_whitespace() {
+            just_opened = false;
+            if !matches!(byte, b'}' | b']') {
+                values += 1;
+            }
+        }
         match byte {
             b'"' => {
                 // Skip the string; an escape hides the byte after it.
@@ -45,8 +55,11 @@ pub fn check(json: &[u8]) -> Result<(), GatewayError> {
                     bytes.next();
                 }
             }
-            b'{' | b'[' => containers += 1,
-            b',' => separators += 1,
+            b'{' | b'[' => {
+                containers += 1;
+                just_opened = true;
+            }
+            b',' => values += 1,
             _ => {}
         }
     }
@@ -58,7 +71,7 @@ pub fn check(json: &[u8]) -> Result<(), GatewayError> {
     if containers > MAX_CONTAINERS {
         return refuse("objects and arrays", MAX_CONTAINERS);
     }
-    if separators >= MAX_VALUES {
+    if values > MAX_VALUES {
         return refuse("values", MAX_VALUES);
     }
     Ok(())
@@ -113,8 +126,25 @@ mod tests {
     fn containers_and_values_are_bounded() {
         assert!(check(&array_of(r#"{"":0}"#, MAX_CONTAINERS - 1)).is_ok());
         assert!(check(&array_of(r#"{"":0}"#, MAX_CONTAINERS)).is_err());
-        assert!(check(&array_of("0", MAX_VALUES)).is_ok());
-        assert!(check(&array_of("0", MAX_VALUES + 1)).is_err());
+        // The array is a value too.
+        assert!(check(&array_of("0", MAX_VALUES - 1)).is_ok());
+        assert!(check(&array_of("0", MAX_VALUES)).is_err());
+    }
+
+    #[test]
+    fn nested_and_empty_arrays_are_counted_exactly() {
+        // 1 + 90,000 arrays + 90,000 x 10 zeros = 990,001 values.
+        let nested = "[0,0,0,0,0,0,0,0,0,0]";
+        assert!(check(&array_of(nested, 90_000)).is_ok());
+        // 1 + 95,000 + 950,000 = 1,045,001 values, under 1,000,000 commas.
+        assert!(check(&array_of(nested, 95_000)).is_err());
+        // 1 + 50,000 + 949,999 = 1,000,000: an empty array holds nothing.
+        let mixed = |zeros| {
+            let empty = vec!["[ ]"; 50_000].join(",");
+            format!("[{empty},{}]", vec!["0"; zeros].join(","))
+        };
+        assert!(check(mixed(949_999).as_bytes()).is_ok());
+        assert!(check(mixed(950_000).as_bytes()).is_err());
     }
 
     #[test]
