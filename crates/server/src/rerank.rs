@@ -25,6 +25,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -84,19 +85,18 @@ pub async fn rerank_handler(
     let estimated_units = estimate_search_units(req.documents.len());
     // Search-unit price plus, for token-billed rerankers (Jev, and any model
     // pricing `cost_per_1m_input`), the token price.
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name, &primary) {
-        0.0
-    } else {
-        pricing.search_cost(&primary, estimated_units)
-            + pricing.token_cost(&primary, estimated_tokens, 0)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
+        tokens: estimated_tokens,
+        cost: pricing.search_cost(model, estimated_units)
+            + pricing.token_cost(model, estimated_tokens, 0),
+    });
     let mut accounting = Accounting::begin(
         &state,
         &headers,
@@ -107,8 +107,8 @@ pub async fn rerank_handler(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_tokens,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
 

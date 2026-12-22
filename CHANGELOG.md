@@ -58,6 +58,14 @@ All notable changes to LUMEN are documented here. The format is based on
   `LM-3003` (502) with the provider's status when the keys were refused.
   Answers given without calling the provider no longer count against its
   circuit breaker.
+- **A request reserves what it may really cost**
+  ([What a request reserves](docs/operations/keys-budgets.md#what-a-request-reserves)):
+  the dearest target of a virtual model instead of the first one, and, for
+  chat, the output of each of the `n` completions. A team pool with the
+  platform fallback on now reserves the platform's price (settled at $0 when a
+  team key serves), so a group without budget left gets `402 LM-4001` there;
+  with the fallback off its own keys still cost it nothing.
+- Chat requests with `n` outside 1 to 128 are refused with `400 LM-1001`.
 
 ### Fixed
 

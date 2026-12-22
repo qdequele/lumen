@@ -110,3 +110,23 @@ Requests cut by a shutdown are recorded as 499, as ADR 006 already states.
   spend by an earlier crash. They cannot be told apart from real spend, so
   nothing is corrected automatically; an operator can compare a key's
   `budget_spent` with its `billed_micro`.
+
+## Amendment 2026-12-22 - what admission reserves
+
+A hard budget holds as well as reservations match the price of the requests
+in flight. The reservation is what the request may really be billed:
+
+1. **The dearest target the platform's keys may serve.** Each target of the
+   chain is priced at its own model and output cap, and the largest one is
+   reserved. A target only a team key can serve (ADR 018, fallback off) counts
+   0. With the fallback on the platform's price is reserved whatever the
+   team's keys look like at that moment, and the settlement is 0 when one of
+   them served. The tokens-per-minute debit is the largest token count of any
+   target.
+2. **Every completion asked for.** Chat multiplies its output allowance by
+   `n`, which must be between 1 and 128 (OpenAI's own limit).
+
+The reservation stays an estimate. A chat request without a cap reserves 2048
+output tokens per completion rather than the model's largest output, and a
+chain reserves one target rather than all of them, so that small budgets keep
+serving ordinary requests. Every request is settled at its real cost.

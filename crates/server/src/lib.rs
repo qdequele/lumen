@@ -41,6 +41,7 @@ pub mod platform_keys_admin;
 pub mod pricing;
 pub mod reload;
 pub mod rerank;
+pub mod reserve;
 pub mod resilience;
 pub mod routes;
 pub mod state;

@@ -50,6 +50,27 @@ With auth on, every `/v1/*` request is checked against a **virtual key**:
 
 See [Error codes](../errors.md) for the full taxonomy.
 
+### What a request reserves
+
+A hard budget holds because every request reserves what it may cost before it
+is sent, and is refused (`LM-4001`) when that does not fit. The real cost
+replaces the reservation at the end, so the unused part comes back at once.
+
+- **Chat** reserves the input estimate plus the output cap the target is sent
+  (`max_tokens` or `max_completion_tokens`, 2048 when there is none), times
+  `n`. A small budget goes further when requests set `max_tokens`.
+- **A virtual model** reserves its dearest target, since any of them may
+  serve, each at its own price and output cap.
+- **Team provider keys**: a request only they can serve reserves nothing. With
+  the group's platform `fallback` on, the platform's cost is reserved, because
+  a team key can be refused at any time, and the request settles at $0 when a
+  team key served it. A group with no budget left can therefore use its own
+  keys only with the fallback off.
+
+The reservation is an estimate: a model that writes past 2048 tokens with no
+cap, or a request that was sent to several targets, can cost more. That
+request is settled at its real cost and the next one is refused.
+
 ## Bootstrapping the first key (CLI)
 
 On a fresh deployment there is no usable client key yet, and the admin API

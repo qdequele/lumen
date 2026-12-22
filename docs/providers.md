@@ -1719,6 +1719,10 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
   reaches the platform's keys.
 - Team-served requests carry no token cost; the gateway bills bandwidth
   instead (request plus response bytes, only when an upstream call was sent).
+- With the fallback off, a request reserves no token cost. With it on, the
+  platform's cost is reserved, since the platform's key may serve, and settles
+  at 0 when a team key did
+  ([What a request reserves](operations/keys-budgets.md#what-a-request-reserves)).
 - A link served from a group's team keys has its own circuit breaker, keyed
   by (provider, model, group): platform-key failures (say a run of 429s on
   the platform key) never stop a team served on its own keys, and a team's

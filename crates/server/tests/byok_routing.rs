@@ -1571,3 +1571,77 @@ async fn an_exhausted_platform_pool_names_its_cause_and_never_opens_the_breaker(
         assert_eq!(hits(&a, "sk-pool-ONE-secret-1111").await, 1);
     }
 }
+
+// ---- What admission reserves -------------------------------------------------
+
+impl Harness {
+    /// Cap `group` (of account A) at `budget` USD.
+    async fn set_budget(&self, group: &str, budget: f64) {
+        let resp = reqwest::Client::new()
+            .patch(format!("{}/admin/groups/{group}", self.base))
+            .bearer_auth(ADMIN)
+            .json(&json!({ "budget_max": budget }))
+            .send()
+            .await
+            .expect("send");
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    async fn chat_with(&self, extra: &Value) -> (u16, String) {
+        let mut body = json!({
+            "model": "a/model-a",
+            "messages": [{ "role": "user", "content": "hi" }]
+        });
+        for (field, value) in extra.as_object().expect("object") {
+            body[field] = value.clone();
+        }
+        self.post("/v1/chat/completions", &self.key_a, &body).await
+    }
+}
+
+/// A team pool whose platform fallback is on may end on the platform's key,
+/// so its cost is reserved; a call the team key serves still settles at 0.
+#[tokio::test]
+async fn a_pool_with_the_fallback_on_reserves_the_platform_cost() {
+    let (a, b) = servers().await;
+    mount_ok(&a, TEAM_1).await;
+    mount_ok(&a, PLATFORM).await;
+    let h = harness(&a, &b).await;
+    h.add_key(&h.group_a, "a", TEAM_1).await;
+    h.set_budget(&h.group_a, 1.0).await;
+
+    // 1000 output tokens at $2000 per 1M: $2.
+    let big = json!({ "max_tokens": 1000 });
+    let (status, body) = h.chat_with(&big).await;
+    assert_eq!(status, 200, "fallback off: {body}");
+
+    h.set_fallback(&h.group_a, "a", true).await;
+    let (status, body) = h.chat_with(&big).await;
+    assert_eq!(status, 402, "{body}");
+    assert!(body.contains("LM-4001"), "{body}");
+
+    let (status, body) = h.chat_with(&json!({ "max_tokens": 100 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(h.settled("lab-a").await.cost_micro, 0);
+    assert_eq!(hits(&a, PLATFORM).await, 0);
+}
+
+/// `n` completions are reserved as `n` outputs.
+#[tokio::test]
+async fn chat_reserves_every_completion_it_asks_for() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    let h = harness(&a, &b).await;
+    h.set_budget(&h.group_a, 1.0).await;
+
+    let (status, body) = h.chat_with(&json!({ "max_tokens": 100, "n": 2 })).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = h.chat_with(&json!({ "max_tokens": 100, "n": 64 })).await;
+    assert_eq!(status, 402, "{body}");
+    for n in [0, 129] {
+        let (status, body) = h.chat_with(&json!({ "max_tokens": 1, "n": n })).await;
+        assert_eq!(status, 400, "{body}");
+        assert!(body.contains("LM-1001") && body.contains("`n`"), "{body}");
+    }
+    assert_eq!(hits(&a, PLATFORM).await, 1);
+}

@@ -40,6 +40,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -115,31 +116,28 @@ async fn run(
     // the page price, the image token estimate and an output allowance (a
     // chat-backed primary's own token cap when it asks for more).
     let pricing = state.pricing();
-    // Capped at what the primary can process and bill in one call (a
-    // Textract target reads one page whatever `pages` asks for).
     let expected_pages = first.route.provider.ocr_input().expected_pages(&req);
     let estimated_input = tokens::estimate_ocr_pages(expected_pages);
-    let reserved_output = tokens::reserve_ocr_output_capped(
-        expected_pages,
-        first
-            .route
-            .chat_ocr
-            .as_deref()
-            .map(|config| config.max_tokens),
-    );
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name, &primary) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.page_cost(&primary, expected_pages)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`),
+    // each for the pages it can process and bill in one call (a Textract
+    // target reads one page whatever `pages` asks for).
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let route = &chain[i].route;
+        let pages = route.provider.ocr_input().expected_pages(&req);
+        let input = tokens::estimate_ocr_pages(pages);
+        let cap = route.chat_ocr.as_deref().map(|config| config.max_tokens);
+        let output = tokens::reserve_ocr_output_capped(pages, cap);
+        Estimate {
+            tokens: input.saturating_add(output),
+            cost: pricing.token_cost(model, input, output) + pricing.page_cost(model, pages),
+        }
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -150,8 +148,8 @@ async fn run(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input.saturating_add(reserved_output),
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
 

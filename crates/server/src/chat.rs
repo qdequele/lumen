@@ -57,8 +57,13 @@ use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
 use crate::pricing::DEFAULT_RESERVED_OUTPUT_TOKENS;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::{AppState, StreamGuards};
+
+/// The most completions one request may ask for (`n`), OpenAI's own limit.
+/// Each is reserved at admission, so an absurd value is refused as such.
+const MAX_COMPLETIONS: u32 = 128;
 
 /// Handle a chat completion request (streaming or not, per `stream`).
 ///
@@ -87,6 +92,12 @@ pub async fn chat(
 
     if req.messages.is_empty() {
         return Err(GatewayError::InvalidRequest("`messages` must not be empty".to_owned()).into());
+    }
+    if req.n.is_some_and(|n| !(1..=MAX_COMPLETIONS).contains(&n)) {
+        return Err(GatewayError::InvalidRequest(format!(
+            "`n` must be between 1 and {MAX_COMPLETIONS}"
+        ))
+        .into());
     }
 
     // Decide the attempts (ADR 014): a virtual model's routing tree, or the
@@ -132,8 +143,6 @@ pub async fn chat(
     // estimate (prompt heuristic + `max_tokens`, or a default output
     // reservation) against the key's budget; TPM counts the same estimate.
     // The reservation is settled to the real usage afterwards.
-    // A primary served by the group's own keys (BYOK) reserves no token
-    // cost; a fallback to the platform key settles at its real cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -142,12 +151,15 @@ pub async fn chat(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_chat_prompt(&req);
-    let reserved_output = reserved_output_tokens(&decision, &req);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name, &primary) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`),
+    // each at its own price and output cap, for every completion asked for.
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let output = reserved_output_tokens(&decision.attempts[i], &req);
+        Estimate {
+            tokens: estimated_input.saturating_add(output),
+            cost: pricing.token_cost(model, estimated_input, output),
+        }
+    });
     let mut accounting = Accounting::begin(
         &state,
         &headers,
@@ -158,8 +170,8 @@ pub async fn chat(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_input + reserved_output,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing,
     )?;
 
@@ -188,36 +200,30 @@ pub async fn chat(
     }
 }
 
-/// The output tokens to reserve at admission: the largest output cap any
-/// attempt may send upstream once its overrides apply (ADR 014), so a target
-/// that raises the cap cannot run past the key's budget on a small client
-/// value. An attempt's cap is the larger of `max_tokens` and
+/// The output tokens to reserve at admission for `attempt`: the output cap it
+/// sends upstream once its overrides apply (ADR 014), so a target that raises
+/// the cap cannot run past the key's budget on a small client value, times the
+/// completions asked for (`n`). The cap is the larger of `max_tokens` and
 /// `max_completion_tokens` (OpenAI-compatible providers forward the latter
 /// verbatim); an attempt that ends with neither reserves the default. The two
 /// spellings are resolved together, as the overrides treat them as one field:
 /// a `default` on one never adds to a client value under the other.
 fn reserved_output_tokens(
-    decision: &lumen_router::virtual_models::Decision,
+    attempt: &lumen_router::virtual_models::Attempt,
     req: &ChatRequest,
 ) -> u64 {
-    let max_tokens = req.max_tokens.map(serde_json::Value::from);
-    let max_completion_tokens = req.extra.get("max_completion_tokens");
     let cap = |v: Option<serde_json::Value>| {
         v.and_then(|v| v.as_u64())
             .filter(|v| u32::try_from(*v).is_ok())
     };
-    decision
-        .attempts
-        .iter()
-        .map(|a| {
-            let (tokens, completion) =
-                a.output_caps(max_tokens.clone(), max_completion_tokens.cloned());
-            cap(tokens)
-                .max(cap(completion))
-                .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
-        })
-        .max()
+    let (tokens, completion) = attempt.output_caps(
+        req.max_tokens.map(serde_json::Value::from),
+        req.extra.get("max_completion_tokens").cloned(),
+    );
+    cap(tokens)
+        .max(cap(completion))
         .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
+        .saturating_mul(u64::from(req.n.unwrap_or(1).max(1)))
 }
 
 /// Reject image inputs the resolved route cannot serve, before any upstream
@@ -1148,11 +1154,20 @@ mod tests {
         serde_json::from_value(body).unwrap()
     }
 
+    /// The largest output any attempt of `d` reserves.
+    fn reserved_by(d: &lumen_router::virtual_models::Decision, req: &ChatRequest) -> u64 {
+        d.attempts
+            .iter()
+            .map(|a| reserved_output_tokens(a, req))
+            .max()
+            .unwrap_or(0)
+    }
+
     #[test]
     fn reservation_follows_the_overrides_of_every_attempt() {
         use serde_json::json;
         let r = |d: &lumen_router::virtual_models::Decision, n: Option<u32>| {
-            reserved_output_tokens(d, &chat_req(n, None))
+            reserved_by(d, &chat_req(n, None))
         };
         // No override: the client value, or the default.
         let plain = decision_with(&[None]);
@@ -1177,20 +1192,11 @@ mod tests {
         // An override that sets only `max_completion_tokens`.
         let completion =
             decision_with(&[Some(json!({ "set": { "max_completion_tokens": 9000 } }))]);
-        assert_eq!(
-            reserved_output_tokens(&completion, &chat_req(None, None)),
-            9000
-        );
-        assert_eq!(
-            reserved_output_tokens(&completion, &chat_req(Some(100), None)),
-            9000
-        );
+        assert_eq!(reserved_by(&completion, &chat_req(None, None)), 9000);
+        assert_eq!(reserved_by(&completion, &chat_req(Some(100), None)), 9000);
         // A client `max_completion_tokens` with no override.
         let plain = decision_with(&[None]);
-        assert_eq!(
-            reserved_output_tokens(&plain, &chat_req(None, Some(4000))),
-            4000
-        );
+        assert_eq!(reserved_by(&plain, &chat_req(None, Some(4000))), 4000);
     }
 
     #[test]
@@ -1200,21 +1206,12 @@ mod tests {
         // other: the upstream request carries the client value, and so does
         // the reservation.
         let default = decision_with(&[Some(json!({ "default": { "max_tokens": 4096 } }))]);
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(None, Some(100))),
-            100
-        );
+        assert_eq!(reserved_by(&default, &chat_req(None, Some(100))), 100);
         let default = decision_with(&[Some(
             json!({ "default": { "max_completion_tokens": 4096 } }),
         )]);
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(Some(100), None)),
-            100
-        );
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(None, None)),
-            4096
-        );
+        assert_eq!(reserved_by(&default, &chat_req(Some(100), None)), 100);
+        assert_eq!(reserved_by(&default, &chat_req(None, None)), 4096);
         // What the reservation resolves is what the attempt sends.
         let d = decision_with(&[Some(json!({ "default": { "max_tokens": 4096 } }))]);
         let mut sent = chat_req(None, Some(100));
@@ -1226,10 +1223,7 @@ mod tests {
             "drop": ["max_completion_tokens"],
             "default": { "max_tokens": 700 }
         }))]);
-        assert_eq!(
-            reserved_output_tokens(&dropped, &chat_req(Some(100), Some(5000))),
-            100
-        );
+        assert_eq!(reserved_by(&dropped, &chat_req(Some(100), Some(5000))), 100);
     }
 
     /// Wrap a stream with guards, deadline = now + first_token_timeout.

@@ -812,11 +812,15 @@ impl RequestKeys {
         }
     }
 
-    /// Whether the group has a pool for `provider` with a key usable for
-    /// `model` right now (the admission estimate then reserves no token cost).
+    /// Whether link `link` of the chain, on `provider`, may be served by the
+    /// platform's keys, whose cost admission then reserves. A team pool with
+    /// the fallback on may always end there: its keys can be refused at any
+    /// time. With the fallback off neither the link nor, past it, a link
+    /// without a team pool ever does. Call after [`for_chain`](Self::for_chain).
     #[must_use]
-    pub fn has_usable_pool(&self, provider: &str, model: &str) -> bool {
-        self.pool(provider).is_some_and(|pool| pool.usable(model))
+    pub fn platform_may_serve(&self, registry: &Registry, link: usize, provider: &str) -> bool {
+        self.team_pool(registry, provider)
+            .map_or_else(|| self.refusal(link).is_none(), |pool| pool.fallback)
     }
 
     fn pool(&self, provider: &str) -> Option<&Arc<Pool>> {
@@ -1289,6 +1293,13 @@ mod tests {
             0,
             "a pool replaces the configured key"
         );
+    }
+
+    impl RequestKeys {
+        /// Whether the group has a pool with a key usable for `model`.
+        fn has_usable_pool(&self, provider: &str, model: &str) -> bool {
+            self.pool(provider).is_some_and(|pool| pool.usable(model))
+        }
     }
 
     impl PoolKey {
@@ -2011,6 +2022,46 @@ mod tests {
             .await
             .expect("served");
         assert_eq!(served, Served::Platform);
+    }
+
+    #[test]
+    fn a_request_reserves_its_dearest_target_the_platform_may_serve() {
+        use crate::reserve::{dearest, Estimate};
+        let reg = registry(ProviderKind::Openai);
+        let pools = TeamPools::default();
+        let link = |provider: &str, model: &str| Link {
+            provider_name: provider.to_owned(),
+            model_id: model.to_owned(),
+            escapes: Vec::new(),
+            breaker_scope: None,
+            retry: None,
+            first_token: None,
+        };
+        let links = [link("p", "cheap"), link("other", "dear")];
+        let reserved = |links: &[Link]| {
+            let providers = links.iter().map(|l| l.provider_name.as_str());
+            let keys = keys_for(&pools, "g").for_chain(&reg, providers);
+            dearest(&keys, &reg, links, |i, model| Estimate {
+                tokens: [10, 5][i],
+                cost: if model == "cheap" { 1.0 } else { 3.0 },
+            })
+        };
+        // No team pool: any target may serve, on the platform's key.
+        assert_eq!(
+            reserved(&links),
+            Estimate {
+                tokens: 10,
+                cost: 3.0
+            }
+        );
+        // Fallback off: the team's keys serve the first, nobody the second.
+        pools.replace(vec![record("k1", "g")], &[]);
+        assert!(reserved(&links).cost.abs() < f64::EPSILON);
+        assert_eq!(reserved(&links).tokens, 10);
+        // Fallback on: the platform may serve either.
+        pools.replace(vec![record("k1", "g")], &[("g".into(), "p".into(), true)]);
+        assert!((reserved(&links).cost - 3.0).abs() < f64::EPSILON);
+        assert!((reserved(&links[..1]).cost - 1.0).abs() < f64::EPSILON);
     }
 
     #[tokio::test]

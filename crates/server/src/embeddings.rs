@@ -27,6 +27,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -148,7 +149,6 @@ pub async fn embeddings(
     // label is corrected to the one that actually serves (M6) after execution.
     // One consistent price snapshot for the whole request (a mid-request hot
     // reload can't shift prices between estimate and settlement).
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -157,11 +157,11 @@ pub async fn embeddings(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_embed_input(&req);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name, &primary) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, 0)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
+        tokens: estimated_input,
+        cost: pricing.token_cost(model, estimated_input, 0),
+    });
     let mut accounting = Accounting::begin(
         &state,
         &headers,
@@ -172,8 +172,8 @@ pub async fn embeddings(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_input,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
 

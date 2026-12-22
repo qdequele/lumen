@@ -36,6 +36,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -203,19 +204,18 @@ async fn run(
     let pricing = state.pricing();
     let estimated_input = job.estimated_input();
     let reserved_output = reserved_output_tokens(job.extra(), job.count());
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name, &primary) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-            + pricing.image_cost(&primary, u64::from(job.count()))
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
+        tokens: estimated_input.saturating_add(reserved_output),
+        cost: pricing.token_cost(model, estimated_input, reserved_output)
+            + pricing.image_cost(model, u64::from(job.count())),
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -226,8 +226,8 @@ async fn run(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input.saturating_add(reserved_output),
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
 
