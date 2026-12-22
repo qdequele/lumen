@@ -175,10 +175,8 @@ jobs:
       - name: Package and checksum
         run: |
           bin="target/${{ matrix.target }}/release/lumen"
-          size=$(stat -c%s "$bin")
-          echo "binary size: $size bytes"
-          # Fail the release if the stripped binary blows past the 25 MB budget.
-          test "$size" -lt 26214400 || { echo "binary exceeds 25 MB"; exit 1; }
+          # Fail the release if the stripped binary is over the size budget.
+          scripts/check-binary-size.sh "$bin"
           tar -czf "lumen-${{ matrix.target }}.tar.gz" -C "target/${{ matrix.target }}/release" lumen
           sha256sum "lumen-${{ matrix.target }}.tar.gz" > "lumen-${{ matrix.target }}.tar.gz.sha256"
 
