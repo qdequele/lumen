@@ -82,10 +82,16 @@ The body limit (`server.body_limit`, 10 MiB by default) applies to the whole
 request. Inside the gateway an image travels as base64, a third larger than
 the file.
 
+## Large images
+
+Inline input images can be shrunk before they are sent, unless the request
+has a `mask`. See [Image rescaling](rescaling.md).
+
 ## Tokens and cost
 
 As for [generation](generation.md#tokens-and-cost). Before the call, each
-input image and the mask count a flat 765 tokens on top of the prompt; the
+input image and the mask count a flat 765 tokens on top of the prompt (by
+dimensions when [rescaling](rescaling.md) applies); the
 upstream counts replace the estimate when they are reported.
 
 ## Errors

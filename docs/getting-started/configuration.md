@@ -58,6 +58,10 @@ converted by `lumen config migrate`.
 **`[image_fetch]`** - server-side fetching of remote image URLs for
 multimodal input. See [Multimodal input](../embeddings/multimodal.md).
 
+**`[image_rescale]`** - shrinks inline images before they are sent, for the
+models that set `image_max_side`. See
+[Image rescaling](../images/rescaling.md).
+
 ## API keys
 
 API keys are never written in the config. A provider references the *name*

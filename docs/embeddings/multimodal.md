@@ -79,6 +79,13 @@ allowed_hosts = []            # e.g. ["cdn.example.com", ".mycompany.com"]; empt
 allowed_url_prefixes = []     # e.g. ["https://cdn.example.com/images/"]; empty = no prefix restriction
 ```
 
+## Large images
+
+With `image_max_side` on the model, or the `x-lumen-image-max-side` header,
+images are shrunk before they are sent, fetched ones included. Voyage bills by
+pixel, so this saves tokens there. See
+[Image rescaling](../images/rescaling.md).
+
 ## Per-provider semantics
 
 Not every multimodal provider embeds mixed input the same way: Cohere

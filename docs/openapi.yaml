@@ -55,6 +55,13 @@ components:
       required: false
       schema: { type: string, format: uuid }
       description: Narrow an account-scoped call to one Lab project (ADR 029). Valid only with `X-Lumen-Account-Ref` (alone, or not exactly one UUID, it is 400 `LM-1001`; on a platform-only route, 403 `LM-4005`). Keys, groups and usage are those of the project's group (`project_ref`) and its pools; another project's ids and the account's lease are 404 `LM-1003`. A group created without `parent_id` is a pool of the project group (404 `LM-1003` when the project has none); `project_ref` and `account_ref` in its body are 400 `LM-1001`. `PATCH`, `DELETE` and grant on the project group itself are 403 `LM-4005` (its cap is the account's). The `/admin/config/virtual_models` routes read and write the project's own document, with its own `hash`; they are 404 `LM-1003` while the project has no live project group, and deleting the project group drops the document.
+    ImageMaxSide:
+      name: x-lumen-image-max-side
+      in: header
+      required: false
+      schema: { type: string, pattern: "^([0-9]+|off)$" }
+      example: "1568"
+      description: Longest side, in pixels (64 to 16384), of the inline images of this request (ADR 031). Larger ones are shrunk before they are sent to the model. Overrides the model's `image_max_side` in both directions; `off` sends the images as received. On `/v1/ocr` only this header applies. Another value, or a number while `[image_rescale]` is disabled, is 400 `LM-1001`.
     IfMatch:
       name: If-Match
       in: header
@@ -989,6 +996,15 @@ components:
         cost_per_image: { type: number, minimum: 0, description: "USD per generated image, for image models billed per image. Added to the token cost." }
         cost_per_minute: { type: number, minimum: 0, description: "USD per minute of audio, for speech-to-text models billed by duration. Added to the token cost." }
         cost_per_page: { type: number, minimum: 0, description: "USD per OCR'd page, for OCR models billed by page. Added to the token cost." }
+        image_max_side:
+          type: integer
+          minimum: 64
+          maximum: 16384
+          description: >-
+            Longest side, in pixels, of the inline images sent to this model
+            (ADR 031). A larger image is shrunk to it. Has no effect while
+            `[image_rescale]` is disabled, nor on `/v1/ocr`. Refused on a model
+            that serves only `ocr`. Unset: images are sent as received.
         ocr_prompt:
           type: string
           maxLength: 32768
@@ -1163,6 +1179,8 @@ paths:
       summary: Chat completion (OpenAI shape, SSE when `stream` is true)
       operationId: chatCompletions
       security: [{ virtualKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ImageMaxSide"
       requestBody:
         required: true
         content:
@@ -1193,6 +1211,8 @@ paths:
       summary: Embeddings (OpenAI shape)
       operationId: embeddings
       security: [{ virtualKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ImageMaxSide"
       requestBody:
         required: true
         content:
@@ -1249,6 +1269,8 @@ paths:
       summary: Typed decisions (ADR 017), OpenAI or TypeSafe format, answered in the format received
       operationId: decisions
       security: [{ virtualKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ImageMaxSide"
       requestBody:
         required: true
         content:
@@ -1327,6 +1349,8 @@ paths:
       summary: OCR a document or an image to Markdown (Mistral OCR shape, ADR 027)
       operationId: createOcr
       security: [{ virtualKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ImageMaxSide"
       requestBody:
         required: true
         content:
@@ -1383,6 +1407,8 @@ paths:
       summary: Produce images from input images (image in, image out, ADR 025)
       operationId: editImages
       security: [{ virtualKey: [] }]
+      parameters:
+        - $ref: "#/components/parameters/ImageMaxSide"
       requestBody:
         required: true
         content:
@@ -2094,7 +2120,7 @@ paths:
       - name: section
         in: path
         required: true
-        schema: { type: string, enum: [resilience, tokenizer, image_fetch, webhooks, auth] }
+        schema: { type: string, enum: [resilience, tokenizer, image_fetch, image_rescale, webhooks, auth] }
         description: "`auth` covers only `flush_interval_ms` and `retention_days`. Any other section is 404 `LM-1003`."
     get:
       summary: One dynamic config section as JSON

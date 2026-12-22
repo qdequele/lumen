@@ -90,7 +90,8 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
   through OpenRouter meanwhile).
 - An integration test against a real local Ollama (`nimble`) in CI, and one
   manual call against a real Cloudflare account at release time.
-- A true per-image tile count for token estimates.
+- A true per-image tile count for token estimates without image rescaling
+  (with it, ADR 031, estimates follow the dimensions).
 - Google decisions (ADR 028): audio, video and PDF input blocks (a core
   input part for them), Google's `resolution` levels beyond `low`/`high`
   (`medium`, `ultra_high`), and Google's own request format at the edge
@@ -482,7 +483,7 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
   per-dimension tile count (OpenAI's `85 + 170 * tiles`) still needs decoded
   pixel dimensions, which the gateway does not extract from a `data:` URI
   today and remains out of scope (no image-byte inspection on the request
-  path). See the
+  path), except when image rescaling applies (ADR 031). See the
   [ADR 003 addendum](adr/003-token-accounting.md#addendum-m8--vision--image-input).
 - **Anthropic/Gemini file/GCS image URIs.** Only inline base64 (`data:` URIs)
   and, where the provider fetches it itself (Anthropic), remote `http(s)` URLs
@@ -535,8 +536,8 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
   was kept: both fail requests the primary can serve.
 - **Per-image token heuristic for the estimation fallback - done** (issue #9,
   see the note above under "M8 (vision - image input to chat)"). The remaining
-  gap is a true dimension-based tile count, which needs image decoding this
-  gateway deliberately does not do on the request path.
+  gap is a true dimension-based tile count when image rescaling (ADR 031) does
+  not apply.
 - ~~**Provider-native image URI forms.** Anthropic/Gemini file & GCS URI image
   sources (beyond inline base64 + remote URL) are not modelled.~~ **Resolved
   (issue #12, 0.2.0).** See [Providers](providers.md) and `LM-2008`.
@@ -556,3 +557,12 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
   opaquely upstream instead of as an honest client 4xx. Candidate fix: gate
   `accepts_remote_image_url()` on the provider kind (or a per-spec flag)
   rather than on the implementing provider type.
+
+## Noted while building image rescaling (ADR 031)
+
+- Rescaling images given as a URL on chat, edits and OCR, which needs the
+  gateway to download them (its own opt-in, as `[image_fetch]` for embeddings).
+- HEIC and AVIF input, animated images, and the vendor `references` of image
+  generation.
+- A limit on a virtual model, and image dimensions in the routing facts of a
+  `switch`.
