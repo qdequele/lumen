@@ -94,6 +94,10 @@ All notable changes to LUMEN are documented here. The format is based on
 - Bedrock: an empty tool result or message no longer makes the request fail,
   and `tool_choice: "none"` is honoured. Once the history holds a tool call it
   cannot be: the request is then refused with `LM-1001` when `strict = true`.
+- Image fetching and webhooks: benchmarking (`198.18.0.0/15`), site-local
+  (`fec0::/10`) and IPv6 documentation addresses are treated as non-public. An
+  image URL whose host is an IPv6 address is fetched, or refused with
+  `LM-2006` when the address is not public.
 
 ## [0.16.0] - 2026-12-17
 
