@@ -52,6 +52,9 @@ async fn handle(
     mark: &UpstreamMark,
     body: &[u8],
 ) -> Result<Response, ApiError> {
+    // This route reads its body whatever the content type says, so the check
+    // the middleware skips for a multipart one is made here.
+    crate::json_shape::check(body)?;
     // Malformed JSON, an undetectable format or a contract violation →
     // LM-1001; empty questions → LM-2011; all before any routing.
     let (format, req) = format::parse(body)?;

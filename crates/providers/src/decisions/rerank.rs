@@ -50,7 +50,7 @@ use lumen_core::{
 };
 use serde::Serialize;
 
-use super::family::question_body_len;
+use super::family::{json_len, question_body_len};
 use serde_json::value::{to_raw_value, RawValue};
 use tokio_util::sync::CancellationToken;
 
@@ -321,6 +321,32 @@ fn question_tokens(q: &Question) -> Result<u64, ProviderError> {
     question_body_len(q).map(bytes_to_tokens)
 }
 
+/// Estimated tokens of the questions of each document: what
+/// [`question_tokens`] gives for [`document_questions`], without building
+/// them. The questions of two documents differ only by the document's JSON
+/// text (the id is not counted), so the template is measured once.
+fn document_costs(
+    strategy: &RerankStrategy,
+    req: &RerankRequest,
+) -> Result<Vec<u64>, ProviderError> {
+    let template = document_questions(strategy, 0, "")?
+        .iter()
+        .map(question_body_len)
+        .collect::<Result<Vec<usize>, _>>()?;
+    // The template's empty document is already a pair of quotes.
+    let quotes = json_len("")?;
+    req.documents
+        .iter()
+        .map(|doc| {
+            let document = json_len(truncate_doc(doc.text()))? - quotes;
+            Ok(template
+                .iter()
+                .map(|len| bytes_to_tokens(len + document))
+                .sum())
+        })
+        .collect()
+}
+
 /// Documents per call: the profile's cap, lowered so a call never exceeds
 /// the target's question limit (composite asks several per document).
 fn docs_per_call(limits: &DecisionLimits, questions_per_doc: usize) -> usize {
@@ -523,7 +549,30 @@ impl DecisionRerankProvider {
         }
     }
 
+    /// The call asking about the documents of `range`.
+    fn batch(
+        req: &RerankRequest,
+        state: &RawValue,
+        strategy: &RerankStrategy,
+        range: std::ops::Range<usize>,
+    ) -> Result<DecisionRequest, ProviderError> {
+        let mut questions = Vec::with_capacity(range.len() * strategy.questions_per_doc());
+        for i in range {
+            let document = truncate_doc(req.documents[i].text());
+            questions.extend(document_questions(strategy, i, document)?);
+        }
+        Ok(DecisionRequest::new(
+            req.model.clone(),
+            Input::Structured(state.to_owned()),
+            questions,
+        ))
+    }
+
     /// `predicate`, `score` and `composite`: questions per document, packed.
+    ///
+    /// Every question carries its own copy of the template, so a call is
+    /// built when it is sent: at most `pack.concurrency` exist at once,
+    /// however many documents the request has.
     async fn rerank_per_document(
         &self,
         req: &RerankRequest,
@@ -533,44 +582,40 @@ impl DecisionRerankProvider {
     ) -> Result<RerankResponse, ProviderError> {
         let limits = self.inner.limits();
         let per_doc_questions = strategy.questions_per_doc();
-        let mut per_doc: Vec<Vec<Question>> = Vec::with_capacity(req.documents.len());
-        let mut costs = Vec::with_capacity(req.documents.len());
-        for (i, doc) in req.documents.iter().enumerate() {
-            let questions = document_questions(strategy, i, truncate_doc(doc.text()))?;
-            costs.push(
-                questions
-                    .iter()
-                    .map(question_tokens)
-                    .sum::<Result<u64, ProviderError>>()?,
-            );
-            per_doc.push(questions);
+        // Every call repeats the state. One that fills a call by itself would
+        // be sent again with each document.
+        let state_tokens = tokens::estimate_text(state.get());
+        if state_tokens > limits.pack.max_call_tokens {
+            return Err(ProviderError::UnsupportedInput {
+                provider: self.provider_name.clone(),
+                reason: format!(
+                    "a rerank query of more than {} tokens",
+                    limits.pack.max_call_tokens
+                ),
+            });
         }
-
+        let costs = document_costs(strategy, req)?;
         let calls = plan_calls(
-            tokens::estimate_text(state.get()),
+            state_tokens,
             &costs,
             limits.pack.max_call_tokens,
             docs_per_call(limits, per_doc_questions),
         );
-        let mut remaining = per_doc.into_iter();
-        let batches: Vec<DecisionRequest> = calls
-            .iter()
-            .map(|range| {
-                let questions: Vec<Question> =
-                    remaining.by_ref().take(range.len()).flatten().collect();
-                DecisionRequest::new(
-                    req.model.clone(),
-                    Input::Structured(state.clone()),
-                    questions,
-                )
-            })
-            .collect();
-        for batch in &batches {
-            self.check(batch)?;
+        // Before any call. What a target can refuse here is the number of
+        // questions, or the template itself, which every call shares: the
+        // largest call stands for all of them.
+        if let Some(largest) = calls.iter().max_by_key(|range| range.len()) {
+            self.check(&Self::batch(req, &state, strategy, largest.clone())?)?;
         }
 
-        let responses: Vec<DecisionResponse> = stream::iter(batches)
-            .map(|batch| self.inner.decide(batch, cancel.clone()))
+        let responses: Vec<DecisionResponse> = stream::iter(calls.clone())
+            .map(|range| {
+                let (state, cancel) = (&state, cancel.clone());
+                async move {
+                    let batch = Self::batch(req, state, strategy, range)?;
+                    self.inner.decide(batch, cancel).await
+                }
+            })
             .buffered(limits.pack.concurrency.max(1))
             .try_collect()
             .await?;
@@ -1229,6 +1274,53 @@ mod tests {
             other => panic!("expected UnsupportedInput, got {other:?}"),
         }
         assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_query_that_fills_a_call_alone_is_unsupported_before_any_call() {
+        let (p, fake) = provider(RerankTemplate::default(), |_| yes(0.5));
+        let mut req = request(&["a", "b"]);
+        req.query = "q".repeat(200_000);
+        let err = p.rerank(req, CancellationToken::new()).await.unwrap_err();
+        assert!(matches!(err, ProviderError::UnsupportedInput { .. }));
+        assert!(fake.seen.lock().unwrap().is_empty());
+    }
+
+    /// Costs are computed from the template once; they must stay those of the
+    /// questions really sent, escapes and truncation included.
+    #[test]
+    fn document_costs_match_the_questions_sent() {
+        let composite = RerankStrategy::Composite {
+            questions: ["short", "a \"longer\" question\nwith escapes"]
+                .map(|q| CompositeQuestion {
+                    instructions: q.to_owned(),
+                    criteria_true: "yes".to_owned(),
+                    criteria_false: "n\\o".to_owned(),
+                    weight: 1.0,
+                })
+                .to_vec(),
+        };
+        let score = RerankStrategy::Score {
+            instructions: "rate".to_owned(),
+            levels: vec!["bad".to_owned(), "good".to_owned()],
+        };
+        let long = "é\"".repeat(20_000);
+        let req = request(&["", "a", "tab\t \"quoted\" \u{1} é \u{1F600}", &long]);
+        for strategy in [RerankTemplate::default().strategy, composite, score] {
+            let built: Vec<u64> = req
+                .documents
+                .iter()
+                .enumerate()
+                .map(|(i, doc)| {
+                    document_questions(&strategy, i, truncate_doc(doc.text()))
+                        .unwrap()
+                        .iter()
+                        .map(|q| question_tokens(q).unwrap())
+                        .sum()
+                })
+                .collect();
+            assert_eq!(document_costs(&strategy, &req).unwrap(), built);
+        }
     }
 
     #[tokio::test]

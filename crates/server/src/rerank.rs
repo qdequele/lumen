@@ -50,6 +50,8 @@ pub async fn rerank_handler(
     if req.documents.is_empty() {
         return Err(GatewayError::EmptyDocuments.into());
     }
+    // Before routing: a virtual model's conditions already count tokens.
+    req.validate()?;
 
     // A deprecated bare id (`gpt-4o`) resolves to its `provider/model` id.
     // An account key also resolves its account's own virtual models (ADR 022),

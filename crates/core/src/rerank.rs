@@ -11,9 +11,17 @@
 //! (see `lumen_providers::rerank`) guarantees ordering, `top_n` clamping and
 //! optional document echoing regardless of what the upstream does.
 
+use crate::error::GatewayError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::collections::HashSet;
+
+/// Most documents one rerank request may carry (Cohere's own limit).
+pub const MAX_RERANK_DOCUMENTS: usize = 10_000;
+
+/// Most `rank_fields` entries one rerank request may name.
+pub const MAX_RANK_FIELDS: usize = 64;
 
 /// A document to rerank: a bare string, `{ "text": "..." }`, or (Cohere) an
 /// arbitrary JSON object whose fields are selected by the request's
@@ -136,6 +144,38 @@ pub struct RerankRequest {
     /// `rank_fields` reduction, or the `text` field), never the original object.
     #[serde(default)]
     pub return_documents: bool,
+}
+
+impl RerankRequest {
+    /// Check the bounds that keep a request's cost in line with its size.
+    /// Reducing an object document copies each named field once per
+    /// `rank_fields` entry, so a repeated name would multiply the body in
+    /// memory; it is refused, never silently dropped.
+    ///
+    /// # Errors
+    /// [`GatewayError::InvalidRequest`] (`LM-1001`) naming the field.
+    pub fn validate(&self) -> Result<(), GatewayError> {
+        let invalid = |message: String| Err(GatewayError::InvalidRequest(message));
+        if self.documents.len() > MAX_RERANK_DOCUMENTS {
+            return invalid(format!(
+                "`documents` holds {} entries; the limit is {MAX_RERANK_DOCUMENTS}",
+                self.documents.len()
+            ));
+        }
+        if let Some(fields) = &self.rank_fields {
+            if fields.len() > MAX_RANK_FIELDS {
+                return invalid(format!(
+                    "`rank_fields` holds {} entries; the limit is {MAX_RANK_FIELDS}",
+                    fields.len()
+                ));
+            }
+            let mut seen = HashSet::with_capacity(fields.len());
+            if !fields.iter().all(|field| seen.insert(field.as_str())) {
+                return invalid("`rank_fields` must not name a field twice".to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The echoed document text, present in a result only when `return_documents`

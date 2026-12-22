@@ -227,6 +227,40 @@ async fn rank_fields_documents_are_counted_in_the_token_estimate() {
     assert_eq!(sent["documents"][0], format!("abcd\n{body}"));
 }
 
+/// `rank_fields` copies the named field once per entry, so a repeated name
+/// or an endless list would multiply the body in memory. Both are refused
+/// before the token estimate and before any upstream call, and so is a
+/// document list over the limit.
+#[tokio::test]
+async fn an_oversized_rerank_shape_is_400_lm1001_without_an_upstream_call() {
+    let upstream = MockServer::start().await;
+    let base = common::spawn_with(registry_for(&upstream.uri()), 1024 * 1024).await;
+    let too_many: Vec<String> = (0..65).map(|i| format!("f{i}")).collect();
+    for (rank_fields, documents, needle) in [
+        (json!(["a", "b", "a"]), json!([{ "a": "x" }]), "rank_fields"),
+        (json!(too_many), json!([{ "f1": "x" }]), "rank_fields"),
+        (json!(["a"]), json!(vec![""; 10_001]), "documents"),
+    ] {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}/v1/rerank"))
+            .json(&json!({
+                "model": "rerank-fast",
+                "query": "q",
+                "rank_fields": rank_fields,
+                "documents": documents
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "{needle}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "LM-1001");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains(needle), "{message}");
+    }
+    assert!(upstream.received_requests().await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn empty_documents_is_400_fg2010() {
     let upstream = MockServer::start().await;

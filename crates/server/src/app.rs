@@ -1,8 +1,8 @@
 //! Assembly of the axum application and its middleware stack.
 
 use crate::{
-    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, images, models, ocr,
-    openapi, platform_keys_admin, rerank, routes, state::AppState, transcription,
+    admin, admin_scope, auth, byok_admin, chat, decisions, embeddings, health, images, json_shape,
+    models, ocr, openapi, platform_keys_admin, rerank, routes, state::AppState, transcription,
 };
 use axum::extract::{DefaultBodyLimit, MatchedPath, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -98,6 +98,11 @@ pub fn build_app(state: AppState) -> Router {
             post(transcription::transcriptions_handler),
         )
         .route("/v1/ocr", post(ocr::ocr_handler))
+        // Innermost: only an authenticated caller's body is read here.
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            json_shape::limit_json_shape,
+        ))
         // Added before the auth layer so it runs inside it: it needs the
         // `AuthedKey` extension to credit the key's bandwidth.
         .route_layer(middleware::from_fn(crate::bandwidth::count_bandwidth))
@@ -411,6 +416,10 @@ fn admin_routes(state: &AppState) -> Router<AppState> {
         .route_layer(middleware::from_fn(admin_scope::platform_only));
     account
         .merge(platform)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            json_shape::limit_json_shape,
+        ))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_master_key,

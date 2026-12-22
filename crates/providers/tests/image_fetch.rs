@@ -20,6 +20,7 @@ fn enabled_policy() -> ImageFetchPolicy {
     ImageFetchPolicy {
         enabled: true,
         max_bytes: 1024 * 1024,
+        max_total_bytes: 32 * 1024 * 1024,
         timeout: Duration::from_secs(5),
         allowed_schemes: vec!["http".to_owned(), "https".to_owned()],
         allowed_hosts: Vec::new(),
@@ -141,6 +142,40 @@ async fn oversized_image_is_rejected_lm2006() {
         .await
         .unwrap_err();
     assert!(matches!(err, GatewayError::ImageUrlRejected));
+    assert_eq!(err.code(), "LM-2006");
+}
+
+/// `max_total_bytes` bounds the images of one request together, however small
+/// each one is.
+#[tokio::test]
+async fn images_over_the_request_total_are_rejected_lm2006() {
+    let host = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "image/png")
+                .set_body_bytes(vec![0u8; 1000]),
+        )
+        .mount(&host)
+        .await;
+    let url = format!("{}/a.png", host.uri());
+    let three = || {
+        let EmbedInput::Multi(items) = input_with_image(&url) else {
+            panic!("expected Multi");
+        };
+        EmbedInput::Multi([items.clone(), items.clone(), items].concat())
+    };
+    let policy = |max_total_bytes| ImageFetchPolicy {
+        max_total_bytes,
+        ..enabled_policy()
+    };
+
+    resolve_image_parts(&mut three(), &policy(3000), &CancellationToken::new())
+        .await
+        .expect("exactly the total is allowed");
+    let err = resolve_image_parts(&mut three(), &policy(2999), &CancellationToken::new())
+        .await
+        .unwrap_err();
     assert_eq!(err.code(), "LM-2006");
 }
 

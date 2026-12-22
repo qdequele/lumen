@@ -152,6 +152,8 @@ criteria.false = "The document is only on a similar topic."
 - Clients call plain `/v1/rerank`; ordering, `top_n`, `return_documents`,
   `rank_fields` and fallbacks (a `fallback` virtual model whose second target
   is `cohere/rerank-english`, say) work as for any reranker.
+- A request takes at most 10,000 documents and 64 `rank_fields`, each named
+  once (`400 LM-1001` otherwise).
 - Documents are packed into as few upstream calls as the target allows. The
   default is at most 100 documents and about 48k estimated tokens per call,
   4 calls in flight. A target's own limits tighten that: Cloudflare packs at

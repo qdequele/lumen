@@ -3,6 +3,7 @@
 //! input besides the table is the request's [`FactSource`] and one random
 //! draw per `split`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lumen_core::{Capability, GatewayError};
@@ -264,7 +265,9 @@ impl VirtualModel {
             // first missing one is the routing error, as the primary's miss
             // is for any virtual model.
             return Err(GatewayError::ModelNotFound(
-                first_missing(self).unwrap_or(self.id()).to_owned(),
+                first_missing(self, &mut HashSet::new())
+                    .unwrap_or(self.id())
+                    .to_owned(),
             ));
         }
         Ok(Decision {
@@ -407,6 +410,9 @@ fn flatten_target(
             remap: target.remap.clone(),
             escapes: Vec::new(),
         }],
+        // A tree of skipped targets only counts no attempt, so no limit bounds
+        // its width: it is not walked.
+        Node::Virtual(child) if child.attempts == 0 => Vec::new(),
         Node::Virtual(child) => flatten_model(child, facts, rng, path, &overrides),
         // A skipped account target (ADR 022) yields no attempt.
         Node::Missing(_) => Vec::new(),
@@ -415,11 +421,16 @@ fn flatten_target(
 
 /// The first skipped target reachable from `vm`, depth first: the id a request
 /// whose every attempt was skipped reports as unknown (ADR 022). Cold path.
-fn first_missing(vm: &VirtualModel) -> Option<&str> {
+/// `seen` holds the ids already searched, so a shared child is walked once. A
+/// platform child is not searched: a platform table skips no target, and its
+/// ids may repeat the account's.
+fn first_missing<'a>(vm: &'a VirtualModel, seen: &mut HashSet<&'a str>) -> Option<&'a str> {
     vm.targets.iter().find_map(|t| match &t.node {
         Node::Missing(id) => Some(id.as_str()),
-        Node::Virtual(child) => first_missing(child),
-        Node::Foundation(_) => None,
+        Node::Virtual(child) if child.account && seen.insert(child.id()) => {
+            first_missing(child, seen)
+        }
+        Node::Virtual(_) | Node::Foundation(_) => None,
     })
 }
 
@@ -828,5 +839,41 @@ mod tests {
         assert!(escapes[0].on.contains(Trigger::Timeout));
         assert!(!escapes[0].on.contains(Trigger::RateLimited));
         assert_eq!(d.attempts[1].escapes.len(), 0);
+    }
+
+    /// Skipped targets count no attempt, so 8 nested fallbacks of 64 pass
+    /// every limit: resolving one must not walk its 64^8 paths.
+    #[test]
+    fn a_wide_tree_of_skipped_targets_resolves_at_once() {
+        use std::fmt::Write;
+        #[derive(serde::Deserialize)]
+        struct Doc {
+            virtual_models: Vec<VirtualModelConfig>,
+        }
+        let mut doc = String::new();
+        for level in 0..8 {
+            let child = if level == 0 {
+                "gone".to_owned()
+            } else {
+                format!("p{}", level - 1)
+            };
+            let targets = vec![format!("{{ model = \"{child}\" }}"); 64].join(", ");
+            writeln!(
+                doc,
+                "[[virtual_models]]\nid = \"p{level}\"\ncapability = \"chat\"\n\
+                 strategy = \"fallback\"\ntargets = [{targets}]"
+            )
+            .unwrap();
+        }
+        let doc: Doc = toml::from_str(&doc).unwrap();
+        let table = RoutingTable::compile_account(
+            &doc.virtual_models,
+            &FoundationIndex::default(),
+            &RoutingTable::default(),
+        );
+        let err = table
+            .decide(Capability::Chat, "p7", &NoFacts { group: None }, &mut || 0)
+            .unwrap_err();
+        assert!(matches!(err, GatewayError::ModelNotFound(id) if id == "gone"));
     }
 }

@@ -363,8 +363,16 @@ impl Serialize for Questions<'_> {
 /// # Errors
 /// [`ProviderError::Translation`] if serialization fails.
 pub fn question_body_len(q: &Question) -> Result<usize, ProviderError> {
+    json_len(&QuestionOut(q))
+}
+
+/// The byte length of `value` as compact JSON, counted without allocating.
+///
+/// # Errors
+/// [`ProviderError::Translation`] if serialization fails.
+pub(super) fn json_len<T: Serialize + ?Sized>(value: &T) -> Result<usize, ProviderError> {
     let mut counter = ByteCounter(0);
-    serde_json::to_writer(&mut counter, &QuestionOut(q))
+    serde_json::to_writer(&mut counter, value)
         .map_err(|e| translation(format!("decisions question: {e}")))?;
     Ok(counter.0)
 }

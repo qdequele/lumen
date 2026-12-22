@@ -38,7 +38,8 @@ guarded:
   check (DNS-rebinding safe).
 - Scheme, host, and URL-prefix allowlists (`allowed_schemes`,
   `allowed_hosts`, `allowed_url_prefixes`).
-- A streamed size cap (`max_bytes`) and a fetch timeout (`timeout_ms`).
+- A streamed size cap per image (`max_bytes`) and for all the images of one
+  request together (`max_total_bytes`, never below `max_bytes`), and a fetch timeout (`timeout_ms`).
 - Only `image/*` response content types are accepted.
 - Redirects are re-validated against the same guards, not just the original
   URL.
@@ -71,6 +72,7 @@ timeout, or error status) fails with `LM-2007` (502). See
 [image_fetch]
 enabled = false
 max_bytes = 10485760          # 10 MiB per image
+max_total_bytes = 20971520    # 20 MiB for all the images of one request
 timeout_ms = 5000             # per-fetch timeout
 allowed_schemes = ["https"]   # add "http" to allow plaintext
 allowed_hosts = []            # e.g. ["cdn.example.com", ".mycompany.com"]; empty = any public host

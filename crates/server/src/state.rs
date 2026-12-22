@@ -71,6 +71,8 @@ pub struct AppState {
     pub health: Arc<ProviderHealth>,
     /// Configured max request body size in bytes (for the `LM-1002` message).
     pub body_limit: usize,
+    /// Most inputs one `/v1/embeddings` request may carry (`LM-1001` above).
+    pub max_embedding_inputs: usize,
     /// Guarded image-fetch policy for multimodal embeddings (M9). Default:
     /// disabled (a remote image URL yields `LM-2005`). Hot-swapped by config
     /// reload; take a per-request snapshot via
@@ -150,6 +152,7 @@ impl AppState {
             // Matches `config::default_body_limit()`; overridden via
             // `with_body_limit` once the real config is known (main.rs boot).
             body_limit: 10 * 1024 * 1024,
+            max_embedding_inputs: crate::config::DEFAULT_MAX_EMBEDDING_INPUTS,
             image_fetch: Arc::new(ArcSwap::from_pointee(ImageFetchPolicy::default())),
             reload_trigger: None,
             config: None,
@@ -250,6 +253,13 @@ impl AppState {
     #[must_use]
     pub fn with_body_limit(mut self, body_limit: usize) -> Self {
         self.body_limit = body_limit;
+        self
+    }
+
+    /// Set the most inputs one embeddings request may carry.
+    #[must_use]
+    pub fn with_max_embedding_inputs(mut self, max: usize) -> Self {
+        self.max_embedding_inputs = max;
         self
     }
 

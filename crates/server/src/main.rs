@@ -837,6 +837,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .with_resilience(resilience)
             .with_health(health)
             .with_body_limit(config.server.body_limit)
+            .with_max_embedding_inputs(config.server.max_embedding_inputs)
             .with_image_fetch_cell(image_fetch)
             .with_token_counter_cell(token_counter)
             .with_config_context(ctx_for_state)

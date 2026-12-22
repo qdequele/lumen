@@ -418,10 +418,19 @@ pub fn validate_project_ref(project: &str) -> Result<(), String> {
     }
 }
 
-/// A label must carry at least one non-whitespace character.
+/// Longest key or group name, in characters. Names stay in memory for the
+/// life of the key, so an unbounded one would let a caller fill the process.
+pub const MAX_NAME_CHARS: usize = 255;
+
+/// A label must carry at least one non-whitespace character and at most
+/// [`MAX_NAME_CHARS`].
 fn validate_name(name: &str) -> Result<(), String> {
     if name.trim().is_empty() {
         Err("`name` must not be empty".to_owned())
+    } else if name.chars().nth(MAX_NAME_CHARS).is_some() {
+        Err(format!(
+            "`name` must be at most {MAX_NAME_CHARS} characters"
+        ))
     } else {
         Ok(())
     }
@@ -3509,7 +3518,7 @@ mod rfc3339_tests {
 
 #[cfg(test)]
 mod input_validation_tests {
-    use super::{GroupPatch, KeyPatch, NewGroup, NewKey, MAX_BUDGET_USD};
+    use super::{GroupPatch, KeyPatch, NewGroup, NewKey, MAX_BUDGET_USD, MAX_NAME_CHARS};
 
     #[test]
     fn key_and_group_inputs_reject_negative_limits_and_blank_names() {
@@ -3522,11 +3531,13 @@ mod input_validation_tests {
             k.validate()
         };
         assert!(key(|_| {}).is_ok());
+        assert!(key(|k| k.name = "é".repeat(MAX_NAME_CHARS)).is_ok());
         assert!(key(|k| k.budget_max = Some(0.0)).is_ok());
         assert!(key(|k| k.budget_max = Some(MAX_BUDGET_USD)).is_ok());
         assert!(key(|k| k.rpm_limit = Some(0)).is_ok());
         for (bad, field) in [
             (key(|k| k.name = " ".to_owned()), "name"),
+            (key(|k| k.name = "é".repeat(MAX_NAME_CHARS + 1)), "name"),
             (key(|k| k.budget_max = Some(-0.01)), "budget_max"),
             (key(|k| k.budget_max = Some(f64::NAN)), "budget_max"),
             (key(|k| k.budget_max = Some(f64::INFINITY)), "budget_max"),

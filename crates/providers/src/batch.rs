@@ -327,7 +327,9 @@ pub async fn embed_batched_with(
 
     // Consume the request, MOVING the input items into sub-batches rather
     // than cloning them (the payload can be large - pillar 1: no avoidable
-    // copies on the request path). Request-level options are small and cloned.
+    // copies on the request path). Request-level options are cloned into each
+    // sub-request as it is sent: the client chooses their size, so a copy per
+    // sub-batch made up front would multiply it by the number of sub-batches.
     let EmbedRequest {
         model,
         input,
@@ -356,19 +358,16 @@ pub async fn embed_batched_with(
     // `extra` (e.g. Cohere's `input_type` override) must reach every sub-batch
     // identically, or a caller's override would silently apply to only the
     // first chunk of a request that spills past `max_batch_size`.
-    let sub_requests: Vec<EmbedRequest> = sub_inputs
-        .into_iter()
-        .map(|input| EmbedRequest {
-            model: model.clone(),
-            input,
-            encoding_format: encoding_format.clone(),
-            dimensions,
-            user: user.clone(),
-            extra: extra.clone(),
-        })
-        .collect();
+    let sub_request = |input| EmbedRequest {
+        model: model.clone(),
+        input,
+        encoding_format: encoding_format.clone(),
+        dimensions,
+        user: user.clone(),
+        extra: extra.clone(),
+    };
 
-    let concurrency = concurrency.max(1).min(sub_requests.len());
+    let concurrency = concurrency.max(1).min(sub_inputs.len());
 
     // `buffered` preserves stream order; `try_collect` short-circuits on the
     // first error, dropping (cancelling) the remaining in-flight sub-batches.
@@ -376,8 +375,8 @@ pub async fn embed_batched_with(
     // it waits: retries never add to the `concurrency` calls in flight.
     let pause = Pause::new(retry);
     let pause = &pause;
-    let responses: Vec<EmbedResponse> = stream::iter(sub_requests)
-        .map(|sub| embed_sub_batch(provider, sub, cancel, pause))
+    let responses: Vec<EmbedResponse> = stream::iter(sub_inputs)
+        .map(|input| embed_sub_batch(provider, sub_request(input), cancel, pause))
         .buffered(concurrency)
         .try_collect()
         .await?;
