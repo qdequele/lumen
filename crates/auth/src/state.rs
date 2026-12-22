@@ -57,17 +57,32 @@ const CACHE_LINE: usize = 128;
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const CACHE_LINE: usize = 64;
 
+/// Nano-USD in one micro-USD.
+const NANO_PER_MICRO: i64 = 1_000;
+
 /// Convert USD to integer micro-USD (rounding to the nearest micro).
 #[must_use]
-#[allow(clippy::cast_possible_truncation)] // clamped: budgets are far below i64::MAX micros
 pub fn usd_to_micro(usd: f64) -> i64 {
-    let micros = (usd * 1_000_000.0).round();
-    if micros >= 9.2e18 {
+    clamped(usd * 1_000_000.0)
+}
+
+/// Convert USD to integer nano-USD, the unit one request's cost is settled
+/// from ([`SettledUsage::cost_nano`]).
+#[must_use]
+pub fn usd_to_nano(usd: f64) -> i64 {
+    clamped(usd * 1_000_000_000.0)
+}
+
+/// `amount` rounded to the nearest integer, clamped to the range of an `i64`.
+#[allow(clippy::cast_possible_truncation)] // clamped: budgets are far below i64::MAX micros
+fn clamped(amount: f64) -> i64 {
+    let amount = amount.round();
+    if amount >= 9.2e18 {
         i64::MAX
-    } else if micros <= -9.2e18 {
+    } else if amount <= -9.2e18 {
         i64::MIN
     } else {
-        micros as i64
+        amount as i64
     }
 }
 
@@ -523,6 +538,11 @@ pub struct KeyEntry {
     /// reservations and never decreases. Starts equal to the watermark at boot
     /// (both mean "billed through here").
     settled_micro: AtomicI64,
+    /// The fraction of a micro-USD the settled costs leave over, in nano-USD
+    /// (0 to 999). Starts at half a micro-USD, so the running total is the
+    /// exact one rounded to the nearest. Memory only: a restart loses less
+    /// than one micro-USD per key.
+    carry_nano: AtomicI64,
     /// Billing watermark, micro-USD (ADR 015): the settled cost already
     /// reported. Read and written by the flush only.
     billed_micro: AtomicI64,
@@ -577,6 +597,7 @@ impl KeyEntry {
             signal_state: SignalState::default(),
             external_ref: ArcSwapOption::from(record.external_ref.clone().map(Arc::new)),
             settled_micro: AtomicI64::new(record.billed_micro),
+            carry_nano: AtomicI64::new(NANO_PER_MICRO / 2),
             billed_micro: AtomicI64::new(record.billed_micro),
             last_billed_ms: AtomicI64::new(crate::now_unix_ms()),
             requests: AtomicI64::new(0),
@@ -590,6 +611,30 @@ impl KeyEntry {
         };
         entry.apply_limits(record);
         entry
+    }
+
+    /// The whole micro-USD to settle for a cost of `nano`, leaving the
+    /// fraction for the next request. Lock-free: concurrent settles each take
+    /// their own share of the running total.
+    fn whole_micro(&self, nano: i64) -> i64 {
+        let nano = nano.max(0);
+        let (whole, fraction) = (nano / NANO_PER_MICRO, nano % NANO_PER_MICRO);
+        if fraction == 0 {
+            return whole;
+        }
+        let mut carry = self.carry_nano.load(Ordering::Relaxed);
+        loop {
+            let sum = carry + fraction;
+            match self.carry_nano.compare_exchange_weak(
+                carry,
+                sum % NANO_PER_MICRO,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return whole + sum / NANO_PER_MICRO,
+                Err(actual) => carry = actual,
+            }
+        }
     }
 
     /// Swap the live group this key draws from (admin membership change /
@@ -983,8 +1028,10 @@ pub struct Reservation {
 /// What one finished request really used, as `settle_usage` records it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SettledUsage {
-    /// Real cost in micro-USD (the billing source).
-    pub cost_micro: i64,
+    /// Real cost in billionths of a dollar ([`usd_to_nano`]). Settled in
+    /// whole micro-USD (the billing source); the key carries the fraction over
+    /// to its next request.
+    pub cost_nano: i64,
     /// Input tokens.
     pub tokens_in: i64,
     /// Output tokens.
@@ -1014,7 +1061,7 @@ impl Reservation {
     /// request is the one that gets refused.
     pub fn settle(self, actual_cost_micro: i64, actual_tokens: i64) {
         self.settle_usage(SettledUsage {
-            cost_micro: actual_cost_micro,
+            cost_nano: actual_cost_micro.saturating_mul(NANO_PER_MICRO),
             tokens_in: actual_tokens,
             tokens_out: 0,
             estimated: false,
@@ -1060,7 +1107,7 @@ impl Reservation {
     fn record(&self, usage: SettledUsage, release_micro: i64) -> i64 {
         // A team-key request spends nothing from the platform budget.
         let cost = if usage.billable {
-            usage.cost_micro.max(0)
+            self.entry.whole_micro(usage.cost_nano)
         } else {
             0
         };

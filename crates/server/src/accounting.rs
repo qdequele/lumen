@@ -15,7 +15,7 @@ use crate::metadata::{MetadataOutcome, RequestMetadata};
 use crate::pricing::CostTable;
 use crate::state::AppState;
 use axum::http::HeaderMap;
-use lumen_auth::state::{usd_to_micro, Reservation, SettledUsage};
+use lumen_auth::state::{usd_to_micro, usd_to_nano, Reservation, SettledUsage};
 use lumen_auth::store::UsageRecord;
 use lumen_auth::usage::UsageLogger;
 use lumen_core::attempt::{Attempt, Spent, Unfinished};
@@ -804,7 +804,7 @@ impl Drop for Accounting {
 /// An outcome as the budget settles it.
 fn settled(outcome: &Outcome) -> SettledUsage {
     SettledUsage {
-        cost_micro: usd_to_micro(outcome.cost),
+        cost_nano: usd_to_nano(outcome.cost),
         tokens_in: i64::try_from(outcome.tokens_in).unwrap_or(i64::MAX),
         tokens_out: i64::try_from(outcome.tokens_out).unwrap_or(i64::MAX),
         estimated: outcome.estimated,

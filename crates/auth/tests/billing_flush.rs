@@ -260,7 +260,11 @@ fn outbox_inserts_carry_valid_events() {
 fn spend_usage(state: &AuthState, usage: lumen_auth::state::SettledUsage) {
     let entry = state.authenticate("sk", NOW).unwrap();
     entry
-        .admit(NOW, usage.tokens_in + usage.tokens_out, usage.cost_micro)
+        .admit(
+            NOW,
+            usage.tokens_in + usage.tokens_out,
+            usage.cost_nano / 1_000,
+        )
         .unwrap()
         .settle_usage(usage);
 }
@@ -273,7 +277,7 @@ fn units_split_tokens_and_count_estimates() {
     spend_usage(
         &s,
         SettledUsage {
-            cost_micro: 1_000,
+            cost_nano: 1_000_000,
             tokens_in: 30,
             tokens_out: 10,
             estimated: false,
@@ -284,7 +288,7 @@ fn units_split_tokens_and_count_estimates() {
     spend_usage(
         &s,
         SettledUsage {
-            cost_micro: 500,
+            cost_nano: 500_000,
             tokens_in: 7,
             tokens_out: 3,
             estimated: true,
@@ -308,7 +312,7 @@ fn units_split_tokens_and_count_estimates() {
 
 fn byok_usage() -> lumen_auth::state::SettledUsage {
     lumen_auth::state::SettledUsage {
-        cost_micro: 500,
+        cost_nano: 500_000,
         tokens_in: 10,
         tokens_out: 20,
         estimated: false,
@@ -457,7 +461,7 @@ fn a_charge_keeps_the_reservation_and_is_billed_with_its_tokens() {
     let reservation = entry.admit(NOW, 100, 1_000).unwrap();
     // A first attempt was sent and abandoned; the request goes on.
     reservation.charge(SettledUsage {
-        cost_micro: 300,
+        cost_nano: 300_000,
         tokens_in: 30,
         tokens_out: 0,
         estimated: true,
@@ -483,7 +487,7 @@ fn a_charge_on_a_team_key_spends_nothing() {
     let entry = s.authenticate("sk", NOW).unwrap();
     let reservation = entry.admit(NOW, 0, 0).unwrap();
     reservation.charge(SettledUsage {
-        cost_micro: 300,
+        cost_nano: 300_000,
         tokens_in: 30,
         tokens_out: 0,
         estimated: true,
@@ -492,4 +496,62 @@ fn a_charge_on_a_team_key_spends_nothing() {
     drop(reservation);
     assert_eq!(entry.spent_micro(), 0);
     assert_eq!(s.drain_flush(2_000).deltas().len(), 0);
+}
+
+/// One request costing `nano` billionths of a dollar.
+fn nano(cost_nano: i64) -> SettledUsage {
+    SettledUsage {
+        cost_nano,
+        tokens_in: 1,
+        tokens_out: 0,
+        estimated: false,
+        billable: true,
+    }
+}
+
+#[test]
+fn costs_under_a_micro_usd_add_up() {
+    let s = state(Some(ACCOUNT), Some("g"), true);
+    // 8 tokens at $0.06 per 1M: 0.48 micro-USD each.
+    for _ in 0..1_000 {
+        spend_usage(&s, nano(480));
+    }
+    let entry = s.authenticate("sk", NOW).unwrap();
+    assert_eq!(entry.spent_micro(), 480);
+    assert_eq!(s.group("g").unwrap().spent_micro(), 480);
+    let batch = s.drain_flush(2_000);
+    assert_eq!(batch.deltas()[0].cost_micro, 480);
+    s.commit_flush(batch);
+
+    // Nor do they add up to more than they are: 0.54 each.
+    for _ in 0..1_000 {
+        spend_usage(&s, nano(540));
+    }
+    assert_eq!(s.drain_flush(3_000).deltas()[0].cost_micro, 540);
+}
+
+#[test]
+fn a_single_cost_still_rounds_to_the_nearest_micro_usd() {
+    for (cost, micro) in [(499, 0), (500, 1), (1_499, 1), (1_500, 2)] {
+        let s = state(Some(ACCOUNT), Some("g"), true);
+        spend_usage(&s, nano(cost));
+        let entry = s.authenticate("sk", NOW).unwrap();
+        assert_eq!(entry.spent_micro(), micro, "{cost}");
+    }
+}
+
+#[test]
+fn concurrent_settles_lose_no_fraction() {
+    let s = state(Some(ACCOUNT), Some("g"), true);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                for _ in 0..1_000 {
+                    spend_usage(&s, nano(125));
+                }
+            });
+        }
+    });
+    let entry = s.authenticate("sk", NOW).unwrap();
+    assert_eq!(entry.spent_micro(), 1_000);
 }
