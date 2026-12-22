@@ -757,12 +757,9 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .as_ref()
             .and_then(|runtime| runtime.master.as_ref().map(|master| (runtime, master)));
         if let Some((runtime, master)) = boot_pool_targets {
-            if let Err(error) =
-                lumen_server::byok::refresh_pools(&team_pools, &runtime.store, master, &registry)
-                    .await
-            {
-                tracing::warn!(%error, "team key pools could not be loaded at boot");
-            }
+            lumen_server::byok::refresh_pools(&team_pools, &runtime.store, master, &registry)
+                .await
+                .context("failed to load the team and platform provider keys")?;
         }
 
         // Account virtual models (ADR 022): every stored document loaded and

@@ -1118,7 +1118,12 @@ async fn group_provider_keys_are_sealed_limited_and_removed_with_the_group() {
     assert_eq!(loaded[0].0, record);
     assert_eq!(loaded[0].1.as_str(), TEAM_KEY, "the key is stored trimmed");
     let wrong = MasterKey::from_env_value(&"b".repeat(64)).expect("master key");
-    assert!(store.load_group_provider_keys(&wrong).await.is_err());
+    // A key that cannot be opened stays listed, with no secret: its pool must
+    // not silently vanish.
+    let sealed = store.load_group_provider_keys(&wrong).await.expect("load");
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].0, record);
+    assert!(sealed[0].1.is_empty());
 
     for n in 1..10 {
         store
@@ -1201,7 +1206,13 @@ async fn platform_provider_keys_are_sealed_limited_toggled_and_removed_with_the_
         "the key is stored trimmed"
     );
     let wrong = MasterKey::from_env_value(&"b".repeat(64)).expect("master key");
-    assert!(store.load_platform_provider_keys(&wrong).await.is_err());
+    let sealed = store
+        .load_platform_provider_keys(&wrong)
+        .await
+        .expect("load");
+    assert_eq!(sealed.len(), 1);
+    assert_eq!(sealed[0].0, record);
+    assert!(sealed[0].1.is_empty(), "listed, with no secret");
 
     // Toggle: the record comes back updated; an unknown id is None.
     let off = store

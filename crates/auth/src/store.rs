@@ -161,6 +161,7 @@ impl GroupRecord {
 
 /// Parameters for creating a budget group.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewGroup {
     /// Human-readable label.
     pub name: String,
@@ -180,6 +181,7 @@ pub struct NewGroup {
 
 /// A partial group update: `None` fields are left unchanged.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GroupPatch {
     /// New label.
     pub name: Option<String>,
@@ -300,6 +302,7 @@ pub enum ConfigCasOutcome {
 
 /// Parameters for creating a key.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NewKey {
     /// Human-readable label.
     pub name: String,
@@ -324,6 +327,7 @@ pub struct NewKey {
 /// must not require re-minting the key, so it is tri-state - absent leaves
 /// membership unchanged, JSON `null` leaves the group, a string joins one.
 #[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyPatch {
     /// New label.
     pub name: Option<String>,
@@ -1363,6 +1367,10 @@ impl KeyStore {
         let group_value = patch.group_id.flatten();
         let ref_change = patch.external_ref.is_some();
         let ref_value = patch.external_ref.flatten();
+        // The write and the re-read commit together: a caller that gets an
+        // error knows nothing was stored, so the row and the live entry
+        // cannot part ways on a failed read after the write.
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE virtual_keys SET \
                name = COALESCE(?, name), \
@@ -1386,13 +1394,15 @@ impl KeyStore {
         .bind(ref_change)
         .bind(ref_value)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if changed == 0 {
             return Ok(None);
         }
-        self.fetch_key(id).await
+        let record = Self::fetch_key(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Soft-delete a key: stamp `deleted_at` (and set `disabled` as a belt
@@ -1401,19 +1411,22 @@ impl KeyStore {
     /// the tombstoned record, or `None` when the id is unknown or already
     /// deleted - a tombstone cannot be deleted twice.
     pub async fn delete_key(&self, id: &str) -> Result<Option<VirtualKeyRecord>, AuthError> {
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE virtual_keys SET deleted_at = ?, disabled = 1 \
              WHERE id = ? AND deleted_at IS NULL",
         )
         .bind(now_unix())
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if changed == 0 {
             return Ok(None);
         }
-        self.fetch_key(id).await
+        let record = Self::fetch_key(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Rotate a key's secret: generate a fresh plaintext through the same
@@ -1427,29 +1440,35 @@ impl KeyStore {
         id: &str,
     ) -> Result<Option<(PlaintextKey, VirtualKeyRecord)>, AuthError> {
         let plaintext = generate();
+        let mut tx = self.pool.begin().await?;
         let changed =
             sqlx::query("UPDATE virtual_keys SET key_hash = ? WHERE id = ? AND deleted_at IS NULL")
                 .bind(hash_key(plaintext.reveal()))
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await?
                 .rows_affected();
         if changed == 0 {
             return Ok(None);
         }
-        Ok(self.fetch_key(id).await?.map(|record| (plaintext, record)))
+        let record = Self::fetch_key(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(record.map(|record| (plaintext, record)))
     }
 
-    /// Fetch one record by id, tombstoned or not (internal re-read after a
-    /// successful write - the caller already checked the row exists).
-    async fn fetch_key(&self, id: &str) -> Result<Option<VirtualKeyRecord>, AuthError> {
+    /// Fetch one record by id, tombstoned or not, on `conn`: the re-read inside
+    /// the transaction of a write.
+    async fn fetch_key(
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<VirtualKeyRecord>, AuthError> {
         let record = sqlx::query_as::<_, VirtualKeyRecord>(concat!(
             "SELECT ",
             key_columns!(),
             " FROM virtual_keys WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(conn)
         .await?;
         Ok(record)
     }
@@ -1846,8 +1865,8 @@ impl KeyStore {
                         // Unique per (account, project), not per parent:
                         // two top-level groups may share an `account_ref`.
                         // Same shape as `find_project_group`.
-                        let taken = sqlx::query(
-                            "SELECT 1 FROM budget_groups g \
+                        let taken: Option<String> = sqlx::query_scalar(
+                            "SELECT g.id FROM budget_groups g \
                                JOIN budget_groups p ON p.id = g.parent_id \
                              WHERE g.account_ref = ? AND g.project_ref = ? \
                                AND g.deleted_at IS NULL AND p.parent_id IS NULL",
@@ -1855,11 +1874,11 @@ impl KeyStore {
                         .bind(&account)
                         .bind(&project)
                         .fetch_optional(&mut *tx)
-                        .await?
-                        .is_some();
-                        if taken {
+                        .await?;
+                        if let Some(existing) = taken {
                             return Err(AuthError::SubGroupRule(format!(
-                                "project '{project}' already has a live project group"
+                                "project '{project}' already has a live project group, \
+                                 '{existing}'"
                             )));
                         }
                         (Some(account), Some(project))
@@ -1938,6 +1957,42 @@ impl KeyStore {
         .bind(project)
         .fetch_optional(&self.pool)
         .await?)
+    }
+
+    /// The live project group that `params` would create a second time, so a
+    /// caller whose first answer was lost can ask again: same parent, same
+    /// project, same name, and no other budget than the group's own. `None`
+    /// when `params` does not repeat a creation ([`create_group`] then
+    /// creates the group, or refuses it).
+    ///
+    /// # Errors
+    ///
+    /// [`AuthError::Db`] if the query fails.
+    ///
+    /// [`create_group`]: Self::create_group
+    pub async fn repeated_project_group(
+        &self,
+        params: &NewGroup,
+    ) -> Result<Option<GroupRecord>, AuthError> {
+        let (Some(parent_id), Some(project)) = (&params.parent_id, &params.project_ref) else {
+            return Ok(None);
+        };
+        let Some(account) = self
+            .get_group(parent_id)
+            .await?
+            .and_then(|parent| parent.account_ref)
+        else {
+            return Ok(None);
+        };
+        let project = crate::billing::canonical_account_ref(project.clone());
+        Ok(self
+            .find_project_group(&account, &project)
+            .await?
+            .filter(|group| {
+                group.parent_id.as_ref() == Some(parent_id)
+                    && group.name == params.name
+                    && (params.budget_max.is_none() || params.budget_max == group.budget_max)
+            }))
     }
 
     /// Whether `group` is a project group (ADR 029): it carries a
@@ -2150,8 +2205,9 @@ impl KeyStore {
         if changed == 0 {
             return Ok(None);
         }
+        let record = Self::fetch_group(&mut tx, id).await?;
         tx.commit().await?;
-        self.fetch_group(id).await
+        Ok(record)
     }
 
     /// Soft-delete a group, refusing while it still has active member keys
@@ -2210,8 +2266,9 @@ impl KeyStore {
             .execute(&mut *tx)
             .await?;
         Self::drop_project_virtual_models(&mut tx, id).await?;
+        let record = Self::fetch_group(&mut tx, id).await?;
         tx.commit().await?;
-        match self.fetch_group(id).await? {
+        match record {
             Some(record) => Ok(DeleteGroupOutcome::Deleted(record)),
             None => Ok(DeleteGroupOutcome::NotFound),
         }
@@ -2264,16 +2321,19 @@ impl KeyStore {
         Ok(())
     }
 
-    /// Fetch one group by id, tombstoned or not (internal re-read after a
-    /// successful write).
-    async fn fetch_group(&self, id: &str) -> Result<Option<GroupRecord>, AuthError> {
+    /// Fetch one group by id, tombstoned or not, on `conn`: the re-read inside
+    /// the transaction of a write.
+    async fn fetch_group(
+        conn: &mut SqliteConnection,
+        id: &str,
+    ) -> Result<Option<GroupRecord>, AuthError> {
         let record = sqlx::query_as::<_, GroupRecord>(concat!(
             "SELECT ",
             group_columns!(),
             " FROM budget_groups WHERE id = ?"
         ))
         .bind(id)
-        .fetch_optional(&self.pool)
+        .fetch_optional(conn)
         .await?;
         Ok(record)
     }
@@ -2291,25 +2351,28 @@ impl KeyStore {
         id: &str,
         amount: f64,
     ) -> Result<Option<VirtualKeyRecord>, AuthError> {
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE virtual_keys SET budget_max = budget_max + ? \
              WHERE id = ? AND deleted_at IS NULL AND budget_max IS NOT NULL",
         )
         .bind(amount)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if changed == 0 {
             // Nothing matched: unknown, tombstoned, or active-but-capless.
-            return match self.fetch_key(id).await? {
+            return match Self::fetch_key(&mut tx, id).await? {
                 Some(record) if record.deleted_at.is_none() => {
                     Err(AuthError::NoBudgetCap(id.to_owned()))
                 }
                 _ => Ok(None),
             };
         }
-        self.fetch_key(id).await
+        let record = Self::fetch_key(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// The group half of [`grant_key_budget`](Self::grant_key_budget):
@@ -2321,24 +2384,27 @@ impl KeyStore {
         id: &str,
         amount: f64,
     ) -> Result<Option<GroupRecord>, AuthError> {
+        let mut tx = self.pool.begin().await?;
         let changed = sqlx::query(
             "UPDATE budget_groups SET budget_max = budget_max + ? \
              WHERE id = ? AND deleted_at IS NULL AND budget_max IS NOT NULL",
         )
         .bind(amount)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
         if changed == 0 {
-            return match self.fetch_group(id).await? {
+            return match Self::fetch_group(&mut tx, id).await? {
                 Some(record) if record.deleted_at.is_none() => {
                     Err(AuthError::NoBudgetCap(id.to_owned()))
                 }
                 _ => Ok(None),
             };
         }
-        self.fetch_group(id).await
+        let record = Self::fetch_group(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(record)
     }
 
     /// Persist absolute pool spend `(group id, spent USD)` - the group half
@@ -2687,8 +2753,9 @@ impl KeyStore {
     ///
     /// # Errors
     ///
-    /// [`AuthError::PoolFull`] when the pool is full; a seal or database
-    /// error.
+    /// [`AuthError::PoolFull`] when the pool is full;
+    /// [`AuthError::UnknownGroup`] when the group is unknown or deleted (a
+    /// deleted group must not hold sealed keys); a seal or database error.
     pub async fn add_group_provider_key(
         &self,
         group_id: &str,
@@ -2717,7 +2784,8 @@ impl KeyStore {
              (id, group_id, provider, label, last4, ciphertext, created_at) \
              SELECT ?, ?, ?, ?, ?, ?, ? \
              WHERE (SELECT COUNT(*) FROM group_provider_keys \
-                    WHERE group_id = ? AND provider = ?) < ?",
+                    WHERE group_id = ? AND provider = ?) < ? \
+               AND EXISTS (SELECT 1 FROM budget_groups WHERE id = ? AND deleted_at IS NULL)",
         )
         .bind(&record.id)
         .bind(&record.group_id)
@@ -2729,10 +2797,14 @@ impl KeyStore {
         .bind(group_id)
         .bind(provider)
         .bind(i64::try_from(MAX_GROUP_PROVIDER_KEYS).unwrap_or(i64::MAX))
+        .bind(group_id)
         .execute(&self.pool)
         .await?
         .rows_affected();
         if inserted == 0 {
+            if self.get_group(group_id).await?.is_none() {
+                return Err(AuthError::UnknownGroup(group_id.to_owned()));
+            }
             return Err(AuthError::PoolFull(MAX_GROUP_PROVIDER_KEYS));
         }
         Ok(record)
@@ -2781,11 +2853,14 @@ impl KeyStore {
 
     /// Every team key of every group with its decrypted secret, for the
     /// runtime pools. The plaintexts zeroize on drop. A key that cannot be
-    /// opened (wrong master key / corruption) is an error, not a skipped row.
+    /// opened (wrong master key / corruption) is returned with an empty
+    /// secret and logged by id: its pool still exists, so its group is never
+    /// served on the platform's key by accident, and one bad row does not
+    /// take every other group's keys down with it.
     ///
     /// # Errors
     ///
-    /// A database error, or [`AuthError::Decrypt`].
+    /// A database error.
     pub async fn load_group_provider_keys(
         &self,
         master: &MasterKey,
@@ -2799,12 +2874,11 @@ impl KeyStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let sealed: Vec<u8> = row.try_get("ciphertext")?;
-            let plain = Zeroizing::new(master.open(&sealed)?);
-            let text = std::str::from_utf8(&plain).map_err(|_| AuthError::Decrypt)?;
-            let secret = Zeroizing::new(text.to_owned());
+            let id: String = row.try_get("id")?;
+            let secret = open_pool_key(master, &sealed, &id);
             out.push((
                 GroupProviderKeyRecord {
-                    id: row.try_get("id")?,
+                    id,
                     group_id: row.try_get("group_id")?,
                     provider: row.try_get("provider")?,
                     label: row.try_get("label")?,
@@ -2821,22 +2895,32 @@ impl KeyStore {
     ///
     /// # Errors
     ///
-    /// A database error.
+    /// [`AuthError::UnknownGroup`] when the group is unknown or deleted; a
+    /// database error.
     pub async fn set_group_provider_fallback(
         &self,
         group_id: &str,
         provider: &str,
         fallback: bool,
     ) -> Result<(), AuthError> {
-        sqlx::query(
-            "INSERT INTO group_provider_settings (group_id, provider, fallback) VALUES (?, ?, ?) \
+        // `WHERE` is also what lets SQLite parse `ON CONFLICT` after a
+        // `SELECT`.
+        let written = sqlx::query(
+            "INSERT INTO group_provider_settings (group_id, provider, fallback) \
+             SELECT ?, ?, ? \
+             WHERE EXISTS (SELECT 1 FROM budget_groups WHERE id = ? AND deleted_at IS NULL) \
              ON CONFLICT (group_id, provider) DO UPDATE SET fallback = excluded.fallback",
         )
         .bind(group_id)
         .bind(provider)
         .bind(i64::from(fallback))
+        .bind(group_id)
         .execute(&self.pool)
-        .await?;
+        .await?
+        .rows_affected();
+        if written == 0 {
+            return Err(AuthError::UnknownGroup(group_id.to_owned()));
+        }
         Ok(())
     }
 
@@ -3008,12 +3092,13 @@ impl KeyStore {
 
     /// Every platform key (enabled or not) with its decrypted secret, for
     /// the runtime pools. The plaintexts zeroize on drop. A key that cannot
-    /// be opened (wrong master key / corruption) is an error, not a skipped
-    /// row.
+    /// be opened (wrong master key / corruption) is returned with an empty
+    /// secret and logged by id, as in
+    /// [`load_group_provider_keys`](Self::load_group_provider_keys).
     ///
     /// # Errors
     ///
-    /// A database error, or [`AuthError::Decrypt`].
+    /// A database error.
     pub async fn load_platform_provider_keys(
         &self,
         master: &MasterKey,
@@ -3027,12 +3112,11 @@ impl KeyStore {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let sealed: Vec<u8> = row.try_get("ciphertext")?;
-            let plain = Zeroizing::new(master.open(&sealed)?);
-            let text = std::str::from_utf8(&plain).map_err(|_| AuthError::Decrypt)?;
-            let secret = Zeroizing::new(text.to_owned());
+            let id: String = row.try_get("id")?;
+            let secret = open_pool_key(master, &sealed, &id);
             out.push((
                 PlatformProviderKeyRecord {
-                    id: row.try_get("id")?,
+                    id,
                     provider: row.try_get("provider")?,
                     label: row.try_get("label")?,
                     last4: row.try_get("last4")?,
@@ -3338,10 +3422,15 @@ impl KeyStore {
     /// the stored hash, or `empty_hash` when the account has no row yet,
     /// equals `expected_hash`. The new row takes the table's highest
     /// generation plus one. One `BEGIN IMMEDIATE` transaction, for the reason
-    /// [`insert_config_version`](Self::insert_config_version) gives.
+    /// [`insert_config_version`](Self::insert_config_version) gives. A
+    /// project's document (`project_ref` not empty) is written only while the
+    /// project has a live group, checked in the same transaction: deleting
+    /// the group empties the document, and a write that was waiting must not
+    /// bring it back.
     ///
     /// # Errors
-    /// A database error.
+    /// [`AuthError::UnknownGroup`] when the project has no live group; a
+    /// database error.
     pub async fn save_account_virtual_models(
         &self,
         account_ref: &str,
@@ -3352,6 +3441,21 @@ impl KeyStore {
         empty_hash: &str,
     ) -> Result<AccountModelsCas, AuthError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if !project_ref.is_empty() {
+            let live = sqlx::query(
+                "SELECT 1 FROM budget_groups g JOIN budget_groups p ON p.id = g.parent_id \
+                 WHERE g.account_ref = ? AND g.project_ref = ? AND g.deleted_at IS NULL \
+                   AND p.parent_id IS NULL",
+            )
+            .bind(account_ref)
+            .bind(project_ref)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+            if !live {
+                return Err(AuthError::UnknownGroup(project_ref.to_owned()));
+            }
+        }
         let current: Option<String> = sqlx::query_scalar(
             "SELECT hash FROM account_virtual_models WHERE account_ref = ? AND project_ref = ?",
         )
@@ -3585,6 +3689,23 @@ mod input_validation_tests {
         assert!(patch.validate().is_err());
         assert!(GroupPatch::default().validate().is_ok());
     }
+}
+
+/// Open the sealed secret of pool key `id`. One that cannot be opened (wrong
+/// master key / corruption) is logged by id and becomes an empty secret, which
+/// no provider is ever built with: the key stays in its pool and serves
+/// nothing.
+fn open_pool_key(master: &MasterKey, sealed: &[u8], id: &str) -> Zeroizing<String> {
+    let opened = master.open(sealed).map(Zeroizing::new);
+    if let Ok(Ok(text)) = opened.as_ref().map(|plain| std::str::from_utf8(plain)) {
+        return Zeroizing::new(text.to_owned());
+    }
+    tracing::error!(
+        key_id = %id,
+        "stored pool key cannot be decrypted; it serves no request until it is deleted \
+         and added again"
+    );
+    Zeroizing::default()
 }
 
 /// Read one `account_virtual_models` row.

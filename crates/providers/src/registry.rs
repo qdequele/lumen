@@ -588,13 +588,14 @@ impl Registry {
     /// Build the provider named `provider_name` again with `api_key` in place
     /// of its configured key: same kind, base URL, options and HTTP client.
     /// `None` when no provider has that name, when its kind does not take a
-    /// team key ([`ProviderKind::byok_eligible`]), or when the build fails.
+    /// team key ([`ProviderKind::byok_eligible`]), when `api_key` is blank (a
+    /// stored key that could not be decrypted), or when the build fails.
     /// Not cached here: callers cache it against [`generation`](Self::generation).
     #[must_use]
     pub fn rekeyed(&self, provider_name: &str, api_key: &str) -> Option<Arc<ProviderSet>> {
         let inner = self.inner.load();
         let (spec, client) = inner.specs.get(provider_name)?;
-        if !spec.kind.byok_eligible() {
+        if !spec.kind.byok_eligible() || api_key.trim().is_empty() {
             return None;
         }
         let mut spec = spec.clone();

@@ -291,6 +291,8 @@ async fn listings_filter_by_project() {
 #[tokio::test]
 async fn virtual_model_documents_are_per_project() {
     let store = KeyStore::in_memory().await.expect("store");
+    let lease = lease(&store).await;
+    project(&store, &lease, P1).await;
     store
         .save_account_virtual_models(ACCOUNT, "", "[0]", "h0", EMPTY, EMPTY)
         .await
@@ -382,4 +384,48 @@ async fn deleting_a_project_group_empties_its_virtual_models_only() {
             .unwrap();
         assert_eq!(row.document, "[1]", "{project:?}");
     }
+}
+
+/// A write that was waiting while the group was deleted must not leave
+/// anything behind for it.
+#[tokio::test]
+async fn a_deleted_group_takes_no_new_team_key_fallback_or_virtual_models() {
+    let store = KeyStore::in_memory().await.expect("store");
+    let master = lumen_auth::crypto::MasterKey::from_env_value(&"a".repeat(64)).expect("master");
+    let lease = lease(&store).await;
+    let id = project(&store, &lease, P1).await;
+    store.delete_group(&id).await.expect("delete");
+
+    let key = store
+        .add_group_provider_key(&id, "openai", "k", "sk-team-0001", &master)
+        .await;
+    assert!(matches!(key, Err(AuthError::UnknownGroup(_))), "{key:?}");
+    let fallback = store.set_group_provider_fallback(&id, "openai", true).await;
+    assert!(
+        matches!(fallback, Err(AuthError::UnknownGroup(_))),
+        "{fallback:?}"
+    );
+    let models = store
+        .save_account_virtual_models(ACCOUNT, P1, "[1]", "h1", EMPTY, EMPTY)
+        .await;
+    assert!(
+        matches!(models, Err(AuthError::UnknownGroup(_))),
+        "{models:?}"
+    );
+    assert_eq!(
+        store
+            .load_group_provider_keys(&master)
+            .await
+            .expect("load")
+            .len(),
+        0
+    );
+    assert_eq!(
+        store
+            .group_provider_settings()
+            .await
+            .expect("settings")
+            .len(),
+        0
+    );
 }

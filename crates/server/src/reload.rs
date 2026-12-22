@@ -601,6 +601,9 @@ pub async fn reload_once(ctx: &Arc<ConfigContext>, targets: &Arc<ReloadTargets>)
                 error = %error.log_summary(),
                 "config reload rejected; keeping the running config"
             );
+            // Team and platform keys are not part of the document: their
+            // changes still apply, to the providers now live.
+            refresh_team_pools(targets).await;
             return;
         }
     };
@@ -646,6 +649,9 @@ pub async fn refresh_team_pools(targets: &ReloadTargets) {
     let Some(master) = runtime.master.as_ref() else {
         return;
     };
+    // The guard every pool write holds across its DB write and live apply:
+    // rows read here can never undo a key delete that finished meanwhile.
+    let _sync = runtime.keys.sync_guard().await;
     if let Err(error) =
         crate::byok::refresh_pools(pools, &runtime.store, master, &targets.registry).await
     {

@@ -483,11 +483,6 @@ pub async fn patch_key(
             None => {}
         }
     }
-    // Snapshot the live disabled flag BEFORE the patch so `key.disabled` can
-    // be edge-triggered: a PATCH that leaves an already-disabled key disabled
-    // is not a state change and must not re-notify the billing backend
-    // (ADR 011 §1).
-    let was_disabled = auth.keys.key_disabled(&id);
     // A group move changes which account the key's spend bills to: bill what
     // is already settled under the membership in force when it was spent.
     if patch.group_id.is_some() {
@@ -496,6 +491,12 @@ pub async fn patch_key(
     // Held across the DB write and the live apply, so a reload that read the
     // old row cannot re-apply it afterwards (`AuthState::sync_guard`).
     let _sync = auth.keys.sync_guard().await;
+    // Snapshot the live disabled flag BEFORE the patch so `key.disabled` can
+    // be edge-triggered: a PATCH that leaves an already-disabled key disabled
+    // is not a state change and must not re-notify the billing backend
+    // (ADR 011 §1). Read under the guard: another PATCH that was ahead of
+    // this one in the queue has been applied by now.
+    let was_disabled = auth.keys.key_disabled(&id);
     let updated = auth
         .store
         .update_key(&id, patch)
@@ -597,7 +598,9 @@ pub async fn rotate_key(
 // ---- Budget groups (ADR 009) ------------------------------------------------
 
 /// Create a budget group. No secret exists for a group, so the response is
-/// just the record - nothing one-time about it.
+/// just the record - nothing one-time about it. Asking again for the same
+/// project group (ADR 029: same parent, project and name) answers `200` with
+/// the live one, so a lost answer can be recovered by repeating the call.
 pub async fn create_group(
     State(state): State<AppState>,
     scope: AccountScope,
@@ -656,6 +659,17 @@ pub async fn create_group(
         auth.keys.billing_enabled(),
     )?;
     let _sync = auth.keys.sync_guard().await;
+    // A caller that never got the first answer asks again: give it the group
+    // it already made, and make sure the live table has it.
+    if let Some(existing) = auth
+        .store
+        .repeated_project_group(&params)
+        .await
+        .map_err(|e| internal(&e))?
+    {
+        auth.keys.upsert_group(&existing);
+        return Ok((StatusCode::OK, Json(existing)));
+    }
     let record = auth.store.create_group(params).await.map_err(store_error)?;
     // Make the group joinable and enforced immediately, no restart.
     auth.keys.upsert_group(&record);
@@ -902,6 +916,7 @@ pub async fn delete_group(
 
 /// `POST /admin/keys/{id}/grant` and `/admin/groups/{id}/grant` body.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GrantBody {
     /// USD to add to the budget cap. Must be a positive finite number.
     pub amount: f64,
@@ -967,8 +982,7 @@ pub async fn grant_key(
     // Honest divergence windows (DB is authoritative; memory drift is
     // bounded by one grant amount and healed by the next reload/boot):
     // a hot reload or a PATCH stores caps ABSOLUTELY and can interleave
-    // with the two-step grant in either direction, and a client disconnect
-    // between the DB write and this line credits the DB but not memory.
+    // with the two-step grant in either direction.
     auth.keys.grant_key(&id, usd_to_micro(amount));
     Ok(Json(record))
 }

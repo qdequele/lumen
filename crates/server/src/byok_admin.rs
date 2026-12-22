@@ -153,6 +153,28 @@ pub(crate) fn request_reload(state: &AppState) {
     }
 }
 
+fn unknown_group(id: &str) -> ApiError {
+    GatewayError::NotFound(format!("unknown group id '{id}'")).into()
+}
+
+/// Rebuild the live pools from the store before a pool write answers, so the
+/// change applies even while the config document cannot be reloaded. The
+/// caller holds [`AuthState::sync_guard`] from its write to this call. The
+/// reload asked for as well reconciles the pools with the providers of a
+/// document that is about to apply.
+///
+/// [`AuthState::sync_guard`]: lumen_auth::state::AuthState::sync_guard
+pub(crate) async fn apply_pools(
+    state: &AppState,
+    auth: &crate::auth::AuthRuntime,
+    master: &lumen_auth::crypto::MasterKey,
+) -> Result<(), ApiError> {
+    let applied =
+        crate::byok::refresh_pools(&state.team_pools, &auth.store, master, &state.registry).await;
+    request_reload(state);
+    applied.map_err(|e| internal(&e))
+}
+
 /// List every provider of the config with the group's keys and fallback.
 ///
 /// # Errors
@@ -256,6 +278,7 @@ pub async fn add_team_key(
     if !found.kind.byok_eligible() {
         return Err(ineligible(found));
     }
+    let _sync = auth.keys.sync_guard().await;
     let record = auth
         .store
         .add_group_provider_key(&id, &provider, label, key, master)
@@ -265,9 +288,11 @@ pub async fn add_team_key(
                 "at most {max} team keys per provider; delete one first"
             ))
             .into(),
+            // Deleted while this call was waiting for the locks.
+            AuthError::UnknownGroup(id) => unknown_group(&id),
             other => internal(&other),
         })?;
-    request_reload(&state);
+    apply_pools(&state, auth, master).await?;
     tracing::info!(group_id = %id, %provider, key_id = %record.id, "team provider key added");
     Ok((StatusCode::CREATED, Json(TeamKeyView::from(record))))
 }
@@ -283,18 +308,23 @@ pub async fn delete_team_key(
 ) -> Result<StatusCode, ApiError> {
     let auth = runtime(&state)?;
     scope.require_provider_group(&auth.store, &id).await?;
+    // Held across the delete and the eviction, so a pool refresh that read
+    // the row before it went cannot put the key back afterwards.
+    let _sync = auth.keys.sync_guard().await;
     let deleted = auth
         .store
         .delete_group_provider_key(&id, &provider, &key_id)
         .await
         .map_err(|e| internal(&e))?;
+    // Evicted from the live pools before answering, so no new request uses
+    // the key once the delete returns; the reload below reconciles the rest.
+    // Whether or not this call's delete matched a row: a retry repairs an
+    // eviction an earlier attempt missed, as `delete_key` does.
+    state.team_pools.remove(&id, &provider, &key_id);
+    request_reload(&state);
     if !deleted {
         return Err(GatewayError::NotFound(format!("unknown team key id '{key_id}'")).into());
     }
-    // Evicted from the live pools before answering, so no new request uses
-    // the key once the delete returns; the reload below reconciles the rest.
-    state.team_pools.remove(&id, &provider, &key_id);
-    request_reload(&state);
     tracing::info!(group_id = %id, %provider, %key_id, "team provider key deleted");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -322,11 +352,21 @@ pub async fn put_team_provider(
     if !found.kind.byok_eligible() {
         return Err(ineligible(found));
     }
+    let _sync = auth.keys.sync_guard().await;
     auth.store
         .set_group_provider_fallback(&id, &provider, body.fallback)
         .await
-        .map_err(|e| internal(&e))?;
-    request_reload(&state);
+        .map_err(|error| match error {
+            // Deleted while this call was waiting for the locks.
+            AuthError::UnknownGroup(id) => unknown_group(&id),
+            other => internal(&other),
+        })?;
+    // Without a master key there is no pool to apply the setting to.
+    if let Some(master) = auth.master.as_ref() {
+        apply_pools(&state, auth, master).await?;
+    } else {
+        request_reload(&state);
+    }
     tracing::info!(group_id = %id, %provider, fallback = body.fallback, "team provider fallback set");
     Ok(StatusCode::NO_CONTENT)
 }
