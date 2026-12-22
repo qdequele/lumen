@@ -85,6 +85,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - ElevenLabs transcriptions are measured by the audio length ElevenLabs
   reports (`audio_duration_secs`), silence included, with or without word
   timings. The end of the last word is used only when there is no length.
+- Anthropic: `temperature` and `top_p` are no longer sent to the Claude models
+  that take neither (version 4.7 and later), and a `temperature` above 1 is
+  sent as 1. With `strict = true` such a value is refused with `LM-1001`.
 
 ## [0.16.0] - 2026-12-17
 

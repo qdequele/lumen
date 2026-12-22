@@ -136,3 +136,71 @@ async fn n_above_one_is_rejected_in_strict_mode_and_dropped_otherwise() {
         .unwrap();
     assert_eq!(out.choices.len(), 1);
 }
+
+/// Models from 4.7 on take no sampling parameter; older ones and unknown ids
+/// get theirs, `temperature` at most 1.
+#[tokio::test]
+async fn sampling_follows_what_the_model_accepts() {
+    let upstream = upstream().await;
+    for (model, temperature, top_p, sent) in [
+        ("claude-opus-4-7", Some(0.5), None, json!({})),
+        ("claude-sonnet-5", None, Some(0.5), json!({})),
+        ("claude-haiku-5-5-20261001", Some(0.0), None, json!({})),
+        (
+            "claude-opus-4-6",
+            Some(1.5),
+            None,
+            json!({ "temperature": 1.0 }),
+        ),
+        (
+            "claude-sonnet-4-20250514",
+            Some(0.5),
+            None,
+            json!({ "temperature": 0.5 }),
+        ),
+        (
+            "claude-3-5-sonnet-20241022",
+            None,
+            Some(0.5),
+            json!({ "top_p": 0.5 }),
+        ),
+        (
+            "my-claude",
+            Some(0.5),
+            None,
+            json!({ "temperature": 0.5 }),
+        ),
+    ] {
+        let mut req = request();
+        req.model = model.to_owned();
+        req.temperature = temperature;
+        req.top_p = top_p;
+        let lenient = provider(&upstream, false);
+        lenient
+            .chat(req.clone(), CancellationToken::new())
+            .await
+            .unwrap();
+        let body = sent_body(&upstream).await;
+        for field in ["temperature", "top_p"] {
+            assert_eq!(body.get(field), sent.get(field), "{model}: {body}");
+        }
+
+        // Strict refuses exactly what lenient changed.
+        let changed =
+            json!(temperature) != body["temperature"] || json!(top_p) != body["top_p"];
+        let strict = provider(&upstream, true)
+            .chat(req, CancellationToken::new())
+            .await;
+        assert_eq!(strict.is_err(), changed, "{model}: {strict:?}");
+    }
+
+    // The default value says nothing, so it is never refused.
+    let mut req = request();
+    req.model = "claude-opus-5".to_owned();
+    req.temperature = Some(1.0);
+    provider(&upstream, true)
+        .chat(req, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(sent_body(&upstream).await.get("temperature").is_none());
+}

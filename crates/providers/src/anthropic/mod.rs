@@ -369,7 +369,7 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
         } else {
             Some(system_parts.join("\n\n"))
         },
-        temperature: req.temperature,
+        temperature: effective_temperature(req),
         top_p: effective_top_p(req),
         stop_sequences,
         tools,
@@ -382,12 +382,84 @@ fn translate_request(req: &ChatRequest, stream: bool) -> AnthropicRequest {
     }
 }
 
+/// The `temperature` to send: none for a model that takes no sampling
+/// parameter ([`refuses_sampling`]), else at most 1 (OpenAI's range goes to
+/// 2, the Messages API answers 400 above 1).
+fn effective_temperature(req: &ChatRequest) -> Option<f32> {
+    let temperature = req.temperature?;
+    if refuses_sampling(&req.model) {
+        tracing::debug!("anthropic chat: this model takes no `temperature`; dropped");
+        return None;
+    }
+    if temperature > 1.0 {
+        tracing::debug!("anthropic chat: `temperature` above 1 sent as 1");
+        return Some(1.0);
+    }
+    Some(temperature)
+}
+
+/// Whether a Claude model refuses sampling parameters: every model from
+/// version 4.7 on answers 400 to a `temperature` or `top_p` other than the
+/// default. The version is read from the id (`claude-<family>-<major>` with
+/// an optional `-<minor>` and date); an id of another shape, such as a proxy's
+/// alias or `claude-3-5-sonnet-20241022`, does not match.
+fn refuses_sampling(model: &str) -> bool {
+    let Some((_, rest)) = model.rsplit_once("claude-") else {
+        return false;
+    };
+    let mut parts = rest.split(['-', '@', ':']);
+    let is_family = parts
+        .next()
+        .is_some_and(|f| !f.is_empty() && f.bytes().all(|b| b.is_ascii_lowercase()));
+    // Longer numbers are release dates.
+    let mut version = parts.map_while(|p| p.parse::<u32>().ok().filter(|_| p.len() <= 2));
+    let Some(major) = version.next().filter(|_| is_family) else {
+        return false;
+    };
+    (major, version.next().unwrap_or(0)) >= (4, 7)
+}
+
+/// Pre-flight for sampling parameters the model cannot honour, following the
+/// same strict rule as any unsupported field. The lenient drop happens in
+/// [`effective_temperature`] and [`effective_top_p`].
+fn check_sampling(provider: &str, strict: bool, req: &ChatRequest) -> Result<(), ProviderError> {
+    if !strict {
+        return Ok(());
+    }
+    // 1 is the default of both.
+    let set = |value: Option<f32>| value.is_some_and(|v| (v - 1.0).abs() > f32::EPSILON);
+    let refused = refuses_sampling(&req.model);
+    let field = if refused && set(req.temperature) {
+        "temperature"
+    } else if refused && set(req.top_p) {
+        "top_p"
+    } else if req.temperature.is_some_and(|t| t > 1.0) {
+        return Err(ProviderError::UnsupportedInput {
+            provider: provider.to_owned(),
+            reason: "a `temperature` above 1".to_owned(),
+        });
+    } else {
+        return Ok(());
+    };
+    Err(ProviderError::UnsupportedField {
+        provider: provider.to_owned(),
+        field: field.to_owned(),
+    })
+}
+
 /// The `top_p` to send. Current Claude models accept `temperature` or `top_p`
 /// but not both, and answer 400 to a request carrying the pair, which OpenAI
 /// clients send routinely. When both are set `temperature` wins and `top_p`
 /// is dropped (traced), rather than turning a working OpenAI request into an
 /// upstream error.
+///
+/// Dropped too for a model that takes no sampling parameter
+/// ([`refuses_sampling`]).
 fn effective_top_p(req: &ChatRequest) -> Option<f32> {
+    if req.top_p.is_some() && refuses_sampling(&req.model) {
+        tracing::debug!("anthropic chat: this model takes no `top_p`; dropped");
+        return None;
+    }
     if req.temperature.is_some() && req.top_p.is_some() {
         tracing::debug!(
             "anthropic chat: `temperature` and `top_p` are both set; dropping `top_p` \
@@ -787,6 +859,7 @@ impl AnthropicProvider {
             crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
+        check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
         let body = translate_request(&req, true);
         let headers = [
@@ -825,6 +898,7 @@ impl ChatProvider for AnthropicProvider {
             crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
+        check_sampling(&self.provider_name, self.strict, &req)?;
         let url = format!("{}/v1/messages", self.base_url);
         let body = translate_request(&req, false);
         let headers = [
