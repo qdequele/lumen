@@ -32,6 +32,9 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Fixed
 
+- A crash or a forced stop no longer leaves the estimates of in-flight
+  requests in the stored budget of a key or a group: only settled spend is
+  written to the database ([ADR 030](docs/adr/030-settling-unfinished-calls.md)).
 - Memory use of split embedding requests and of reranking through a decision
   model no longer grows with the number of upstream calls: each call is built
   when it is sent.

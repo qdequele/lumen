@@ -2,7 +2,7 @@
 
 use lumen_auth::billing::BillingPolicy;
 use lumen_auth::key::hash_key;
-use lumen_auth::state::AuthState;
+use lumen_auth::state::{AuthState, SettledUsage};
 use lumen_auth::store::{GroupRecord, VirtualKeyRecord};
 use std::sync::Arc;
 use std::time::Duration;
@@ -395,4 +395,101 @@ fn bytes_alone_make_the_key_flush() {
     let d = s.drain_flush(2_000);
     let u = d.deltas()[0].units;
     assert_eq!((u.bytes_in, u.bytes_out, u.requests), (5, 7, 0));
+}
+
+/// A sub-group under a lease, with one key in it.
+fn nested_state() -> AuthState {
+    let lease = GroupRecord {
+        id: "lease".to_owned(),
+        bandwidth_micro_usd_per_gb: 1_000_000,
+        ..group(Some(ACCOUNT))
+    };
+    let child = GroupRecord {
+        parent_id: Some("lease".to_owned()),
+        ..group(None)
+    };
+    AuthState::load(
+        vec![lease, child],
+        vec![(hash_key("sk"), key(Some("g"), 0))],
+    )
+}
+
+/// The spend a flush would persist for the only key and for every group.
+fn persisted(state: &AuthState) -> (Option<f64>, Vec<(String, f64)>) {
+    let batch = state.drain_flush(2_000);
+    let key = batch.rows().first().map(|row| row.spent_usd);
+    state.commit_flush(batch);
+    let mut groups = state.drain_dirty_groups();
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    (key, groups)
+}
+
+#[test]
+fn a_flush_persists_settled_spend_never_an_in_flight_reservation() {
+    let s = nested_state();
+    spend(&s, 2_000_000, 1);
+    let entry = s.authenticate("sk", NOW).unwrap();
+    let in_flight = entry.admit(NOW, 0, 5_000_000).unwrap();
+    assert_eq!(entry.spent_micro(), 7_000_000, "admission sees both");
+    let (key, groups) = persisted(&s);
+    assert_eq!(key, Some(2.0));
+    assert_eq!(
+        groups,
+        vec![("g".to_owned(), 2.0), ("lease".to_owned(), 2.0)]
+    );
+
+    // Bandwidth is spend the moment it is charged, the reservation still open.
+    entry.add_bytes(500_000_000, 0);
+    in_flight.settle(1_000_000, 1);
+    let (key, groups) = persisted(&s);
+    assert_eq!(key, Some(3.5));
+    assert_eq!(
+        groups,
+        vec![("g".to_owned(), 3.5), ("lease".to_owned(), 3.5)]
+    );
+    assert_eq!(entry.spent_micro(), 3_500_000);
+}
+
+#[test]
+fn a_charge_keeps_the_reservation_and_is_billed_with_its_tokens() {
+    let s = state(Some(ACCOUNT), Some("g"), true);
+    let entry = s.authenticate("sk", NOW).unwrap();
+    let reservation = entry.admit(NOW, 100, 1_000).unwrap();
+    // A first attempt was sent and abandoned; the request goes on.
+    reservation.charge(SettledUsage {
+        cost_micro: 300,
+        tokens_in: 30,
+        tokens_out: 0,
+        estimated: true,
+        billable: true,
+    });
+    assert_eq!(entry.spent_micro(), 1_300);
+    reservation.settle(500, 50);
+    assert_eq!(entry.spent_micro(), 800);
+    assert_eq!(s.group("g").unwrap().spent_micro(), 800);
+    let batch = s.drain_flush(2_000);
+    let delta = batch.deltas()[0];
+    assert_eq!(delta.cost_micro, 800);
+    assert_eq!(delta.units.requests, 1, "one request, two attempts");
+    assert_eq!(delta.units.tokens_in, 80);
+    assert_eq!(delta.units.tokens_estimated, 30);
+    assert_eq!(batch.rows()[0].spent_usd, 0.0008);
+    s.commit_flush(batch);
+}
+
+#[test]
+fn a_charge_on_a_team_key_spends_nothing() {
+    let s = state(Some(ACCOUNT), Some("g"), true);
+    let entry = s.authenticate("sk", NOW).unwrap();
+    let reservation = entry.admit(NOW, 0, 0).unwrap();
+    reservation.charge(SettledUsage {
+        cost_micro: 300,
+        tokens_in: 30,
+        tokens_out: 0,
+        estimated: true,
+        billable: false,
+    });
+    drop(reservation);
+    assert_eq!(entry.spent_micro(), 0);
+    assert_eq!(s.drain_flush(2_000).deltas().len(), 0);
 }

@@ -132,6 +132,10 @@ pub struct GroupEntry {
     budget_max_micro: AtomicI64,
     /// Committed + currently-reserved pool spend in micro-USD.
     spent_micro: AtomicI64,
+    /// Committed pool spend alone, in micro-USD: what a flush persists
+    /// (ADR 030). Written on settle and on a bandwidth charge, never at
+    /// admission.
+    committed_micro: AtomicI64,
     /// Pool spend changed since the last flush.
     dirty: AtomicBool,
     /// The live webhook signalling policy, shared with every other entry;
@@ -187,6 +191,7 @@ impl GroupEntry {
             name: ArcSwap::from_pointee(record.name.clone()),
             budget_max_micro: AtomicI64::new(record.budget_max.map_or(UNLIMITED, usd_to_micro)),
             spent_micro: AtomicI64::new(usd_to_micro(record.budget_spent)),
+            committed_micro: AtomicI64::new(usd_to_micro(record.budget_spent)),
             dirty: AtomicBool::new(false),
             signals,
             signal_state: SignalState::default(),
@@ -482,6 +487,9 @@ pub struct KeyEntry {
     budget_max_micro: AtomicI64,
     /// Committed + currently-reserved spend in micro-USD.
     spent_micro: AtomicI64,
+    /// Committed spend alone, in micro-USD: what a flush persists (ADR 030).
+    /// Written on settle and on a bandwidth charge, never at admission.
+    committed_micro: AtomicI64,
     /// Requests per minute; [`UNLIMITED`] = none.
     rpm_limit: AtomicI64,
     /// Tokens per minute; [`UNLIMITED`] = none.
@@ -556,6 +564,7 @@ impl KeyEntry {
             group: ArcSwapOption::empty(),
             budget_max_micro: AtomicI64::new(UNLIMITED),
             spent_micro: AtomicI64::new(usd_to_micro(record.budget_spent)),
+            committed_micro: AtomicI64::new(usd_to_micro(record.budget_spent)),
             rpm_limit: AtomicI64::new(UNLIMITED),
             tpm_limit: AtomicI64::new(UNLIMITED),
             expires_at: AtomicI64::new(UNLIMITED),
@@ -947,7 +956,8 @@ impl KeyEntry {
 ///
 /// [`settle`](Self::settle) replaces the reserved estimate with the real cost
 /// and real token count. Dropping without settling refunds the **budget**
-/// reservation (the call failed or was cancelled - no money was spent) but
+/// reservation (nothing was sent, or the upstream refused the call; an
+/// abandoned call is settled or [charged](Self::charge) first, ADR 030) but
 /// deliberately keeps the **TPM** debit: the tokens-per-minute window is a
 /// rate limiter, and a request that hit the gateway counts even when the
 /// upstream call then failed. Only a successful [`settle`](Self::settle),
@@ -1015,35 +1025,65 @@ impl Reservation {
     /// [`settle`](Self::settle) with the full usage breakdown the billing
     /// units need (ADR 015, platform contract v2).
     pub fn settle_usage(mut self, usage: SettledUsage) {
+        let actual_tokens = self.record(usage, self.reserved_micro);
+        if let Some(debited) = self.tpm_debit {
+            adjust_window(&self.entry.tpm_window, self.minute, actual_tokens - debited);
+        }
+        // Published to the flush by the dirty store below, like the figures
+        // `record` wrote.
+        self.entry.requests.fetch_add(1, Ordering::Relaxed);
+        self.entry.dirty.store(true, Ordering::SeqCst);
+        self.settled = true;
+
+        self.signal();
+    }
+
+    /// Charge one upstream attempt that was sent and abandoned (ADR 030),
+    /// keeping the reservation for the rest of the request: the cost and the
+    /// tokens are committed now, on top of what is reserved. It does not
+    /// count a request. A team-key (BYOK) attempt charges nothing.
+    pub fn charge(&self, usage: SettledUsage) {
+        if !usage.billable {
+            return;
+        }
+        let tokens = self.record(usage, 0);
+        if self.tpm_debit.is_some() {
+            adjust_window(&self.entry.tpm_window, self.minute, tokens);
+        }
+        self.entry.dirty.store(true, Ordering::SeqCst);
+        self.signal();
+    }
+
+    /// Commit `usage` on the key, the pool and its ancestors, releasing
+    /// `release_micro` of the reservation; returns the tokens counted. The
+    /// caller marks the key dirty afterwards.
+    fn record(&self, usage: SettledUsage, release_micro: i64) -> i64 {
         // A team-key request spends nothing from the platform budget.
-        let actual_cost_micro = if usage.billable { usage.cost_micro } else { 0 };
+        let cost = if usage.billable {
+            usage.cost_micro.max(0)
+        } else {
+            0
+        };
         let tokens_in = usage.tokens_in.max(0);
         let tokens_out = usage.tokens_out.max(0);
-        let actual_tokens = tokens_in.saturating_add(tokens_out);
-        let delta = actual_cost_micro.max(0) - self.reserved_micro;
+        let tokens = tokens_in.saturating_add(tokens_out);
+        let delta = cost - release_micro;
         self.entry.spent_micro.fetch_add(delta, Ordering::SeqCst);
+        self.entry.committed_micro.fetch_add(cost, Ordering::SeqCst);
         if let Some(group) = &self.group {
             // The pool sees the same real cost as the key (ADR 009), and so
             // does every ancestor (ADR 020, ADR 029).
-            group.spent_micro.fetch_add(delta, Ordering::SeqCst);
-            group.dirty.store(true, Ordering::SeqCst);
-            for ancestor in group.ancestors() {
-                ancestor.spent_micro.fetch_add(delta, Ordering::SeqCst);
-                ancestor.dirty.store(true, Ordering::SeqCst);
+            for level in std::iter::once(group).chain(group.ancestors()) {
+                level.spent_micro.fetch_add(delta, Ordering::SeqCst);
+                level.committed_micro.fetch_add(cost, Ordering::SeqCst);
+                level.dirty.store(true, Ordering::SeqCst);
             }
-        }
-        if let Some(debited) = self.tpm_debit {
-            let token_delta = actual_tokens - debited;
-            adjust_window(&self.entry.tpm_window, self.minute, token_delta);
         }
         // Billing figures (ADR 015): the settled real cost (the billing
         // source) and the informational units, relaxed increments on the
-        // entry this settle already touches. They come BEFORE the SeqCst dirty
-        // store below, which publishes them to the flush's SeqCst swap.
-        self.entry
-            .settled_micro
-            .fetch_add(actual_cost_micro.max(0), Ordering::Relaxed);
-        self.entry.requests.fetch_add(1, Ordering::Relaxed);
+        // entry this settle already touches. They come BEFORE the caller's
+        // SeqCst dirty store, which publishes them to the flush's SeqCst swap.
+        self.entry.settled_micro.fetch_add(cost, Ordering::Relaxed);
         if usage.billable {
             self.entry.tokens_in.fetch_add(tokens_in, Ordering::Relaxed);
             self.entry
@@ -1052,7 +1092,7 @@ impl Reservation {
             if usage.estimated {
                 self.entry
                     .tokens_estimated
-                    .fetch_add(actual_tokens, Ordering::Relaxed);
+                    .fetch_add(tokens, Ordering::Relaxed);
             }
         } else {
             self.entry
@@ -1062,9 +1102,11 @@ impl Reservation {
                 .byok_tokens_out
                 .fetch_add(tokens_out, Ordering::Relaxed);
         }
-        self.entry.dirty.store(true, Ordering::SeqCst);
-        self.settled = true;
+        tokens
+    }
 
+    /// Signal the budget thresholds a settle or a charge has just crossed.
+    fn signal(&self) {
         // Budget-threshold detection (ADR 011 §2), on the settle that has just
         // moved the spend. Off entirely when no `[webhooks]` block is
         // configured; when it is, a crossing is a compare plus a non-blocking
@@ -1539,7 +1581,7 @@ impl AuthState {
             if entry.dirty.swap(false, Ordering::SeqCst) {
                 out.push((
                     entry.id.clone(),
-                    micro_to_usd(entry.spent_micro.load(Ordering::SeqCst)),
+                    micro_to_usd(entry.committed_micro.load(Ordering::SeqCst)),
                 ));
             }
         }
@@ -1718,7 +1760,7 @@ impl AuthState {
             if entry.dirty.swap(false, Ordering::SeqCst) {
                 out.push((
                     entry.id.clone(),
-                    micro_to_usd(entry.spent_micro.load(Ordering::SeqCst)),
+                    micro_to_usd(entry.committed_micro.load(Ordering::SeqCst)),
                 ));
             }
         }
@@ -1849,7 +1891,7 @@ impl KeyEntry {
     /// is still flushed.
     ///
     /// The charge, `ceil((bytes_in + bytes_out) * rate / 10^9)` micro-USD, goes
-    /// to the key's and the group's `spent_micro` only: `settled_micro` is the
+    /// to the key's and the group's spend only: `settled_micro` is the
     /// platform-cost counter the Lab bills, and bandwidth reaches the Lab as
     /// the byte units. A key with no group, or a group with rate 0, is not
     /// charged. It can land after settlement (the body may finish later) and
@@ -1869,10 +1911,13 @@ impl KeyEntry {
             let charge = bandwidth_charge_micro(bytes_in, bytes_out, rate);
             if charge > 0 {
                 saturating_add_micro(&self.spent_micro, charge);
+                saturating_add_micro(&self.committed_micro, charge);
                 saturating_add_micro(&group.spent_micro, charge);
+                saturating_add_micro(&group.committed_micro, charge);
                 group.dirty.store(true, Ordering::SeqCst);
                 for ancestor in group.ancestors() {
                     saturating_add_micro(&ancestor.spent_micro, charge);
+                    saturating_add_micro(&ancestor.committed_micro, charge);
                     ancestor.dirty.store(true, Ordering::SeqCst);
                 }
             }
@@ -1884,7 +1929,9 @@ impl KeyEntry {
     /// watermark tracks SETTLED cost, never the reservation-inclusive spend,
     /// so an in-flight estimate is never billed and a delta is never negative.
     fn flush_item(self: &Arc<Self>, billing_on: bool, now_ms: i64) -> FlushItem {
-        let spent = self.spent_micro.load(Ordering::SeqCst);
+        // Committed spend only: a reservation is never persisted, so a crash
+        // cannot turn one into spend (ADR 030).
+        let spent = self.committed_micro.load(Ordering::SeqCst);
         let settled = self.settled_micro.load(Ordering::SeqCst);
         let billed = self.billed_micro.load(Ordering::SeqCst);
         let item = |billed_after_micro: i64, delta: Option<UsageDelta>| FlushItem {
