@@ -25,6 +25,7 @@ pub mod elevenlabs;
 pub mod google;
 pub mod http;
 pub mod image_fetch;
+pub mod image_rescale;
 pub mod images;
 pub mod jina;
 pub mod key_check;
