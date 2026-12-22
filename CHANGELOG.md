@@ -75,6 +75,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - An image request reserves at least 8192 output tokens per image, unless its
   `max_output_tokens` is lower and the provider is known to stop there
   (QuiverAI).
+- A request estimated at more tokens than its key's whole `tpm_limit` is a
+  `400 LM-1001` giving the estimate and the limit, instead of a
+  `429 LM-4003` with a `Retry-After`: waiting could not help.
 
 ### Fixed
 

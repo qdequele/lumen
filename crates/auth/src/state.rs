@@ -884,7 +884,9 @@ impl KeyEntry {
     ///
     /// # Errors
     ///
-    /// [`GatewayError::QuotaExceeded`] (429) or
+    /// [`GatewayError::QuotaExceeded`] (429),
+    /// [`GatewayError::InvalidRequest`] (400) when the estimate alone is over
+    /// the key's whole tokens-per-minute limit, or
     /// [`GatewayError::BudgetExceeded`] (402) - all decided in memory,
     /// *before* any upstream call.
     pub fn admit(
@@ -913,6 +915,15 @@ impl KeyEntry {
             // RPM bump we just made.
             if rpm_tracked {
                 adjust_window(&self.rpm_window, minute, -1);
+            }
+            // Larger than the whole limit: no wait lets it through, so it is
+            // not a rate-limit error a client would retry.
+            if tpm_debit > tpm {
+                return Err(GatewayError::InvalidRequest(format!(
+                    "this request is estimated at {tpm_debit} tokens (input plus the output \
+                     reserved for it), over this key's limit of {tpm} tokens per minute; \
+                     shorten it, lower `max_tokens`, or raise the key's `tpm_limit`"
+                )));
             }
             return Err(GatewayError::QuotaExceeded {
                 quota: QuotaKind::Tpm,

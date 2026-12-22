@@ -99,3 +99,10 @@ type fidelity, so no migration is needed.
   token count (`tokens_in + tokens_out`).
 - `usage_log.metadata` may now contain non-string JSON values; consumers that
   assumed all-strings should read it as typed JSON.
+
+## Amendment 2026-12-22 - a request larger than the whole TPM limit
+
+A request whose estimate alone is over the key's `tpm_limit` can never be
+admitted, so it is `LM-1001` (400) with both numbers in the message, not a 429
+whose `Retry-After` sends clients into a retry loop. It consumes no quota, like
+any request refused at admission.
