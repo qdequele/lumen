@@ -41,7 +41,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
     ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse,
-    CompletionTokensDetails, MessageContent, ProviderError, Usage,
+    CompletionTokensDetails, MessageContent, PromptTokensDetails, ProviderError, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -344,6 +344,8 @@ struct GeminiGenerationConfig {
 
 #[derive(Deserialize)]
 struct GeminiResponse {
+    #[serde(rename = "responseId", default)]
+    response_id: Option<String>,
     #[serde(default)]
     candidates: Vec<GeminiCandidate>,
     #[serde(rename = "usageMetadata", default)]
@@ -439,6 +441,10 @@ pub(super) struct GeminiUsage {
     /// `prompt + tool-use prompt + thoughts + response candidates`.
     #[serde(rename = "thoughtsTokenCount", default)]
     thoughts: Option<u32>,
+    /// Prompt tokens read from Gemini's cache (implicit or explicit), a part
+    /// of `promptTokenCount`. `None` when the upstream reported none.
+    #[serde(rename = "cachedContentTokenCount", default)]
+    cached_content: Option<u32>,
     /// `None` when the upstream sent no total (never read as a real 0).
     #[serde(rename = "totalTokenCount", default)]
     total: Option<u32>,
@@ -468,8 +474,11 @@ impl GeminiUsage {
             completion_tokens,
             total_tokens: self.total.unwrap_or_default().max(parts),
             estimated: None,
-            // Gemini cached-content tokens are not surfaced yet (issue #99 scope).
-            prompt_tokens_details: None,
+            // Already part of `promptTokenCount`, as in OpenAI's breakdown.
+            prompt_tokens_details: self.cached_content.map(|cached| PromptTokensDetails {
+                cached_tokens: Some(cached),
+                cache_creation_tokens: None,
+            }),
             completion_tokens_details: self.thoughts.map(|t| CompletionTokensDetails {
                 reasoning_tokens: Some(t),
             }),
@@ -509,25 +518,61 @@ pub(super) fn with_thought_signature(
 /// result with its call by id). Replay does not depend on the format:
 /// [`translate_request`] maps whatever id the history carries to its name.
 pub(super) fn new_tool_call_id_prefix() -> String {
+    format!("call_{}", unique_suffix())
+}
+
+/// The id of a completion: Gemini's `responseId`, or one made up for this
+/// response (OpenAI clients expect it non-empty and unique).
+pub(super) fn completion_id(response_id: Option<String>) -> String {
+    response_id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("chatcmpl-{}", unique_suffix()))
+}
+
+/// Wall-clock nanoseconds plus a process-wide counter.
+fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("call_{nanos:x}{n:x}")
+    format!("{nanos:x}{n:x}")
 }
 
 /// Translate a Gemini `finishReason` to an OpenAI `finish_reason`.
-fn map_finish_reason(reason: Option<&str>) -> Option<String> {
-    match reason {
-        Some("MAX_TOKENS") => Some("length".to_owned()),
-        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT") => {
-            Some("content_filter".to_owned())
+/// `answered` says whether the response held any text or tool call.
+///
+/// # Errors
+/// A retryable upstream error when the model failed to write a usable answer
+/// (a malformed or unexpected function call) and there is nothing else to
+/// return.
+fn map_finish_reason(
+    provider: &str,
+    reason: Option<&str>,
+    answered: bool,
+) -> Result<Option<String>, ProviderError> {
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        "STOP" => "stop".to_owned(),
+        "MAX_TOKENS" => "length".to_owned(),
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "LANGUAGE"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => "content_filter".to_owned(),
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE"
+            if !answered =>
+        {
+            return Err(crate::mapping::failed_generation(provider, reason));
         }
-        // "STOP" and any unrecognised reason map to the default stop.
-        Some(_) => Some("stop".to_owned()),
-        None => None,
-    }
+        other => crate::mapping::unknown_finish_reason(provider, other),
+    }))
 }
 
 /// Build the Gemini request body from an OpenAI-shaped [`ChatRequest`].
@@ -895,7 +940,7 @@ fn collect_stop_sequences(stop: &serde_json::Value) -> Vec<String> {
 ///
 /// # Errors
 /// Returns [`ProviderError::ContentFiltered`] when Gemini blocked the prompt
-/// (`promptFeedback.blockReason` with no candidates).
+/// (`promptFeedback.blockReason` with no candidates), or [`map_finish_reason`]'s.
 fn translate_response(
     resp: GeminiResponse,
     requested_model: &str,
@@ -913,7 +958,7 @@ fn translate_response(
     let mut finish_reason = None;
     let id_prefix = new_tool_call_id_prefix();
     if let Some(candidate) = resp.candidates.into_iter().next() {
-        finish_reason = map_finish_reason(candidate.finish_reason.as_deref());
+        let reason = candidate.finish_reason;
         for part in candidate.content.parts {
             if let Some(call) = part.function_call {
                 // Gemini omits a call id; synthesize one unique to this
@@ -940,12 +985,17 @@ fn translate_response(
                 text.push_str(&part.text);
             }
         }
+        let answered = !text.is_empty() || !tool_calls.is_empty();
+        finish_reason = map_finish_reason(provider_name, reason.as_deref(), answered)?;
     }
 
     let mut extra = serde_json::Map::new();
     if !tool_calls.is_empty() {
         // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
-        finish_reason = Some("tool_calls".to_owned());
+        // Any other reason stands: a call cut by `MAX_TOKENS` is not complete.
+        if finish_reason.as_deref().is_none_or(|r| r == "stop") {
+            finish_reason = Some("tool_calls".to_owned());
+        }
         extra.insert(
             "tool_calls".to_owned(),
             serde_json::Value::Array(tool_calls),
@@ -961,9 +1011,10 @@ fn translate_response(
     let usage = resp.usage_metadata.into_usage();
 
     Ok(ChatResponse {
-        id: String::new(),
+        id: completion_id(resp.response_id),
         object: "chat.completion".to_owned(),
-        created: 0, // Gemini does not return a creation timestamp.
+        // Gemini does not return a creation timestamp.
+        created: crate::mapping::unix_timestamp(),
         model: requested_model.to_owned(),
         choices: vec![ChatChoice {
             index: 0,
@@ -1516,6 +1567,7 @@ mod tests {
     #[test]
     fn response_concatenates_parts_and_maps_usage() {
         let resp = GeminiResponse {
+            response_id: None,
             candidates: vec![GeminiCandidate {
                 content: GeminiResponseContent {
                     parts: vec![
@@ -1535,6 +1587,7 @@ mod tests {
             }],
             prompt_feedback: None,
             usage_metadata: GeminiUsage {
+                cached_content: None,
                 prompt: 7,
                 candidates: 4,
                 tool_use_prompt: 0,
@@ -1558,12 +1611,77 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping() {
-        assert_eq!(map_finish_reason(Some("STOP")).as_deref(), Some("stop"));
-        assert_eq!(
-            map_finish_reason(Some("SAFETY")).as_deref(),
-            Some("content_filter")
-        );
-        assert_eq!(map_finish_reason(None), None);
+        let map = |r, answered| map_finish_reason("google", Some(r), answered);
+        for (reason, expected) in [
+            ("STOP", "stop"),
+            ("MAX_TOKENS", "length"),
+            ("SAFETY", "content_filter"),
+            ("SPII", "content_filter"),
+            ("LANGUAGE", "content_filter"),
+            ("IMAGE_SAFETY", "content_filter"),
+            ("OTHER", "stop"),
+            ("MALFORMED_FUNCTION_CALL", "stop"),
+        ] {
+            assert_eq!(
+                map(reason, true).unwrap().as_deref(),
+                Some(expected),
+                "{reason}"
+            );
+        }
+        assert_eq!(map_finish_reason("google", None, false).unwrap(), None);
+        for failed in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"] {
+            assert!(matches!(
+                map(failed, false),
+                Err(ProviderError::Upstream {
+                    retryable: true,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tool_call_cut_by_the_token_limit_is_reported_as_length() {
+        let resp: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{
+                "content": { "parts": [{ "functionCall": { "name": "f", "args": {} } }] },
+                "finishReason": "MAX_TOKENS"
+            }]
+        }))
+        .unwrap();
+        let out = translate_response(resp, "g", "google").unwrap();
+        assert_eq!(out.choices[0].finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn a_response_carries_an_id_a_time_and_the_cached_tokens() {
+        let body = json!({
+            "responseId": "resp-1",
+            "candidates": [{ "content": { "parts": [{ "text": "a" }] }, "finishReason": "STOP" }],
+            "usageMetadata": {
+                "promptTokenCount": 10_000,
+                "cachedContentTokenCount": 9_000,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 10_005
+            }
+        });
+        let translate = |body: serde_json::Value| {
+            translate_response(serde_json::from_value(body).unwrap(), "g", "google").unwrap()
+        };
+        let out = translate(body.clone());
+        assert_eq!(out.id, "resp-1");
+        assert!(out.created > 1_704_067_200);
+        let usage = out.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 10_000);
+        assert_eq!(usage.total_tokens, 10_005);
+        let details = usage.prompt_tokens_details.unwrap();
+        assert_eq!(details.cached_tokens, Some(9_000));
+
+        let mut anonymous = body;
+        anonymous.as_object_mut().unwrap().remove("responseId");
+        let (a, b) = (translate(anonymous.clone()), translate(anonymous));
+        assert!(a.id.starts_with("chatcmpl-"));
+        assert_ne!(a.id, b.id);
     }
 
     #[test]
@@ -1733,6 +1851,7 @@ mod tests {
     #[test]
     fn response_function_call_becomes_openai_tool_calls() {
         let resp = GeminiResponse {
+            response_id: None,
             candidates: vec![GeminiCandidate {
                 content: GeminiResponseContent {
                     parts: vec![GeminiResponsePart {
@@ -1748,6 +1867,7 @@ mod tests {
             }],
             prompt_feedback: None,
             usage_metadata: GeminiUsage {
+                cached_content: None,
                 prompt: 4,
                 candidates: 2,
                 tool_use_prompt: 0,

@@ -253,14 +253,27 @@ pub(super) fn anthropic_usage(
 }
 
 /// Translate an Anthropic `stop_reason` to an OpenAI `finish_reason`.
-fn map_finish_reason(stop_reason: Option<&str>) -> Option<String> {
-    match stop_reason {
-        Some("end_turn" | "stop_sequence") => Some("stop".to_owned()),
-        Some("max_tokens") => Some("length".to_owned()),
-        Some("tool_use") => Some("tool_calls".to_owned()),
-        Some(other) => Some(other.to_owned()),
-        None => None,
-    }
+///
+/// # Errors
+/// A retryable upstream error for `schema_enforcement_failed`: the answer
+/// does not match the requested schema and must be discarded.
+fn map_finish_reason(
+    provider: &str,
+    stop_reason: Option<&str>,
+) -> Result<Option<String>, ProviderError> {
+    let Some(reason) = stop_reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        "end_turn" | "stop_sequence" => "stop".to_owned(),
+        "max_tokens" | "model_context_window_exceeded" => "length".to_owned(),
+        "tool_use" => "tool_calls".to_owned(),
+        "refusal" => "content_filter".to_owned(),
+        "schema_enforcement_failed" => {
+            return Err(crate::mapping::failed_generation(provider, reason));
+        }
+        other => crate::mapping::unknown_finish_reason(provider, other),
+    }))
 }
 
 /// Build the Anthropic request body from an OpenAI-shaped [`ChatRequest`].
@@ -655,7 +668,15 @@ fn collect_stop_sequences(stop: &serde_json::Value) -> Vec<String> {
 }
 
 /// Build an OpenAI-shaped [`ChatResponse`] from an Anthropic response.
-fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatResponse {
+///
+/// # Errors
+/// [`map_finish_reason`]'s.
+fn translate_response(
+    resp: AnthropicResponse,
+    requested_model: &str,
+    provider_name: &str,
+) -> Result<ChatResponse, ProviderError> {
+    let finish_reason = map_finish_reason(provider_name, resp.stop_reason.as_deref())?;
     let mut content = String::new();
     let mut tool_calls: Vec<serde_json::Value> = Vec::new();
     for block in resp.content {
@@ -700,7 +721,7 @@ fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatRes
         anthropic_prompt_details(&resp.usage),
     );
 
-    ChatResponse {
+    Ok(ChatResponse {
         id: resp.id,
         object: "chat.completion".to_owned(),
         created: crate::mapping::unix_timestamp(), // Anthropic returns no creation time.
@@ -713,11 +734,11 @@ fn translate_response(resp: AnthropicResponse, requested_model: &str) -> ChatRes
                 name: None,
                 extra,
             },
-            finish_reason: map_finish_reason(resp.stop_reason.as_deref()),
+            finish_reason,
         }],
         usage: Some(usage),
         extra: serde_json::Map::new(),
-    }
+    })
 }
 
 /// Fuzz-only shims over the private translation functions above.
@@ -745,7 +766,7 @@ pub mod fuzzing {
     /// whatever parses; must never panic on malformed or adversarial input.
     pub fn fuzz_translate_response(data: &[u8], requested_model: &str) {
         if let Ok(resp) = serde_json::from_slice::<AnthropicResponse>(data) {
-            let _ = translate_response(resp, requested_model);
+            let _ = translate_response(resp, requested_model, "fuzz");
         }
     }
 }
@@ -823,7 +844,7 @@ impl ChatProvider for AnthropicProvider {
 
         let parsed: AnthropicResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("anthropic response: {e}")))?;
-        Ok(translate_response(parsed, &req.model))
+        translate_response(parsed, &req.model, &self.provider_name)
     }
 
     async fn chat_stream(
@@ -967,7 +988,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         assert_eq!(out.object, "chat.completion");
         assert_eq!(
             out.choices[0]
@@ -1005,7 +1026,7 @@ mod tests {
                 cache_read_input_tokens: Some(80),
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let usage = out.usage.unwrap();
         assert_eq!(usage.cached_tokens(), Some(80));
         assert_eq!(usage.cache_write_tokens(), Some(20));
@@ -1036,7 +1057,7 @@ mod tests {
                 cache_read_input_tokens: Some(64),
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let usage = out.usage.unwrap();
         assert_eq!(usage.cached_tokens(), Some(64));
         assert_eq!(usage.cache_write_tokens(), None);
@@ -1064,7 +1085,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         // Sanity-bound against a fixed past instant (2024-01-01 UTC) rather
         // than pinning an exact wall-clock value.
         assert!(out.created > 1_704_067_200);
@@ -1243,7 +1264,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let out = translate_response(resp, "claude-x");
+        let out = translate_response(resp, "claude-x", "anthropic").unwrap();
         let message = &out.choices[0].message;
         // Pure tool-call message: content is null, tool_calls carry the call.
         assert_eq!(message.content, None);
@@ -1259,12 +1280,20 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping_covers_known_values() {
-        assert_eq!(map_finish_reason(Some("end_turn")).as_deref(), Some("stop"));
-        assert_eq!(
-            map_finish_reason(Some("tool_use")).as_deref(),
-            Some("tool_calls")
-        );
-        assert_eq!(map_finish_reason(None), None);
+        let map = |r| map_finish_reason("anthropic", Some(r));
+        for (reason, expected) in [
+            ("end_turn", "stop"),
+            ("stop_sequence", "stop"),
+            ("tool_use", "tool_calls"),
+            ("max_tokens", "length"),
+            ("model_context_window_exceeded", "length"),
+            ("refusal", "content_filter"),
+            ("pause_turn", "stop"),
+        ] {
+            assert_eq!(map(reason).unwrap().as_deref(), Some(expected), "{reason}");
+        }
+        assert!(map("schema_enforcement_failed").is_err());
+        assert_eq!(map_finish_reason("anthropic", None).unwrap(), None);
     }
 
     #[test]

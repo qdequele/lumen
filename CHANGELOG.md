@@ -67,6 +67,21 @@ All notable changes to LUMEN are documented here. The format is based on
   sent as text only (a tool result, for example), `reasoning_effort`, or
   `n > 1`. Without `strict` these are still dropped, now with a `debug` log
   that names the kind of content, never the content.
+- Vertex AI: the `global` location and the `us` and `eu` multi-regions reach
+  their own endpoints, and a location that is not a region name is a
+  configuration error.
+- Gemini and Vertex AI: tokens read from the provider's cache are reported in
+  `prompt_tokens_details.cached_tokens` and priced at
+  `cost_per_1m_cached_input` when the model sets it.
+- `finish_reason` is always one of OpenAI's values on Anthropic, Gemini,
+  Vertex AI, Cohere and Bedrock: refusals are `content_filter`, a full context
+  window is `length`, and a tool call cut by the token limit is `length`. A
+  generation the provider reports as failed is a retryable upstream error, so
+  retries and fallbacks run.
+- Gemini and Vertex AI: an error sent inside a stream is returned as the
+  upstream error it is, and before any chunk when the stream opens on it.
+- Gemini, Vertex AI and Cohere answers carry a real `created` time, and Gemini
+  ones a non-empty `id`, the same on every chunk of a stream.
 
 ## [0.16.0] - 2026-12-17
 

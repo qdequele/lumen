@@ -44,6 +44,8 @@ use crate::sse::SseEvent;
 pub(super) struct CohereTranslator {
     /// Message id from `message-start` (empty until then).
     id: String,
+    /// When the stream was opened (Cohere sends no creation timestamp).
+    created: u64,
     /// The requested model (Cohere does not echo a model id in stream events).
     model: String,
     /// The provider instance name, for in-stream upstream errors.
@@ -61,6 +63,7 @@ impl CohereTranslator {
     pub(super) fn new(requested_model: &str, provider_name: &str) -> Self {
         Self {
             id: String::new(),
+            created: crate::mapping::unix_timestamp(),
             model: requested_model.to_owned(),
             provider_name: provider_name.to_owned(),
             tool_indices: HashMap::new(),
@@ -79,7 +82,7 @@ impl CohereTranslator {
         ChatChunk {
             id: self.id.clone(),
             object: "chat.completion.chunk".to_owned(),
-            created: 0, // Cohere does not stream a creation timestamp.
+            created: self.created,
             model: self.model.clone(),
             choices: vec![ChatChunkChoice {
                 index: 0,
@@ -169,7 +172,8 @@ impl SseTranslator for CohereTranslator {
             CohereEvent::MessageEnd { delta } => {
                 self.finished = true;
                 let usage = delta.usage.map(usage_from_cohere);
-                let finish_reason = map_finish_reason(delta.finish_reason.as_deref());
+                let finish_reason =
+                    map_finish_reason(&self.provider_name, delta.finish_reason.as_deref())?;
                 Ok(vec![
                     StreamItem::Chunk(self.chunk(ChatDelta::default(), finish_reason, usage)),
                     StreamItem::Done,

@@ -521,13 +521,13 @@ struct ConverseUsage {
 
 /// Translate a Converse `stopReason` to an OpenAI `finish_reason`. Shared with
 /// the streaming translator.
-fn map_finish_reason(stop_reason: Option<&str>) -> Option<String> {
+fn map_finish_reason(provider: &str, stop_reason: Option<&str>) -> Option<String> {
     match stop_reason {
         Some("end_turn" | "stop_sequence") => Some("stop".to_owned()),
-        Some("max_tokens") => Some("length".to_owned()),
+        Some("max_tokens" | "model_context_window_exceeded") => Some("length".to_owned()),
         Some("tool_use") => Some("tool_calls".to_owned()),
-        Some("content_filtered" | "guardrail_intervened") => Some("content_filter".to_owned()),
-        Some(other) => Some(other.to_owned()),
+        Some("content_filtered" | "guardrail_intervened" | "refusal") => Some("content_filter".to_owned()),
+        Some(other) => Some(crate::mapping::unknown_finish_reason(provider, other)),
         None => None,
     }
 }
@@ -840,7 +840,11 @@ fn collect_stop_sequences(stop: &serde_json::Value) -> Vec<String> {
 }
 
 /// Build an OpenAI-shaped [`ChatResponse`] from a Converse response.
-fn translate_response(resp: ConverseResponse, requested_model: &str) -> ChatResponse {
+fn translate_response(
+    resp: ConverseResponse,
+    requested_model: &str,
+    provider_name: &str,
+) -> ChatResponse {
     let mut content = String::new();
     let mut tool_calls: Vec<serde_json::Value> = Vec::new();
     for block in resp.output.message.content {
@@ -899,7 +903,7 @@ fn translate_response(resp: ConverseResponse, requested_model: &str) -> ChatResp
                 name: None,
                 extra,
             },
-            finish_reason: map_finish_reason(resp.stop_reason.as_deref()),
+            finish_reason: map_finish_reason(provider_name, resp.stop_reason.as_deref()),
         }],
         usage: Some(usage),
         extra: serde_json::Map::new(),
@@ -941,7 +945,7 @@ impl ChatProvider for BedrockProvider {
         let bytes = self.send(&path, body, &cancel).await?;
         let parsed: ConverseResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("bedrock response: {e}")))?;
-        Ok(translate_response(parsed, &req.model))
+        Ok(translate_response(parsed, &req.model, &self.provider_name))
     }
 
     async fn chat_stream(
@@ -1503,7 +1507,7 @@ mod tests {
             "usage": { "inputTokens": 10, "outputTokens": 5, "totalTokens": 15 }
         }))
         .unwrap();
-        let out = translate_response(resp, "anthropic.claude");
+        let out = translate_response(resp, "anthropic.claude", "b");
         assert_eq!(out.object, "chat.completion");
         assert_eq!(out.model, "anthropic.claude");
         assert_eq!(
@@ -1532,7 +1536,7 @@ mod tests {
             "usage": { "inputTokens": 4, "outputTokens": 2 }
         }))
         .unwrap();
-        let out = translate_response(resp, "m");
+        let out = translate_response(resp, "m", "b");
         let message = &out.choices[0].message;
         assert_eq!(message.content, None);
         let calls = message.extra["tool_calls"].as_array().unwrap();
@@ -1549,16 +1553,16 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping_covers_known_values() {
-        assert_eq!(map_finish_reason(Some("end_turn")).as_deref(), Some("stop"));
+        assert_eq!(map_finish_reason("b", Some("end_turn")).as_deref(), Some("stop"));
         assert_eq!(
-            map_finish_reason(Some("tool_use")).as_deref(),
+            map_finish_reason("b", Some("tool_use")).as_deref(),
             Some("tool_calls")
         );
         assert_eq!(
-            map_finish_reason(Some("guardrail_intervened")).as_deref(),
+            map_finish_reason("b", Some("guardrail_intervened")).as_deref(),
             Some("content_filter")
         );
-        assert_eq!(map_finish_reason(None), None);
+        assert_eq!(map_finish_reason("b", None), None);
     }
 
     #[test]

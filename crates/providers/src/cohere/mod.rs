@@ -182,7 +182,7 @@ impl ChatProvider for CohereProvider {
 
         let parsed: chat::CohereChatResponse = serde_json::from_slice(&bytes)
             .map_err(|e| ProviderError::Translation(format!("cohere chat response: {e}")))?;
-        Ok(chat::translate_response(parsed, &req.model))
+        chat::translate_response(parsed, &req.model, &self.provider_name)
     }
 
     async fn chat_stream(

@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::{
-    map_finish_reason, new_tool_call_id_prefix, prompt_block_error, with_thought_signature,
+    completion_id, map_finish_reason, new_tool_call_id_prefix, prompt_block_error, with_thought_signature,
     GeminiPromptFeedback, GeminiUsage,
 };
 use crate::chat::{SseTranslator, StreamItem};
@@ -22,6 +22,11 @@ use crate::sse::SseEvent;
 
 /// Translator state for one Gemini stream. Bounded by construction.
 pub(super) struct GoogleTranslator {
+    /// The completion id every chunk carries: the first fragment's
+    /// `responseId`, else a synthesized one. Empty until then.
+    id: String,
+    /// When the stream was opened (Gemini sends no creation timestamp).
+    created: u64,
     /// The client-requested model (Gemini events do not repeat it).
     model: String,
     /// The provider instance name, for error attribution.
@@ -38,11 +43,15 @@ pub(super) struct GoogleTranslator {
     /// Set once any `functionCall` part was forwarded; a trailing Gemini
     /// `STOP` then maps to OpenAI's `tool_calls` rather than `stop`.
     saw_tool_call: bool,
+    /// Set once any non-empty text was forwarded.
+    saw_text: bool,
 }
 
 impl GoogleTranslator {
     pub(super) fn new(requested_model: &str, provider_name: &str) -> Self {
         Self {
+            id: String::new(),
+            created: crate::mapping::unix_timestamp(),
             model: requested_model.to_owned(),
             provider_name: provider_name.to_owned(),
             started: false,
@@ -50,6 +59,7 @@ impl GoogleTranslator {
             next_tool_index: 0,
             tool_call_id_prefix: new_tool_call_id_prefix(),
             saw_tool_call: false,
+            saw_text: false,
         }
     }
 
@@ -60,9 +70,9 @@ impl GoogleTranslator {
         usage: Option<Usage>,
     ) -> ChatChunk {
         ChatChunk {
-            id: String::new(),
+            id: self.id.clone(),
             object: "chat.completion.chunk".to_owned(),
-            created: 0, // Gemini does not stream a creation timestamp.
+            created: self.created,
             model: self.model.clone(),
             choices: vec![ChatChunkChoice {
                 index: 0,
@@ -96,6 +106,13 @@ impl SseTranslator for GoogleTranslator {
         let parsed: GeminiStreamChunk = serde_json::from_str(&event.data)
             .map_err(|e| ProviderError::Translation(format!("gemini stream event: {e}")))?;
 
+        // A failure after the 200 is an event holding only `error`. Classified
+        // before any chunk, so a stream that opens on it can still be retried.
+        if let Some(error) = parsed.error {
+            self.finished = true;
+            return Err(stream_error(&self.provider_name, &error));
+        }
+
         // A prompt-level block arrives as a candidate-less fragment carrying
         // `promptFeedback.blockReason`; no `finishReason` ever follows. Surface
         // the refusal (LM-2013) and latch, rather than ending without a
@@ -107,6 +124,29 @@ impl SseTranslator for GoogleTranslator {
         ) {
             self.finished = true;
             return Err(err);
+        }
+
+        // A failed generation is an error too, also decided before any chunk.
+        let candidate = parsed.candidates.into_iter().next();
+        let mut finish = None;
+        if let Some(candidate) = &candidate {
+            let parts = &candidate.content.parts;
+            self.saw_text |= parts.iter().any(|p| !p.text.is_empty());
+            self.saw_tool_call |= parts.iter().any(|p| p.function_call.is_some());
+            finish = map_finish_reason(
+                &self.provider_name,
+                candidate.finish_reason.as_deref(),
+                self.saw_text || self.saw_tool_call,
+            )
+            .inspect_err(|_| self.finished = true)?;
+        }
+        // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
+        if self.saw_tool_call && finish.as_deref() == Some("stop") {
+            finish = Some("tool_calls".to_owned());
+        }
+
+        if self.id.is_empty() {
+            self.id = completion_id(parsed.response_id);
         }
 
         let mut items = Vec::new();
@@ -123,7 +163,7 @@ impl SseTranslator for GoogleTranslator {
             )));
         }
 
-        let Some(candidate) = parsed.candidates.into_iter().next() else {
+        let Some(candidate) = candidate else {
             // Usage-only / safety-only fragments carry nothing to forward.
             return Ok(items);
         };
@@ -136,7 +176,6 @@ impl SseTranslator for GoogleTranslator {
         let mut tool_deltas: Vec<serde_json::Value> = Vec::new();
         for part in candidate.content.parts {
             if let Some(call) = part.function_call {
-                self.saw_tool_call = true;
                 let index = self.next_tool_index;
                 self.next_tool_index += 1;
                 let args = if call.args.is_null() {
@@ -156,12 +195,6 @@ impl SseTranslator for GoogleTranslator {
             } else {
                 text.push_str(&part.text);
             }
-        }
-
-        let mut finish = map_finish_reason(candidate.finish_reason.as_deref());
-        // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
-        if self.saw_tool_call && finish.as_deref() == Some("stop") {
-            finish = Some("tool_calls".to_owned());
         }
 
         if !text.is_empty() {
@@ -199,10 +232,27 @@ impl SseTranslator for GoogleTranslator {
     }
 }
 
+/// Classify an in-stream error by the HTTP status in its `code` (a missing or
+/// unusable one is a generic 500). Its message is never logged nor returned.
+fn stream_error(provider: &str, error: &serde_json::Value) -> ProviderError {
+    let status = error
+        .get("code")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..=599).contains(code))
+        .unwrap_or(500);
+    tracing::warn!(provider, status, "gemini stream carried an error event");
+    crate::mapping::classify_status(provider, status, None)
+}
+
 // ---- Wire types (streaming fragments) --------------------------------------
 
 #[derive(Deserialize)]
 struct GeminiStreamChunk {
+    #[serde(rename = "responseId", default)]
+    response_id: Option<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
     #[serde(default)]
     candidates: Vec<GeminiStreamCandidate>,
     #[serde(rename = "usageMetadata", default)]
@@ -544,5 +594,83 @@ mod tests {
         assert_eq!(first.len(), 1);
         let again = t.translate(&event(serde_json::json!({}))).expect("ok");
         assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn an_error_event_is_classified_before_any_chunk() {
+        for (code, rate_limited) in [(429, true), (503, false)] {
+            let mut t = GoogleTranslator::new("g", "google-test");
+            let err = t
+                .translate(&event(json!({
+                    "error": { "code": code, "message": "SECRET", "status": "X" }
+                })))
+                .err()
+                .expect("an error, not a role chunk");
+            assert_eq!(
+                matches!(err, ProviderError::RateLimited { .. }),
+                rate_limited,
+                "{err:?}"
+            );
+            assert!(!format!("{err} {err:?}").contains("SECRET"));
+            // The stream is over.
+            let after = t
+                .translate(&event(
+                    json!({ "candidates": [{ "content": { "parts": [{ "text": "x" }] } }] }),
+                ))
+                .unwrap();
+            assert!(after.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_function_call_is_an_error_unless_something_was_sent() {
+        let failed = json!({ "candidates": [{ "finishReason": "MALFORMED_FUNCTION_CALL" }] });
+        let mut t = GoogleTranslator::new("g", "google-test");
+        assert!(t.translate(&event(failed.clone())).is_err());
+
+        let mut t = GoogleTranslator::new("g", "google-test");
+        t.translate(&event(
+            json!({ "candidates": [{ "content": { "parts": [{ "text": "x" }] } }] }),
+        ))
+        .unwrap();
+        let items = t.translate(&event(failed)).unwrap();
+        assert!(matches!(items.last(), Some(StreamItem::Done)));
+    }
+
+    #[test]
+    fn every_chunk_of_a_stream_has_the_same_id_and_time() {
+        for (id, expected) in [(Some("resp-1"), "resp-1"), (None, "chatcmpl-")] {
+            let mut t = GoogleTranslator::new("g", "google-test");
+            let mut fragment = json!({
+                "candidates": [{ "content": { "parts": [{ "text": "x" }] } }],
+            });
+            if let Some(id) = id {
+                fragment["responseId"] = json!(id);
+            }
+            let mut items = t.translate(&event(fragment)).unwrap();
+            items.extend(
+                t.translate(&event(json!({
+                    "candidates": [{ "finishReason": "STOP" }],
+                    "usageMetadata": { "promptTokenCount": 9, "cachedContentTokenCount": 8 }
+                })))
+                .unwrap(),
+            );
+            let chunks: Vec<&ChatChunk> = items
+                .iter()
+                .filter_map(|i| match i {
+                    StreamItem::Chunk(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
+            assert!(chunks.len() >= 3);
+            for c in &chunks {
+                assert!(c.id.starts_with(expected), "{}", c.id);
+                assert_eq!(c.id, chunks[0].id);
+                assert_eq!(c.created, chunks[0].created);
+                assert!(c.created > 1_704_067_200);
+            }
+            let usage = chunks[chunks.len() - 1].usage.unwrap();
+            assert_eq!(usage.prompt_tokens_details.unwrap().cached_tokens, Some(8));
+        }
     }
 }

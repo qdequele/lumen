@@ -256,6 +256,9 @@ capabilities = ["chat"]
   message back unchanged on the next turn and the gateway replays the
   signature with the call: Gemini 3 models answer 400 to a `functionCall`
   sent back without it.
+- **Cached tokens**: `usageMetadata.cachedContentTokenCount` (implicit and
+  explicit caching) is reported in `prompt_tokens_details.cached_tokens` and
+  priced at `cost_per_1m_cached_input` when the model sets it.
 - **Thinking tokens**: `usageMetadata.thoughtsTokenCount` is counted in
   `completion_tokens` and reported in
   `completion_tokens_details.reasoning_tokens`. It is absent, not `0`, when
@@ -320,7 +323,10 @@ cost_per_1m_input = 0.10
 - **base_url**: **required** - it carries the **GCP region** (e.g.
   `us-central1`), not a URL. The endpoint is derived from it:
   `https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/publishers/google/models/{model}:generateContent`
-  (and `:streamGenerateContent?alt=sse` when streaming).
+  (and `:streamGenerateContent?alt=sse` when streaming). `global` uses
+  `aiplatform.googleapis.com`, and the `us` and `eu` multi-regions
+  `aiplatform.{location}.rep.googleapis.com`. Anything but lowercase letters,
+  digits and `-` is a configuration error.
 - **Project id**: taken from the service-account JSON's `project_id`.
 - **Translation**: chat is identical to `google` (same `GenerateContent` wire
   schema), including streaming. Like Gemini, only inline base64 image data is
@@ -1542,7 +1548,15 @@ An unrecognised `response_format` **shape** (an unknown `type` value) is
 dropped with a debug log on the mapping providers, matching how unknown
 `tool_choice` shapes are handled: dropped, not guessed.
 
-Two more translations sit outside the table:
+More translations sit outside the table:
+
+- **`finish_reason`** is always one of OpenAI's values on these kinds. A
+  refusal (Claude `refusal`, Gemini `SPII`, `LANGUAGE` and image safety
+  reasons) is `content_filter`, a full context window is `length`, and an
+  unknown upstream reason is `stop` with a `debug` log. A generation the
+  provider reports as failed (Cohere `ERROR` and `TIMEOUT`, Claude
+  `schema_enforcement_failed`, a malformed Gemini function call with nothing
+  else in the answer) is a retryable upstream error.
 
 - **`top_p` on `anthropic`**: dropped whenever `temperature` is also set,
   whatever `strict` says. Claude accepts only one of the two, and

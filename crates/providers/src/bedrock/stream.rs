@@ -209,7 +209,7 @@ impl BedrockStreamTranslator {
                 let ev: MessageStop = parse(payload)?;
                 Ok(vec![StreamItem::Chunk(self.chunk(
                     ChatDelta::default(),
-                    map_finish_reason(ev.stop_reason.as_deref()),
+                    map_finish_reason(&self.provider_name, ev.stop_reason.as_deref()),
                     None,
                 ))])
             }

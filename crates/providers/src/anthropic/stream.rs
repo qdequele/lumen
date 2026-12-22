@@ -201,9 +201,12 @@ impl SseTranslator for AnthropicTranslator {
                     usage.output_tokens,
                     self.prompt_details(),
                 );
+                let finish_reason =
+                    map_finish_reason(&self.provider_name, delta.stop_reason.as_deref())
+                        .inspect_err(|_| self.finished = true)?;
                 Ok(vec![StreamItem::Chunk(self.chunk(
                     ChatDelta::default(),
-                    map_finish_reason(delta.stop_reason.as_deref()),
+                    finish_reason,
                     Some(usage),
                 ))])
             }

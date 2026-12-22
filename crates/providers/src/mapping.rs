@@ -133,6 +133,33 @@ pub fn check_chat_request(
     Ok(())
 }
 
+/// The OpenAI `finish_reason` for an upstream reason with no equivalent:
+/// `stop`, with a trace naming the reason. Clients validate the field against
+/// OpenAI's values, so an upstream one is never passed through.
+#[must_use]
+pub fn unknown_finish_reason(provider: &str, reason: &str) -> String {
+    tracing::debug!(
+        provider,
+        reason = shown_token(reason),
+        "finish reason without an OpenAI equivalent, reported as `stop`"
+    );
+    "stop".to_owned()
+}
+
+/// The error for a generation the upstream itself reports as failed in a 200
+/// answer (Cohere's `ERROR`, a malformed Gemini function call): a retryable
+/// upstream failure, so a retry or a fallback can answer instead of an empty
+/// success.
+#[must_use]
+pub fn failed_generation(provider: &str, reason: &str) -> ProviderError {
+    tracing::warn!(
+        provider,
+        reason = shown_token(reason),
+        "the upstream reported a failed generation"
+    );
+    classify_status(provider, 502, None)
+}
+
 /// Whether a message is translated with its images by the providers that
 /// carry them in user and plain assistant messages only: not a system
 /// message, a tool result, or an assistant message with `tool_calls`.
