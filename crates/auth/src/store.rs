@@ -2430,8 +2430,10 @@ impl KeyStore {
     ///
     /// Serves `GET /admin/usage` - an admin read, off the request path by
     /// design (the request path only ever touches the bounded channel). The
-    /// `WHERE` clause always carries the `ts` window, so the scan rides
-    /// `idx_usage_log_ts`; a `key_id` filter rides `idx_usage_log_key_id`.
+    /// `WHERE` clause always carries the `ts` window, so an unscoped report
+    /// rides `idx_usage_log_ts`, one scoped to a group, an account or a
+    /// project rides `idx_usage_log_group_ts` (its groups, within the window),
+    /// and a `key_id` filter rides `idx_usage_log_key_id`.
     /// Groups are ordered by cost (descending, then group name) and capped at
     /// `filter.limit` rows, so the result stays bounded whatever the table
     /// holds.

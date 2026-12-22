@@ -1258,3 +1258,24 @@ async fn platform_provider_keys_are_sealed_limited_toggled_and_removed_with_the_
     assert_eq!(left.len(), 19);
     assert!(left.iter().all(|k| k.provider == "openai"));
 }
+
+/// An account or project report seeks its groups' rows within the time window
+/// instead of reading their whole history.
+#[tokio::test]
+async fn a_scoped_usage_report_seeks_on_group_and_time() {
+    let store = KeyStore::in_memory().await.expect("open store");
+    let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(
+        "EXPLAIN QUERY PLAN SELECT SUM(cost) FROM usage_log WHERE ts >= 1 AND ts <= 2 \
+         AND group_id IN (SELECT id FROM budget_groups WHERE account_ref = 'a') \
+         AND group_id IN (SELECT id FROM budget_groups WHERE project_ref = 'p')",
+    )
+    .fetch_all(store.pool())
+    .await
+    .expect("plan");
+    let plan: Vec<String> = plan.into_iter().map(|row| row.3).collect();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_usage_log_group_ts (group_id=? AND ts>? AND ts<?)")),
+        "{plan:#?}"
+    );
+}
