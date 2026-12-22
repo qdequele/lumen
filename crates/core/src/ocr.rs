@@ -300,7 +300,8 @@ impl OcrDocument {
     /// # Errors
     /// `LM-1001`: a missing or non-object document, a `file` document (the
     /// gateway has no Files API), an unknown `type`, a missing or non-string
-    /// URL, any other URL scheme, or a malformed `data:` URI.
+    /// URL, any other URL scheme, a malformed `data:` URI, or an inline
+    /// `image_url` that does not hold an image.
     pub fn check(&self) -> Result<DocumentSource<'_>, GatewayError> {
         let invalid = |msg: &str| Err(GatewayError::InvalidRequest(msg.to_owned()));
         let map = match self.raw.as_ref() {

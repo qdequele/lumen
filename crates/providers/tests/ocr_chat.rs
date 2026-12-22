@@ -594,10 +594,25 @@ async fn the_clients_detail_is_forwarded() {
 async fn a_document_that_is_not_an_image_is_refused_with_no_upstream_call() {
     let mock = MockServer::start().await;
     mount_chat(&mock, completion(&json!("never"), "stop", None)).await;
-    let pdf = "data:application/pdf;base64,JVBERi0xLjcKSECRETPAYLOAD";
+    let document = |url: &str| {
+        OcrRequest::from_json(json!({
+            "model": "vllm/ocr",
+            "document": { "type": "image_url", "image_url": url }
+        }))
+        .expect("parses")
+    };
+    // Refused with the request, before any provider.
+    let refused = document("data:application/pdf;base64,JVBERi0xLjcKSECRETPAYLOAD")
+        .validate()
+        .expect_err("not an image");
+    assert_eq!(refused.code(), "LM-1001");
+    let message = refused.to_string();
+    assert!(message.contains("application/pdf"), "{message}");
+    assert!(!message.contains("SECRETPAYLOAD"), "{message}");
+    // The adapter refuses a type no chat API can be sent.
     let err = adapter(openai(&mock), ChatOcrConfig::default())
         .ocr(
-            request(&json!({ "type": "image_url", "image_url": pdf })),
+            document("data:image/;base64,SECRETPAYLOAD"),
             CancellationToken::new(),
         )
         .await
@@ -605,7 +620,6 @@ async fn a_document_that_is_not_an_image_is_refused_with_no_upstream_call() {
     match &err {
         ProviderError::UnsupportedInput { provider, reason } => {
             assert_eq!(provider, "vllm");
-            assert!(reason.contains("application/pdf"), "{reason}");
             assert!(!reason.contains("SECRETPAYLOAD"), "{reason}");
         }
         other => panic!("{other:?}"),
