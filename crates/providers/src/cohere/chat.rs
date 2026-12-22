@@ -279,13 +279,6 @@ fn translate_response_format(format: &Value) -> Option<Value> {
 /// `stream` is set explicitly by the calling path, never taken from the
 /// client's request (the gateway decides which upstream mode it needs).
 pub(super) fn translate_request(req: &ChatRequest, stream: bool) -> CohereChatRequest {
-    if req.n.is_some_and(|n| n > 1) {
-        tracing::debug!(
-            n = req.n,
-            "cohere chat: `n` (multiple completions) has no v2 chat equivalent; only one \
-             completion will be returned"
-        );
-    }
     CohereChatRequest {
         model: req.model.clone(),
         messages: req.messages.iter().map(translate_message).collect(),

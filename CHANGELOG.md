@@ -61,6 +61,12 @@ All notable changes to LUMEN are documented here. The format is based on
   exclusive bounds are rewritten for Gemini's schema type, and keywords it has
   no equivalent for are dropped. A schema that grows too large once its
   references are resolved is refused with `LM-1001`.
+- Anthropic, Gemini, Vertex AI, Cohere and Bedrock: with `strict = true`, a
+  request is refused with `LM-1001` when it carries something the provider
+  cannot take: a `file` or `input_audio` content part, an image in a message
+  sent as text only (a tool result, for example), `reasoning_effort`, or
+  `n > 1`. Without `strict` these are still dropped, now with a `debug` log
+  that names the kind of content, never the content.
 
 ## [0.16.0] - 2026-12-17
 

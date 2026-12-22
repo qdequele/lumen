@@ -54,6 +54,7 @@ const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "logit_bias",
     "frequency_penalty",
     "presence_penalty",
+    "reasoning_effort",
 ];
 
 /// An Anthropic chat provider.
@@ -382,32 +383,6 @@ fn effective_top_p(req: &ChatRequest) -> Option<f32> {
         return None;
     }
     req.top_p
-}
-
-/// OpenAI `n > 1` (several completions) has no Messages API equivalent: one
-/// message is always returned. Handled like [`UNSUPPORTED_CHAT_FIELDS`]
-/// (`n` is a typed request field, not part of `extra`): rejected in strict
-/// mode (`LM-1001`), dropped with a `debug` trace otherwise. `n` of 1 (or
-/// unset) is the default and always fine.
-///
-/// # Errors
-/// Returns [`ProviderError::UnsupportedField`] in strict mode when `n > 1`.
-fn check_n(provider: &str, strict: bool, n: Option<u32>) -> Result<(), ProviderError> {
-    if n.is_some_and(|n| n > 1) {
-        if strict {
-            return Err(ProviderError::UnsupportedField {
-                provider: provider.to_owned(),
-                field: "n".to_owned(),
-            });
-        }
-        tracing::debug!(
-            provider,
-            n,
-            "anthropic chat: `n` (multiple completions) has no Messages API equivalent; \
-             only one completion will be returned"
-        );
-    }
-    Ok(())
 }
 
 /// Build an Anthropic message `content`: a plain string when there are no
@@ -783,14 +758,14 @@ impl AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
-        check_n(&self.provider_name, self.strict, req.n)?;
         let url = format!("{}/v1/messages", self.base_url);
         let body = translate_request(&req, true);
         let headers = [
@@ -821,14 +796,14 @@ impl ChatProvider for AnthropicProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         check_response_format(&self.provider_name, self.strict, &req.extra)?;
-        check_n(&self.provider_name, self.strict, req.n)?;
         let url = format!("{}/v1/messages", self.base_url);
         let body = translate_request(&req, false);
         let headers = [

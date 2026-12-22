@@ -1469,6 +1469,10 @@ so each of these is either **mapped** onto a native equivalent or explicitly
 | `parallel_tool_calls` | mapped⁴ | unsupported | unsupported | unsupported |
 | `frequency_penalty` | unsupported | mapped (`generationConfig.frequencyPenalty`) | unsupported | mapped |
 | `presence_penalty` | unsupported | mapped (`generationConfig.presencePenalty`) | unsupported | mapped |
+| `reasoning_effort` | unsupported | unsupported | unsupported | unsupported |
+| `n` above 1 | unsupported | unsupported | unsupported | unsupported |
+| `file`, `input_audio` content parts | unsupported | unsupported | unsupported | unsupported |
+| an image outside a plain user or assistant message⁶ | unsupported | unsupported | refused | unsupported |
 
 ¹ `{"type": "json_object"}` becomes `generationConfig.responseMimeType:
 "application/json"`; `{"type": "json_schema"}` additionally carries
@@ -1513,6 +1517,10 @@ would only allow `{}`. A schema feature Anthropic rejects that the gateway
 does not adapt (a recursive `$ref`, for example) comes back as an upstream
 400, reported as `502` `LM-3003`.
 
+⁶ An image in a system message, a tool result or an assistant message with
+`tool_calls` is sent as text only. Cohere takes images in user messages only.
+Bedrock refuses these images whatever `strict` says.
+
 What happens to an **unsupported** field depends on the provider's `strict`
 flag (the same switch Ollama uses for embeddings `dimensions`, issue #25):
 
@@ -1534,11 +1542,8 @@ An unrecognised `response_format` **shape** (an unknown `type` value) is
 dropped with a debug log on the mapping providers, matching how unknown
 `tool_choice` shapes are handled: dropped, not guessed.
 
-Three more translations sit outside the table:
+Two more translations sit outside the table:
 
-- **`n` on `anthropic`**: `n > 1` is unsupported and follows the `strict`
-  rule above (dropped by default, 400 `LM-1001` with `strict = true`). `n`
-  unset or `1` is always fine.
 - **`top_p` on `anthropic`**: dropped whenever `temperature` is also set,
   whatever `strict` says. Claude accepts only one of the two, and
   `temperature` wins.

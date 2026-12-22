@@ -70,6 +70,7 @@ pub(crate) const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "top_logprobs",
     "logit_bias",
     "parallel_tool_calls",
+    "reasoning_effort",
 ];
 
 /// A Google Gemini chat provider.
@@ -986,11 +987,12 @@ impl ChatProvider for GoogleProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         // The model is part of the path; the key is a header, never the URL.
         let url = format!(
@@ -1090,11 +1092,12 @@ impl GoogleProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         // `alt=sse` selects SSE framing; the key stays in a header, never the URL.
         let url = format!(

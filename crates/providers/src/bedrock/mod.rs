@@ -106,6 +106,7 @@ const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "parallel_tool_calls",
     "frequency_penalty",
     "presence_penalty",
+    "reasoning_effort",
 ];
 
 /// An AWS Bedrock chat provider (Converse API).
@@ -392,11 +393,13 @@ impl BedrockProvider {
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<crate::chat::StreamItem, ProviderError>>, ProviderError>
     {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            // `serialize_body` refuses, strict or not, every image it cannot send.
+            |_| true,
         )?;
         let body = serialize_body(&req, &self.provider_name)?;
         let path = Self::path(&req.model, "converse-stream");
@@ -925,11 +928,13 @@ impl ChatProvider for BedrockProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            // `serialize_body` refuses, strict or not, every image it cannot send.
+            |_| true,
         )?;
         let body = serialize_body(&req, &self.provider_name)?;
         let path = Self::path(&req.model, "converse");
