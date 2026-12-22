@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
-use self::schema::gemini_schema;
+use self::schema::{gemini_schema, SchemaBudget};
 use self::stream::GoogleTranslator;
 use crate::chat::{items_to_chunks, items_to_sse_bytes, translate_sse_stream, StreamItem};
 use crate::http::{open_stream_with_headers, post_json_with_headers};
@@ -636,10 +636,12 @@ fn translate_request(
         .as_ref()
         .map(collect_stop_sequences)
         .unwrap_or_default();
+    // One amount of schema conversion for the whole request.
+    let mut budget = SchemaBudget::default();
     let (response_mime_type, response_schema) = req
         .extra
         .get("response_format")
-        .map(|format| translate_response_format(format, provider_name))
+        .map(|format| translate_response_format(format, provider_name, &mut budget))
         .transpose()?
         .unwrap_or_default();
     let generation_config = GeminiGenerationConfig {
@@ -672,7 +674,7 @@ fn translate_request(
             })
         },
         generation_config: Some(generation_config),
-        tools: translate_tools(req, provider_name)?,
+        tools: translate_tools(req, provider_name, &mut budget)?,
         tool_config: req.extra.get("tool_choice").and_then(translate_tool_choice),
     })
 }
@@ -775,7 +777,11 @@ fn tool_response_value(text: &str) -> serde_json::Value {
 ///
 /// # Errors
 /// [`gemini_schema`]'s.
-fn translate_tools(req: &ChatRequest, provider: &str) -> Result<Vec<GeminiTool>, ProviderError> {
+fn translate_tools(
+    req: &ChatRequest,
+    provider: &str,
+    budget: &mut SchemaBudget,
+) -> Result<Vec<GeminiTool>, ProviderError> {
     let mut declarations = Vec::new();
     for tool in req
         .extra
@@ -799,7 +805,7 @@ fn translate_tools(req: &ChatRequest, provider: &str) -> Result<Vec<GeminiTool>,
             parameters: function
                 .get("parameters")
                 .filter(|schema| !schema.is_null())
-                .map(|schema| gemini_schema(schema, provider))
+                .map(|schema| gemini_schema(schema, provider, budget))
                 .transpose()?,
         });
     }
@@ -889,6 +895,7 @@ fn gemini_parts(
 fn translate_response_format(
     format: &serde_json::Value,
     provider: &str,
+    budget: &mut SchemaBudget,
 ) -> Result<(Option<String>, Option<serde_json::Value>), ProviderError> {
     const JSON_MIME: &str = "application/json";
     Ok(match format.get("type").and_then(|v| v.as_str()) {
@@ -897,7 +904,7 @@ fn translate_response_format(
             let schema = format
                 .pointer("/json_schema/schema")
                 .filter(|schema| !schema.is_null())
-                .map(|schema| gemini_schema(schema, provider))
+                .map(|schema| gemini_schema(schema, provider, budget))
                 .transpose()?;
             if schema.is_none() {
                 tracing::debug!(
@@ -2182,5 +2189,77 @@ mod tests {
         let out = translate_request(&req, "google").unwrap();
         let cfg = out.generation_config.unwrap();
         assert_eq!(cfg.max_output_tokens, Some(500));
+    }
+
+    /// `depth` definitions, each using the next one twice.
+    fn doubling_schema(depth: usize) -> serde_json::Value {
+        let mut defs = serde_json::Map::new();
+        for i in 0..depth {
+            let next = json!({ "$ref": format!("#/$defs/d{}", i + 1) });
+            defs.insert(
+                format!("d{i}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            );
+        }
+        defs.insert(format!("d{depth}"), json!({ "type": "string" }));
+        json!({ "$defs": defs, "$ref": "#/$defs/d0" })
+    }
+
+    fn with_schemas(
+        tools: usize,
+        tool: &serde_json::Value,
+        format: Option<serde_json::Value>,
+    ) -> ChatRequest {
+        let tools: Vec<_> = (0..tools)
+            .map(|i| {
+                json!({ "type": "function",
+                    "function": { "name": format!("f{i}"), "parameters": tool } })
+            })
+            .collect();
+        let mut req = request(vec![msg("user", "hi")]);
+        req.extra.insert("tools".to_owned(), json!(tools));
+        if let Some(schema) = format {
+            req.extra.insert(
+                "response_format".to_owned(),
+                json!({ "type": "json_schema", "json_schema": { "schema": schema } }),
+            );
+        }
+        req
+    }
+
+    #[test]
+    fn the_schemas_of_a_request_share_one_budget() {
+        // Each of these is far under the limit alone.
+        let small = doubling_schema(6);
+        assert!(translate_request(&with_schemas(4, &small, None), "google").is_ok());
+        let err = translate_request(&with_schemas(400, &small, None), "google")
+            .err()
+            .expect("refused");
+        assert!(matches!(err, ProviderError::UnsupportedInput { .. }));
+        let err = lumen_core::GatewayError::from_provider("google", err);
+        assert_eq!((err.code(), err.http_status()), ("LM-1001", 400));
+
+        // The response format counts with the tools.
+        let half = doubling_schema(10);
+        let format = Some(half.clone());
+        assert!(translate_request(&with_schemas(1, &half, None), "google").is_ok());
+        assert!(translate_request(&with_schemas(0, &half, format.clone()), "google").is_ok());
+        assert!(translate_request(&with_schemas(1, &half, format), "google").is_err());
+    }
+
+    #[test]
+    fn a_large_set_of_ordinary_tools_is_accepted() {
+        let properties: serde_json::Map<_, _> = (0..15)
+            .map(|i| {
+                let text = "What this argument means, in one ordinary sentence of text.";
+                (
+                    format!("argument_{i}"),
+                    json!({ "type": "string", "description": text }),
+                )
+            })
+            .collect();
+        let tool =
+            json!({ "type": "object", "properties": properties, "required": ["argument_0"] });
+        assert!(translate_request(&with_schemas(256, &tool, None), "google").is_ok());
     }
 }

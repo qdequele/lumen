@@ -1498,7 +1498,8 @@ Gemini's OpenAPI subset: `$ref` is inlined (a recursive one is cut to its
 type), `["string", "null"]` and a `null` branch become `nullable`, `oneOf`
 becomes `anyOf`, `allOf` is merged, a string `const` becomes a one-value
 `enum`, exclusive bounds become inclusive ones, and any other keyword it has
-no equivalent for is dropped. A schema that grows too large once its
+no equivalent for is dropped. A request whose schemas, every
+tool and the `response_format` together, grow past about 4 MiB once their
 references are inlined is refused (400 `LM-1001`). Note that `additionalProperties: false` is
 therefore **dropped, not enforced**, on Gemini: the model may still emit
 extra keys (each strip is logged at `debug` level).

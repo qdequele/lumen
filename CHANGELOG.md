@@ -62,8 +62,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - Gemini and Vertex AI: full JSON Schema works in structured outputs and tool
   parameters. `$ref`, `const`, `["string", "null"]`, `oneOf`, `allOf` and
   exclusive bounds are rewritten for Gemini's schema type, and keywords it has
-  no equivalent for are dropped. A schema that grows too large once its
-  references are resolved is refused with `LM-1001`.
+  no equivalent for are dropped. A request whose schemas (every tool and
+  the response format together) grow too large once their references are
+  resolved is refused with `LM-1001`.
 - Anthropic, Gemini, Vertex AI, Cohere and Bedrock: with `strict = true`, a
   request is refused with `LM-1001` when it carries something the provider
   cannot take: a `file` or `input_audio` content part, an image in a message

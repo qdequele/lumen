@@ -17,17 +17,24 @@
 //! Every other keyword is dropped with a `debug` trace: the schema Gemini
 //! enforces may be looser than the client's, never different.
 
+use std::collections::HashSet;
+
 use lumen_core::ProviderError;
 use serde_json::{json, Map, Value};
 
-/// Most subschemas one schema may expand to once its references are inlined.
-/// A few definitions that refer to each other several times grow
-/// exponentially, so the expansion needs its own bound.
-const MAX_SUBSCHEMAS: usize = 20_000;
+/// What the schemas of one request may cost to convert, in units of about one
+/// byte of the result. Definitions that refer to each other several times
+/// grow exponentially once inlined, and a request holds many schemas, so all
+/// of them (every tool's `parameters` and the `response_format`) draw on the
+/// same amount. Everything the conversion reads, writes or moves is charged.
+/// An ordinary property costs about 750: 256 tools of 15 properties fit.
+const REQUEST_BUDGET: usize = 4 * 1024 * 1024;
 
-/// Most bytes of keywords the inlined references may add up to, for the same
-/// reason: a long description would be copied at every use.
-const MAX_INLINED_BYTES: usize = 4 * 1024 * 1024;
+/// Charged for each object written: a subschema, or one inside a copied value.
+const SUBSCHEMA: usize = 384;
+
+/// Charged for each value or map entry, on top of its text.
+const NODE: usize = 96;
 
 /// Deepest nesting of the expanded schema. A schema without references never
 /// gets there: the JSON parser stops first.
@@ -58,37 +65,48 @@ const KEPT: &[&str] = &[
 /// names are never touched and their order is kept.
 ///
 /// # Errors
-/// [`ProviderError::UnsupportedInput`] when inlining the references makes the
-/// schema larger than [`MAX_SUBSCHEMAS`] or [`MAX_INLINED_BYTES`], or
-/// deeper than [`MAX_DEPTH`].
-pub(super) fn gemini_schema(schema: &Value, provider: &str) -> Result<Value, ProviderError> {
+/// [`ProviderError::UnsupportedInput`] when the schema costs more than what
+/// is left of the request's `budget`, or is deeper than [`MAX_DEPTH`].
+pub(super) fn gemini_schema(
+    schema: &Value,
+    provider: &str,
+    budget: &mut SchemaBudget,
+) -> Result<Value, ProviderError> {
     let mut converter = Converter {
         root: schema,
         provider,
+        budget,
         open_refs: Vec::new(),
-        subschemas: 0,
-        inlined_bytes: 0,
         depth: 0,
     };
     converter.convert(schema).map(Value::Object)
 }
 
-struct Converter<'a> {
+/// What is left of a request's [`REQUEST_BUDGET`]. One is made per request
+/// and shared by all its schemas.
+pub(super) struct SchemaBudget(usize);
+
+impl Default for SchemaBudget {
+    fn default() -> Self {
+        Self(REQUEST_BUDGET)
+    }
+}
+
+struct Converter<'a, 'b> {
     /// The document `#/...` references point into.
     root: &'a Value,
     provider: &'a str,
-    /// The references being inlined, outermost first: meeting one again is a
-    /// recursive schema.
-    open_refs: Vec<&'a str>,
-    subschemas: usize,
-    inlined_bytes: usize,
+    budget: &'b mut SchemaBudget,
+    /// The referenced schemas being inlined, outermost first: meeting one
+    /// again is a recursive schema.
+    open_refs: Vec<&'a Value>,
     depth: usize,
 }
 
-impl<'a> Converter<'a> {
+impl<'a> Converter<'a, '_> {
     fn convert(&mut self, schema: &'a Value) -> Result<Map<String, Value>, ProviderError> {
-        self.subschemas += 1;
-        if self.subschemas > MAX_SUBSCHEMAS || self.depth > MAX_DEPTH {
+        self.charge(SUBSCHEMA)?;
+        if self.depth > MAX_DEPTH {
             return Err(self.too_large());
         }
         // `true` (anything goes) and malformed schemas constrain nothing.
@@ -104,27 +122,103 @@ impl<'a> Converter<'a> {
     fn too_large(&self) -> ProviderError {
         ProviderError::UnsupportedInput {
             provider: self.provider.to_owned(),
-            reason: "a JSON schema this large once its references are resolved".to_owned(),
+            reason: "JSON schemas this large (its tools and response_format together, \
+                     once their references are resolved)"
+                .to_owned(),
         }
     }
 
-    /// Count a keyword copied from an inlined reference.
-    fn charge(&mut self, key: &str, value: &Value) -> Result<(), ProviderError> {
-        if self.open_refs.is_empty() {
-            return Ok(());
-        }
-        let copied = match key {
-            // Counted as subschemas; the property names are copied here.
+    fn charge(&mut self, units: usize) -> Result<(), ProviderError> {
+        let left = self.budget.0.checked_sub(units);
+        self.budget.0 = left.unwrap_or(0);
+        left.map(|_| ()).ok_or_else(|| self.too_large())
+    }
+
+    /// Charge for reading a keyword and for what is copied of its value. The
+    /// subschemas in it are charged as they are converted.
+    fn charge_keyword(&mut self, key: &str, value: &Value) -> Result<(), ProviderError> {
+        let value = match key {
+            // Resolving a pointer looks up one key per segment.
+            "$ref" => value
+                .as_str()
+                .map_or(NODE, |r| r.len() + NODE * r.split('/').count()),
+            // Each type may become a branch of its own.
+            "type" => value_bytes(value) + SUBSCHEMA * value.as_array().map_or(0, Vec::len),
             "properties" => value
                 .as_object()
-                .map_or(0, |props| props.keys().map(String::len).sum()),
-            "const" | "enum" => value_bytes(value),
+                .map_or(NODE, |props| props.keys().map(|k| NODE + k.len()).sum()),
+            "const" | "enum" | "exclusiveMinimum" | "exclusiveMaximum" => value_bytes(value),
             kept if KEPT.contains(&kept) => value_bytes(value),
-            _ => 0,
+            _ => NODE,
         };
-        self.inlined_bytes = self.inlined_bytes.saturating_add(copied);
-        if self.inlined_bytes > MAX_INLINED_BYTES {
-            return Err(self.too_large());
+        self.charge(key.len() + value)
+    }
+
+    /// Add `from`'s constraints to `into`: `properties` and `required` are
+    /// united (the caller removes the repeated names), any other keyword is
+    /// kept from `into` when both set it.
+    fn merge(
+        &mut self,
+        into: &mut Map<String, Value>,
+        from: Map<String, Value>,
+    ) -> Result<(), ProviderError> {
+        for (key, value) in from {
+            match (into.get_mut(&key), value) {
+                (Some(Value::Object(props)), Value::Object(more)) if key == "properties" => {
+                    self.charge(more.keys().map(|k| NODE + k.len()).sum())?;
+                    props.extend(more);
+                }
+                (Some(Value::Array(names)), Value::Array(more)) if key == "required" => {
+                    self.charge(NODE * more.len())?;
+                    names.extend(more);
+                }
+                (Some(_), _) => {}
+                (None, value) => {
+                    into.insert(key, value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the first of each name in `required`.
+    fn unique_required(&mut self, out: &mut Map<String, Value>) -> Result<(), ProviderError> {
+        let Some(Value::Array(names)) = out.get_mut("required") else {
+            return Ok(());
+        };
+        self.charge(names.iter().map(value_bytes).sum())?;
+        let mut seen = HashSet::new();
+        let first: Vec<bool> = names
+            .iter()
+            .map(|name| name.as_str().is_none_or(|name| seen.insert(name)))
+            .collect();
+        let mut first = first.into_iter();
+        names.retain(|_| first.next().unwrap_or(true));
+        Ok(())
+    }
+
+    /// `anyOf` without its `null` branches, which become `nullable`. A single
+    /// remaining branch is merged into the schema itself.
+    fn set_any_of(
+        &mut self,
+        out: &mut Map<String, Value>,
+        mut subs: Vec<Map<String, Value>>,
+    ) -> Result<(), ProviderError> {
+        let total = subs.len();
+        subs.retain(|sub| sub.get("type").and_then(Value::as_str) != Some("null"));
+        if subs.len() < total {
+            out.insert("nullable".to_owned(), json!(true));
+        }
+        if subs.len() == 1 {
+            return self.merge(out, subs.remove(0));
+        }
+        if !subs.is_empty() {
+            if out.contains_key("anyOf") {
+                trace_dropped("anyOf");
+                return Ok(());
+            }
+            let subs = subs.into_iter().map(Value::Object).collect();
+            out.insert("anyOf".to_owned(), Value::Array(subs));
         }
         Ok(())
     }
@@ -135,16 +229,16 @@ impl<'a> Converter<'a> {
     ) -> Result<Map<String, Value>, ProviderError> {
         let mut out = Map::new();
         for (key, value) in map {
-            self.charge(key, value)?;
+            self.charge_keyword(key, value)?;
             match key.as_str() {
                 "$ref" => {
                     let target = self.convert_ref(value)?;
-                    merge(&mut out, target);
+                    self.merge(&mut out, target)?;
                 }
                 "allOf" => {
                     for sub in value.as_array().into_iter().flatten() {
                         let sub = self.convert(sub)?;
-                        merge(&mut out, sub);
+                        self.merge(&mut out, sub)?;
                     }
                 }
                 "anyOf" | "oneOf" => {
@@ -152,7 +246,7 @@ impl<'a> Converter<'a> {
                     let subs = subs
                         .map(|sub| self.convert(sub))
                         .collect::<Result<Vec<_>, _>>()?;
-                    set_any_of(&mut out, subs);
+                    self.set_any_of(&mut out, subs)?;
                 }
                 "type" => set_type(&mut out, map, value),
                 "const" => set_const(&mut out, value),
@@ -162,7 +256,7 @@ impl<'a> Converter<'a> {
                     for (name, sub) in value.as_object().into_iter().flatten() {
                         props.insert(name.clone(), Value::Object(self.convert(sub)?));
                     }
-                    merge(&mut out, one("properties", Value::Object(props)));
+                    self.merge(&mut out, one("properties", Value::Object(props)))?;
                 }
                 "items" => {
                     let items = self.convert_items(value)?;
@@ -178,7 +272,7 @@ impl<'a> Converter<'a> {
                 // The schema's own keywords win over those of a `$ref`.
                 kept if KEPT.contains(&kept) => {
                     if kept == "required" {
-                        merge(&mut out, one(kept, value.clone()));
+                        self.merge(&mut out, one(kept, value.clone()))?;
                     } else {
                         out.insert(kept.to_owned(), value.clone());
                     }
@@ -186,10 +280,18 @@ impl<'a> Converter<'a> {
                 dropped => trace_dropped(dropped),
             }
         }
+        if ["$ref", "allOf", "anyOf", "oneOf"]
+            .iter()
+            .any(|merged| map.contains_key(*merged))
+        {
+            self.unique_required(&mut out)?;
+        }
         // Several types are one `anyOf` branch each, with the keywords of
         // that type moved into it.
-        if let Some(Value::Array(types)) = out.get("type").cloned() {
-            split_types(&mut out, &types);
+        if out.get("type").is_some_and(Value::is_array) {
+            if let Some(Value::Array(types)) = out.shift_remove("type") {
+                split_types(&mut out, types);
+            }
         }
         Ok(out)
     }
@@ -203,7 +305,7 @@ impl<'a> Converter<'a> {
             .map(|sub| self.convert(sub))
             .collect::<Result<Vec<_>, _>>()?;
         let mut items = Map::new();
-        set_any_of(&mut items, subs);
+        self.set_any_of(&mut items, subs)?;
         Ok(items)
     }
 
@@ -212,20 +314,22 @@ impl<'a> Converter<'a> {
     fn convert_ref(&mut self, value: &'a Value) -> Result<Map<String, Value>, ProviderError> {
         let target = value
             .as_str()
-            .and_then(|r| Some((r, self.root.pointer(r.strip_prefix('#')?)?)));
-        let Some((reference, target)) = target else {
+            .and_then(|r| self.root.pointer(r.strip_prefix('#')?));
+        let Some(target) = target else {
             trace_dropped("$ref");
             return Ok(Map::new());
         };
-        if self.open_refs.contains(&reference) || std::ptr::eq(target, self.root) {
+        if std::ptr::eq(target, self.root)
+            || self.open_refs.iter().any(|r| std::ptr::eq(*r, target))
+        {
             tracing::debug!("gemini chat: a recursive JSON schema reference was cut to its type");
-            return Ok(target
-                .get("type")
-                .filter(|t| t.is_string())
-                .map(|t| one("type", t.clone()))
-                .unwrap_or_default());
+            let Some(kind) = target.get("type").filter(|t| t.is_string()) else {
+                return Ok(Map::new());
+            };
+            self.charge(value_bytes(kind))?;
+            return Ok(one("type", kind.clone()));
         }
-        self.open_refs.push(reference);
+        self.open_refs.push(target);
         let out = self.convert(target);
         self.open_refs.pop();
         out
@@ -234,15 +338,15 @@ impl<'a> Converter<'a> {
 
 /// About how many bytes a copy of `value` takes.
 fn value_bytes(value: &Value) -> usize {
-    const NODE: usize = 32;
     match value {
         Value::String(s) => NODE + s.len(),
         Value::Array(items) => NODE + items.iter().map(value_bytes).sum::<usize>(),
         Value::Object(map) => {
-            NODE + map
-                .iter()
-                .map(|(k, v)| k.len() + value_bytes(v))
-                .sum::<usize>()
+            SUBSCHEMA
+                + map
+                    .iter()
+                    .map(|(k, v)| k.len() + value_bytes(v))
+                    .sum::<usize>()
         }
         _ => NODE,
     }
@@ -262,80 +366,42 @@ fn trace_dropped(keyword: &str) {
     );
 }
 
-/// Add `from`'s constraints to `into`: `properties` and `required` are
-/// united, any other keyword is kept from `into` when both set it.
-fn merge(into: &mut Map<String, Value>, from: Map<String, Value>) {
-    for (key, value) in from {
-        match (into.get_mut(&key), value) {
-            (Some(Value::Object(props)), Value::Object(more)) if key == "properties" => {
-                props.extend(more);
-            }
-            (Some(Value::Array(names)), Value::Array(more)) if key == "required" => {
-                for name in more {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
-            }
-            (Some(_), _) => {}
-            (None, value) => {
-                into.insert(key, value);
-            }
-        }
-    }
-}
-
-/// `anyOf` without its `null` branches, which become `nullable`. A single
-/// remaining branch is merged into the schema itself.
-fn set_any_of(out: &mut Map<String, Value>, subs: Vec<Map<String, Value>>) {
-    let total = subs.len();
-    let mut subs: Vec<_> = subs
-        .into_iter()
-        .filter(|sub| sub.get("type") != Some(&json!("null")))
-        .collect();
-    if subs.len() < total {
-        out.insert("nullable".to_owned(), json!(true));
-    }
-    if subs.len() == 1 {
-        merge(out, subs.remove(0));
-    } else if !subs.is_empty() {
-        if out.contains_key("anyOf") {
-            trace_dropped("anyOf");
-            return;
-        }
-        let subs = subs.into_iter().map(Value::Object).collect();
-        out.insert("anyOf".to_owned(), Value::Array(subs));
-    }
-}
-
 fn set_type(out: &mut Map<String, Value>, map: &Map<String, Value>, value: &Value) {
     let Some(types) = value.as_array() else {
         out.insert("type".to_owned(), value.clone());
         return;
     };
-    let named: Vec<Value> = types
+    let mut seen = HashSet::new();
+    let named: Vec<&str> = types
         .iter()
-        .filter(|t| t.as_str() != Some("null"))
-        .cloned()
+        .filter_map(Value::as_str)
+        .filter(|t| *t != "null" && seen.insert(*t))
         .collect();
-    if named.len() < types.len() && !named.is_empty() {
+    let null = types.iter().any(|t| t.as_str() == Some("null"));
+    if null && !named.is_empty() {
         out.insert("nullable".to_owned(), json!(true));
     }
     match named.as_slice() {
-        [] => out.insert("type".to_owned(), json!("null")),
-        [only] => out.insert("type".to_owned(), only.clone()),
+        [] if null => out.insert("type".to_owned(), json!("null")),
+        [] => None,
+        [only] => out.insert("type".to_owned(), json!(only)),
         // An explicit `anyOf` already says more than the list of types.
         _ if map.contains_key("anyOf") || map.contains_key("oneOf") => None,
         // Split into an `anyOf` once every keyword is known.
-        _ => out.insert("type".to_owned(), Value::Array(named)),
+        _ => out.insert("type".to_owned(), json!(named)),
     };
 }
 
-/// Move the keywords that belong to one type into that type's branch.
-fn split_types(out: &mut Map<String, Value>, types: &[Value]) {
-    out.shift_remove("type");
-    let keywords_of = |t: &str| -> &[&str] {
-        match t {
+/// Move the keywords that belong to one type into that type's branch. The
+/// types are distinct, so only the bounds, which two types share, are copied.
+fn split_types(out: &mut Map<String, Value>, types: Vec<Value>) {
+    let bounds: Vec<(&str, Value)> = ["minimum", "maximum"]
+        .into_iter()
+        .filter_map(|bound| Some((bound, out.get(bound)?.clone())))
+        .collect();
+    let mut branches = Vec::with_capacity(types.len());
+    for t in types {
+        let keywords: &[&str] = match t.as_str().unwrap_or_default() {
             "object" => &[
                 "properties",
                 "required",
@@ -347,24 +413,20 @@ fn split_types(out: &mut Map<String, Value>, types: &[Value]) {
             "string" => &["enum", "format", "pattern", "minLength", "maxLength"],
             "integer" | "number" => &["minimum", "maximum"],
             _ => &[],
-        }
-    };
-    let branches = types
-        .iter()
-        .map(|t| {
-            let mut branch = one("type", t.clone());
-            for keyword in keywords_of(t.as_str().unwrap_or_default()) {
-                if let Some(value) = out.get(*keyword) {
-                    branch.insert((*keyword).to_owned(), value.clone());
-                }
+        };
+        let numeric = matches!(t.as_str(), Some("integer" | "number"));
+        let mut branch = one("type", t);
+        for keyword in keywords {
+            if let Some(value) = out.shift_remove(*keyword) {
+                branch.insert((*keyword).to_owned(), value);
             }
-            Value::Object(branch)
-        })
-        .collect();
-    for t in types {
-        for keyword in keywords_of(t.as_str().unwrap_or_default()) {
-            out.shift_remove(*keyword);
         }
+        if numeric {
+            for (bound, value) in &bounds {
+                branch.entry(*bound).or_insert_with(|| value.clone());
+            }
+        }
+        branches.push(Value::Object(branch));
     }
     out.insert("anyOf".to_owned(), Value::Array(branches));
 }
@@ -462,7 +524,7 @@ mod tests {
     // `json!` literals read better passed by value in test fixtures.
     #[allow(clippy::needless_pass_by_value)]
     fn convert(schema: Value) -> Value {
-        gemini_schema(&schema, "google").expect("converts")
+        gemini_schema(&schema, "google", &mut SchemaBudget::default()).expect("converts")
     }
 
     #[test]
@@ -613,7 +675,7 @@ mod tests {
         }
         defs.insert("d40".to_owned(), json!({ "type": "string" }));
         let schema = json!({ "$defs": defs, "$ref": "#/$defs/d0" });
-        let err = gemini_schema(&schema, "google").unwrap_err();
+        let err = gemini_schema(&schema, "google", &mut SchemaBudget::default()).unwrap_err();
         assert!(matches!(err, ProviderError::UnsupportedInput { .. }));
     }
 
@@ -628,7 +690,7 @@ mod tests {
             "type": "object",
             "properties": props
         });
-        assert!(gemini_schema(&schema, "google").is_err());
+        assert!(gemini_schema(&schema, "google", &mut SchemaBudget::default()).is_err());
     }
 
     #[test]
@@ -641,6 +703,34 @@ mod tests {
             );
         }
         let schema = json!({ "$defs": defs, "$ref": "#/$defs/d0" });
-        assert!(gemini_schema(&schema, "google").is_err());
+        assert!(gemini_schema(&schema, "google", &mut SchemaBudget::default()).is_err());
+    }
+
+    #[test]
+    fn a_type_listed_twice_counts_once() {
+        assert_eq!(
+            convert(json!({ "type": ["object", "object"], "properties": { "a": {} } })),
+            json!({ "type": "object", "properties": { "a": {} } })
+        );
+        assert_eq!(
+            convert(json!({ "type": ["integer", "number", "integer"], "minimum": 1 })),
+            json!({ "anyOf": [
+                { "type": "integer", "minimum": 1 }, { "type": "number", "minimum": 1 }
+            ] })
+        );
+    }
+
+    #[test]
+    fn the_keywords_read_behind_a_much_used_reference_count() {
+        // None of them reaches the result, but each use reads them all.
+        let unknown: Map<String, Value> = (0..2_000).map(|i| (format!("x{i}"), json!(0))).collect();
+        let long_type = json!({ "type": "x".repeat(20_000) });
+        for def in [Value::Object(unknown), long_type] {
+            let props: Map<String, Value> = (0..1_000)
+                .map(|i| (format!("p{i}"), json!({ "$ref": "#/$defs/d" })))
+                .collect();
+            let schema = json!({ "$defs": { "d": def }, "type": "object", "properties": props });
+            assert!(gemini_schema(&schema, "google", &mut SchemaBudget::default()).is_err());
+        }
     }
 }
