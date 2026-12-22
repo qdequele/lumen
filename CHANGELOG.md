@@ -88,6 +88,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - Anthropic: `temperature` and `top_p` are no longer sent to the Claude models
   that take neither (version 4.7 and later), and a `temperature` above 1 is
   sent as 1. With `strict = true` such a value is refused with `LM-1001`.
+- Bedrock: an empty tool result or message no longer makes the request fail,
+  and `tool_choice: "none"` is honoured. Once the history holds a tool call it
+  cannot be: the request is then refused with `LM-1001` when `strict = true`.
 
 ## [0.16.0] - 2026-12-17
 

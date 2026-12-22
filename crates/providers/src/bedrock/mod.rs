@@ -401,7 +401,7 @@ impl BedrockProvider {
             // `serialize_body` refuses, strict or not, every image it cannot send.
             |_| true,
         )?;
-        let body = serialize_body(&req, &self.provider_name)?;
+        let body = serialize_body(&req, &self.provider_name, self.strict)?;
         let path = Self::path(&req.model, "converse-stream");
         let bytes = self.open(&path, body, &cancel).await?;
         let translator = BedrockStreamTranslator::new(
@@ -533,11 +533,62 @@ fn map_finish_reason(provider: &str, stop_reason: Option<&str>) -> Option<String
 }
 
 /// Serialize a [`ChatRequest`] into the exact Converse request bytes to sign
-/// and send, after [`check_images`].
-fn serialize_body(req: &ChatRequest, provider: &str) -> Result<Vec<u8>, ProviderError> {
+/// and send, after [`check_images`] and [`check_tool_choice`].
+fn serialize_body(
+    req: &ChatRequest,
+    provider: &str,
+    strict: bool,
+) -> Result<Vec<u8>, ProviderError> {
     check_images(req, provider)?;
+    check_tool_choice(req, provider, strict)?;
     serde_json::to_vec(&translate_request(req))
         .map_err(|e| ProviderError::Translation(format!("bedrock request: {e}")))
+}
+
+/// Whether the request forbids tool calls (`tool_choice: "none"`).
+fn forbids_tools(req: &ChatRequest) -> bool {
+    req.extra
+        .get("tool_choice")
+        .and_then(serde_json::Value::as_str)
+        == Some("none")
+}
+
+/// Whether the history holds a tool call or a tool result: Converse then
+/// requires `toolConfig`.
+fn has_tool_history(req: &ChatRequest) -> bool {
+    req.messages.iter().any(|m| {
+        m.role == "tool"
+            || m.extra
+                .get("tool_calls")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|calls| !calls.is_empty())
+    })
+}
+
+/// Converse has no `none` tool choice. Leaving the tools out says the same,
+/// except when the history holds tool traffic (see [`has_tool_history`]):
+/// then the model may still call a tool, so a strict provider refuses the
+/// request and a lenient one traces it.
+fn check_tool_choice(req: &ChatRequest, provider: &str, strict: bool) -> Result<(), ProviderError> {
+    let has_tools = req
+        .extra
+        .get("tools")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|tools| !tools.is_empty());
+    if !(has_tools && forbids_tools(req) && has_tool_history(req)) {
+        return Ok(());
+    }
+    if strict {
+        return Err(ProviderError::UnsupportedField {
+            provider: provider.to_owned(),
+            field: "tool_choice".to_owned(),
+        });
+    }
+    tracing::debug!(
+        provider,
+        "`tool_choice: none` cannot be enforced after a tool call; dropped"
+    );
+    Ok(())
 }
 
 /// Every image part must translate to a Converse `image` block: a base64
@@ -641,13 +692,19 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
         // `developer` is OpenAI's newer name for `system`; both become
         // top-level `system` blocks, in order.
         if m.is_system_role() {
-            if !text.is_empty() {
+            if !is_blank(&text) {
                 system.push(json!({ "text": text }));
             }
             continue;
         }
         match m.role.as_str() {
             "tool" => {
+                // A tool may well return nothing, but its call needs a result.
+                let text = if is_blank(&text) {
+                    EMPTY_TOOL_RESULT
+                } else {
+                    text.as_str()
+                };
                 let block = json!({
                     "toolResult": {
                         "toolUseId": m.extra.get("tool_call_id").cloned().unwrap_or_default(),
@@ -662,7 +719,7 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
                     .is_some_and(serde_json::Value::is_array) =>
             {
                 let mut content = Vec::new();
-                if !text.is_empty() {
+                if !is_blank(&text) {
                     content.push(json!({ "text": text }));
                 }
                 if let Some(calls) = m.extra.get("tool_calls").and_then(|v| v.as_array()) {
@@ -709,13 +766,26 @@ fn translate_request(req: &ChatRequest) -> ConverseRequest {
     }
 }
 
+/// What a tool result with no text says, Converse refusing blank text blocks.
+const EMPTY_TOOL_RESULT: &str = "(no output)";
+
+/// Whether Converse would refuse this text block: it answers 400 to an empty
+/// or whitespace-only one.
+fn is_blank(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// Append a message, merging it into the previous one when both have the
 /// same role. Converse requires strict user/assistant alternation and
 /// rejects two consecutive same-role messages, while OpenAI histories
 /// routinely hold them (several tool results, a tool result followed by a
 /// user message, two user messages in a row): their content blocks are
-/// concatenated in order into one message.
+/// concatenated in order into one message. A message left without blocks (its
+/// text was blank) is not sent.
 fn push_message(messages: &mut Vec<ConverseMessage>, role: &str, content: Vec<serde_json::Value>) {
+    if content.is_empty() {
+        return;
+    }
     match messages.last_mut() {
         Some(prev) if prev.role == role => prev.content.extend(content),
         _ => messages.push(ConverseMessage {
@@ -740,13 +810,14 @@ fn converse_content(content: Option<&MessageContent>, text: &str) -> Vec<serde_j
                         blocks.push(block);
                     }
                 } else if p.kind == "text" {
-                    if let Some(t) = &p.text {
+                    if let Some(t) = p.text.as_ref().filter(|t| !is_blank(t)) {
                         blocks.push(json!({ "text": t }));
                     }
                 }
             }
             blocks
         }
+        _ if is_blank(text) => Vec::new(),
         _ => vec![json!({ "text": text })],
     }
 }
@@ -781,6 +852,9 @@ fn parse_tool_arguments(arguments: Option<&serde_json::Value>) -> serde_json::Va
 /// request declares no tools.
 fn translate_tool_config(req: &ChatRequest) -> Option<serde_json::Value> {
     let tools = req.extra.get("tools").and_then(|v| v.as_array())?;
+    if forbids_tools(req) && !has_tool_history(req) {
+        return None;
+    }
     let specs: Vec<serde_json::Value> = tools
         .iter()
         .filter_map(|tool| {
@@ -811,7 +885,7 @@ fn translate_tool_config(req: &ChatRequest) -> Option<serde_json::Value> {
 }
 
 /// OpenAI `tool_choice` -> Converse `toolChoice`. Converse has no explicit
-/// `none`; unsupported shapes are dropped (the upstream default applies).
+/// `none` (see [`check_tool_choice`]); other unsupported shapes are dropped (the upstream default applies).
 fn translate_tool_choice(choice: &serde_json::Value) -> Option<serde_json::Value> {
     match choice {
         serde_json::Value::String(s) => match s.as_str() {
@@ -940,7 +1014,7 @@ impl ChatProvider for BedrockProvider {
             // `serialize_body` refuses, strict or not, every image it cannot send.
             |_| true,
         )?;
-        let body = serialize_body(&req, &self.provider_name)?;
+        let body = serialize_body(&req, &self.provider_name, self.strict)?;
         let path = Self::path(&req.model, "converse");
         let bytes = self.send(&path, body, &cancel).await?;
         let parsed: ConverseResponse = serde_json::from_slice(&bytes)
@@ -1445,7 +1519,7 @@ mod tests {
             }])
         };
         let err =
-            serialize_body(&image("data:image/tiff;base64,SUkqAAgAAAA="), "bedrock").unwrap_err();
+            serialize_body(&image("data:image/tiff;base64,SUkqAAgAAAA="), "bedrock", false).unwrap_err();
         match &err {
             ProviderError::UnsupportedInput { provider, reason } => {
                 assert_eq!(provider, "bedrock");
@@ -1458,13 +1532,13 @@ mod tests {
             lumen_core::GatewayError::from_provider("bedrock", err).code(),
             "LM-1001"
         );
-        let remote = serialize_body(&image("https://x.example/a.png"), "bedrock").unwrap_err();
+        let remote = serialize_body(&image("https://x.example/a.png"), "bedrock", false).unwrap_err();
         assert!(
             matches!(remote, ProviderError::UnsupportedInput { .. }),
             "{remote:?}"
         );
         // A format Converse takes still serializes, with its image.
-        let body = serialize_body(&image("data:image/jpeg;base64,AAAA"), "bedrock").unwrap();
+        let body = serialize_body(&image("data:image/jpeg;base64,AAAA"), "bedrock", false).unwrap();
         let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(out["messages"][0]["content"][1]["image"]["format"], "jpeg");
 
@@ -1483,7 +1557,7 @@ mod tests {
                     .extra
                     .insert("tool_calls".to_owned(), json!([]));
             }
-            let err = serialize_body(&req, "bedrock").unwrap_err();
+            let err = serialize_body(&req, "bedrock", false).unwrap_err();
             match &err {
                 ProviderError::UnsupportedInput { reason, .. } => {
                     assert!(reason.contains("user and assistant"), "{role}: {reason}");
@@ -1494,7 +1568,7 @@ mod tests {
         // A plain assistant message keeps its image.
         let mut req = image("data:image/png;base64,AAAA");
         req.messages[0].role = "assistant".to_owned();
-        assert!(serialize_body(&req, "bedrock").is_ok());
+        assert!(serialize_body(&req, "bedrock", false).is_ok());
     }
 
     #[test]
@@ -1677,5 +1751,69 @@ mod tests {
         req.extra.insert("max_completion_tokens".into(), json!(500));
         let out = serde_json::to_value(translate_request(&req)).unwrap();
         assert_eq!(out["inferenceConfig"]["maxTokens"], 500);
+    }
+
+    // `json!` literals read better passed by value in test fixtures.
+    #[allow(clippy::needless_pass_by_value)]
+    fn parsed(body: serde_json::Value) -> ChatRequest {
+        serde_json::from_value(body).expect("a chat request")
+    }
+
+    fn body_of(req: &ChatRequest, strict: bool) -> Result<serde_json::Value, ProviderError> {
+        serialize_body(req, "bedrock", strict).map(|b| serde_json::from_slice(&b).unwrap())
+    }
+
+    #[test]
+    fn blank_text_blocks_are_never_sent() {
+        let req = parsed(json!({ "model": "m", "messages": [
+            { "role": "system", "content": " " },
+            { "role": "user", "content": "Run it" },
+            { "role": "assistant", "content": "\n", "tool_calls": [{ "id": "c1", "type": "function",
+                "function": { "name": "run", "arguments": "{}" } }] },
+            { "role": "tool", "tool_call_id": "c1", "content": "" },
+            { "role": "assistant", "content": null },
+            { "role": "user", "content": [
+                { "type": "text", "text": "  " },
+                { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } }
+            ] }
+        ] }));
+        let body = body_of(&req, true).unwrap();
+        assert!(body.get("system").is_none());
+        let messages = body["messages"].as_array().unwrap();
+        // The null assistant message is gone, so its neighbours merged.
+        assert_eq!(messages.len(), 3, "{body}");
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+        let last = messages[2]["content"].as_array().unwrap();
+        assert_eq!(
+            last[0]["toolResult"]["content"],
+            json!([{ "text": "(no output)" }])
+        );
+        assert!(last[1].get("image").is_some());
+        assert_eq!(last.len(), 2);
+    }
+
+    #[test]
+    fn tool_choice_none_sends_no_tools() {
+        let tools = json!([{ "type": "function", "function": { "name": "run" } }]);
+        let mut fresh = json!({ "model": "m", "tools": tools, "tool_choice": "none",
+            "messages": [{ "role": "user", "content": "Hi" }] });
+        for strict in [true, false] {
+            let body = body_of(&parsed(fresh.clone()), strict).unwrap();
+            assert!(body.get("toolConfig").is_none(), "{body}");
+        }
+
+        // Converse needs the tools of a history that used them.
+        fresh["messages"] = json!([
+            { "role": "user", "content": "Hi" },
+            { "role": "assistant", "content": null, "tool_calls": [{ "id": "c1", "type": "function",
+                "function": { "name": "run", "arguments": "{}" } }] },
+            { "role": "tool", "tool_call_id": "c1", "content": "done" }
+        ]);
+        let after = parsed(fresh);
+        assert!(matches!(
+            body_of(&after, true),
+            Err(ProviderError::UnsupportedField { field, .. }) if field == "tool_choice"
+        ));
+        assert!(body_of(&after, false).unwrap().get("toolConfig").is_some());
     }
 }

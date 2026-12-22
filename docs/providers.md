@@ -212,7 +212,12 @@ capabilities = ["chat"]
 - **Sampling**: current Claude models accept `temperature` or `top_p`, not
   both, and answer 400 to a request carrying the pair. When both are set the
   gateway sends `temperature` and drops `top_p` (logged at `debug`), with or
-  without `strict`.
+  without `strict`. Models from version 4.7 on (`claude-opus-4-7`,
+  `claude-sonnet-5`, `claude-haiku-5-5`, ...) take neither: both are dropped,
+  or a value other than 1 is rejected with 400 `LM-1001` when `strict = true`.
+  For the others, a `temperature` above 1 is sent as 1, or rejected when
+  strict. The version is read from `upstream_id`, so an id that does not name
+  one (a proxy's alias) gets the parameters as sent.
 - **`n`**: the Messages API returns one completion. `n > 1` is dropped (one
   completion comes back, logged at `debug`), or rejected with 400 `LM-1001`
   when `strict = true`.
@@ -420,6 +425,12 @@ capabilities = ["embed"]
   `logprobs`, `parallel_tool_calls`, `frequency_penalty` or `presence_penalty`
   - see [chat extras](#openai-chat-extras-on-translated-providers) and the
   `strict` flag.
+- **Tools**: Converse has no `tool_choice: "none"`, so the tools are left out
+  instead. It needs them once the history holds a tool call or result: they
+  are then sent and the model may call one (logged at `debug`), or the request
+  is rejected with 400 `LM-1001` when `strict = true`.
+- **Blank text**: Converse refuses empty or whitespace-only text blocks, so
+  they are not sent. A tool result without text is sent as `(no output)`.
 - **Images**: only inline `data:` URIs are supported (Converse takes raw image
   bytes); a remote image URL is rejected (`LM-2004`) since Bedrock cannot fetch
   one.
