@@ -82,6 +82,9 @@ All notable changes to LUMEN are documented here. The format is based on
   upstream error it is, and before any chunk when the stream opens on it.
 - Gemini, Vertex AI and Cohere answers carry a real `created` time, and Gemini
   ones a non-empty `id`, the same on every chunk of a stream.
+- ElevenLabs transcriptions are measured by the audio length ElevenLabs
+  reports (`audio_duration_secs`), silence included, with or without word
+  timings. The end of the last word is used only when there is no length.
 
 ## [0.16.0] - 2026-12-17
 
