@@ -169,32 +169,57 @@ impl Guard {
     }
 
     /// Offset in `chunk` right after the last event it completes.
+    ///
+    /// A line feed ends an event when the line it closes is empty. `[DONE]`,
+    /// the last event, ends as soon as it is there: some servers leave its
+    /// blank line or even its line feed out and keep the connection open.
     fn last_event_end(&self, chunk: &[u8]) -> Option<usize> {
-        // A line feed ends an event when the line it closes is empty. The
-        // terminator is also accepted right after `[DONE]`, the last event:
-        // some servers leave its blank line out and keep the connection open.
+        if self.ends_with_done(chunk) {
+            return Some(chunk.len());
+        }
         (0..chunk.len()).rev().find_map(|i| {
             let ends = chunk[i] == b'\n' && {
                 let line = &chunk[..i];
                 let line = line.strip_suffix(b"\r").unwrap_or(line);
                 match line.last() {
                     Some(b'\n') => true,
-                    Some(_) => line.ends_with(b"[DONE]"),
+                    Some(_) => line.ends_with(b"[DONE]") || self.ends_with_done(line),
                     // The line began in an earlier chunk.
-                    None => self.held_ends_line(),
+                    None => self.held_ends_with(b""),
                 }
             };
             ends.then_some(i + 1)
         })
     }
 
-    /// Whether the held bytes end with a complete line, so an empty line now
-    /// ends the event. Nothing held is the middle of the stream's blank lines.
-    fn held_ends_line(&self) -> bool {
+    /// Whether the held bytes and then `bytes` end with a line that is
+    /// exactly the `[DONE]` event.
+    fn ends_with_done(&self, bytes: &[u8]) -> bool {
+        if bytes.last() != Some(&b']') {
+            return false;
+        }
+        let line_start = bytes.iter().rposition(|b| *b == b'\n');
+        [b"data: [DONE]".as_slice(), b"data:[DONE]"]
+            .iter()
+            .any(|done| match line_start {
+                Some(at) => bytes[at + 1..] == **done,
+                None => done
+                    .strip_suffix(bytes)
+                    .is_some_and(|begun| self.held_ends_with(begun)),
+            })
+    }
+
+    /// Whether the held bytes end with a line that is exactly `line`, not
+    /// terminated yet (a final `\r` is part of the terminator). Nothing held
+    /// is the start of a line.
+    fn held_ends_with(&self, line: &[u8]) -> bool {
         let mut last = self.held.iter().rev().flat_map(|b| b.iter().rev());
+        if !line.iter().rev().all(|b| last.next() == Some(b)) {
+            return false;
+        }
         match last.next() {
             None | Some(b'\n') => true,
-            Some(b'\r') => last.next().is_none_or(|b| *b == b'\n'),
+            Some(b'\r') if line.is_empty() => last.next().is_none_or(|b| *b == b'\n'),
             Some(_) => false,
         }
     }
@@ -248,18 +273,28 @@ fn check_events(bytes: &[u8], provider: &str) -> Checked {
 }
 
 /// The error a `data` payload carries, if it is one: a top-level `error`, or
-/// Mistral's `{"object": "error"}`.
+/// Mistral's `{"object": "error"}`. A server may fill `error` on every chunk:
+/// `null`, `false`, `""` and `{}` are no error.
 fn error_of(data: &[u8], provider: &str) -> Option<ProviderError> {
     if !mentions_error(data) {
         return None;
     }
     let payload: Value = serde_json::from_slice(data).ok()?;
     let error = match payload.get("error") {
-        Some(error) if !error.is_null() => error,
+        Some(error) if !is_empty(error) => error,
         _ if payload.get("object").and_then(Value::as_str) == Some("error") => &payload,
         _ => return None,
     };
     Some(classify_error(provider, status_of(error), None, data))
+}
+
+fn is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => true,
+        Value::String(s) => s.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+        _ => false,
+    }
 }
 
 /// The HTTP status an in-stream error stands for: the one it names, else the
@@ -405,21 +440,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_null_error_field_is_an_answer() {
-        let ok = "data: {\"error\":null,\"choices\":[]}\n\n";
-        assert_eq!(run(&[ok]).await.0, [ok]);
+    async fn an_empty_error_field_is_an_answer() {
+        for empty in ["null", "false", "\"\"", "{}"] {
+            let ok = format!("data: {{\"error\":{empty},\"choices\":[]}}\n\n");
+            assert_eq!(run(&[&ok]).await.0, [ok]);
+        }
     }
 
     #[tokio::test]
     async fn an_unterminated_end_is_forwarded() {
         let half = "data: {\"id\":\"1\",\"cho";
         assert_eq!(run(&[HELLO, half]).await.0, [HELLO, half]);
-        // `[DONE]` needs no blank line, even on an open connection.
-        let open = stream::iter([Ok(Bytes::from_static(b"data: [DONE]\n"))])
-            .chain(stream::pending())
-            .boxed();
-        let first = guard_errors(open, "up").next().await;
-        assert!(matches!(first, Some(Ok(b)) if b == "data: [DONE]\n"));
+    }
+
+    /// What `chunks` release while the upstream keeps the connection open.
+    fn run_open(chunks: &[&'static str]) -> String {
+        let chunks: Vec<_> = chunks
+            .iter()
+            .map(|c| Ok(Bytes::from_static(c.as_bytes())))
+            .collect();
+        let open = stream::iter(chunks).chain(stream::pending()).boxed();
+        let mut out = guard_errors(open, "up");
+        let mut sent = String::new();
+        while let Some(Some(Ok(b))) = futures::FutureExt::now_or_never(out.next()) {
+            sent.push_str(std::str::from_utf8(&b).unwrap());
+        }
+        sent
+    }
+
+    #[tokio::test]
+    async fn done_is_released_on_an_open_connection_however_it_is_split() {
+        for chunks in [
+            vec!["data: [DONE]\n"],
+            vec!["data: [DONE]\r\n"],
+            vec!["data: [DONE]"],
+            vec!["data:[DONE]"],
+            vec!["data: [DO", "NE]\n"],
+            vec!["da", "ta: ", "[DONE", "]"],
+            vec!["data: [DONE]", "\n"],
+            vec!["data: [DONE]", "\n", "\n"],
+            vec!["data: {}\n\nda", "ta: [DONE]"],
+            vec!["data: {}\n\ndata: [DONE", "]\n"],
+        ] {
+            assert_eq!(run_open(&chunks), chunks.concat(), "{chunks:?}");
+        }
+        // An answer that quotes the marker is not the end.
+        let quoted = ["data: {\"a\":\"data: [DONE]", "\"}"];
+        assert_eq!(run_open(&quoted), "");
     }
 
     #[tokio::test]

@@ -228,4 +228,5 @@ with credentials redacted, as for an error outside a stream.
 forwarded as received after a byte scan for `"error"`; the JSON is parsed only
 when the scan matches, which an escaped `\"error\"` in an answer does not. The
 end of a chunk that stops inside an event waits for the rest of that event (at
-most 256 KiB) and is then forwarded in the upstream's own chunks.
+most 256 KiB) and is then forwarded in the upstream's own chunks. A complete
+`data: [DONE]` waits for nothing, not even its line feed.

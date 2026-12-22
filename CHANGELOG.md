@@ -106,7 +106,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - Streaming from OpenAI-compatible providers, Azure and Mistral: a stream that
   opens on an `error` event, or that holds only comments, is retried or served
   by a fallback, as any failure before the first content. An `error` event
-  later in the stream ends it with the gateway's own error frame. An upstream
+  later in the stream ends it with the gateway's own error frame; an empty
+  `error` (`null`, `false`, `""` or `{}`) is none. `[DONE]` is forwarded as
+  soon as it is complete, with or without a line feed. An upstream
   that sends only comments for longer than `first_token_timeout_ms` now times
   out.
 
