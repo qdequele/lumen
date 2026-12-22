@@ -237,6 +237,9 @@ impl Overridable for RerankRequest {
     }
 }
 
+/// The two spellings of a chat request's output cap.
+const OUTPUT_CAPS: [&str; 2] = ["max_tokens", "max_completion_tokens"];
+
 /// Apply an attempt's override chain (outermost first) to `req`.
 pub fn apply_chain<R: Overridable>(chain: &[Arc<Overrides>], req: &mut R) {
     for level in chain.iter().rev() {
@@ -247,6 +250,14 @@ pub fn apply_chain<R: Overridable>(chain: &[Arc<Overrides>], req: &mut R) {
         }
     }
     for level in chain {
+        // The two spellings of the output cap are one field: a cap set under
+        // one replaces a value under the other. A level that sets both keeps
+        // both.
+        if level.set.iter().any(|(n, _)| OUTPUT_CAPS.contains(n)) {
+            for cap in OUTPUT_CAPS {
+                req.remove_field(cap);
+            }
+        }
         for (name, value) in &level.set {
             req.set_field(name, value);
         }
@@ -559,6 +570,45 @@ mod tests {
         let mut req = chat(json!({ "model": "m", "messages": [] }));
         apply_chain(&[default_max_tokens()], &mut req);
         assert_eq!(req.max_tokens, Some(4096));
+    }
+
+    #[test]
+    fn a_set_output_cap_replaces_the_client_cap_under_either_spelling() {
+        for (set, sent) in [
+            ("max_tokens", "max_completion_tokens"),
+            ("max_completion_tokens", "max_tokens"),
+        ] {
+            let chain = [ov(json!({ "set": { set: 4096 } }), Capability::Chat)];
+            let mut req = chat(json!({ "model": "m", "messages": [], sent: 100_000 }));
+            apply_chain(&chain, &mut req);
+            let body = serde_json::to_value(&req).unwrap();
+            assert_eq!(body[set], 4096);
+            assert!(body.get(sent).is_none(), "{body}");
+            assert_eq!(req.effective_max_tokens(), Some(4096));
+
+            // The reservation reads the same caps.
+            let mut caps = [None, None];
+            caps[usize::from(sent == "max_completion_tokens")] = Some(json!(100_000));
+            let [max_tokens, max_completion_tokens] = caps;
+            let (a, b) = effective_output_caps(&chain, max_tokens, max_completion_tokens);
+            assert_eq!(a.is_some(), set == "max_tokens");
+            assert_eq!(a.or(b), Some(json!(4096)));
+        }
+
+        // A level that names both sends both, and `drop` keeps to its name.
+        let both = ov(
+            json!({ "set": { "max_tokens": 10, "max_completion_tokens": 20 } }),
+            Capability::Chat,
+        );
+        let mut req = chat(json!({ "model": "m", "messages": [] }));
+        apply_chain(&[both], &mut req);
+        assert_eq!(req.max_tokens, Some(10));
+        assert_eq!(req.extra["max_completion_tokens"], json!(20));
+        apply_chain(
+            &[ov(json!({ "drop": ["max_tokens"] }), Capability::Chat)],
+            &mut req,
+        );
+        assert_eq!(req.effective_max_tokens(), Some(20));
     }
 
     #[test]

@@ -234,12 +234,10 @@ targets = [{ model = "openai/gpt-4o", overrides = { set = { max_tokens = 4096 },
 ```
 
 - `set` always applies; `default` applies only when the client did not send the
-  field; `drop` removes it. For `default`, `max_tokens` and
-  `max_completion_tokens` are one field: a client value under either spelling
-  keeps a default on the other from being added.
-- On translated providers (Anthropic, Bedrock, Google, Cohere) a client-sent
-  `max_tokens` wins over `max_completion_tokens`. To cap output tokens there
-  with an override, `set` `max_tokens`.
+  field; `drop` removes it. `max_tokens` and `max_completion_tokens` are one
+  field: a client value under either spelling keeps a default on the other from
+  being added, and a `set` under either replaces a value under the other. A
+  `set` naming both sends both. `drop` removes only the spelling it names.
 - Overrides act on the parsed request, not on JSON paths, and each capability
   has an allow-list of fields:
 

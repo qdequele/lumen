@@ -45,6 +45,9 @@ All notable changes to LUMEN are documented here. The format is based on
   `cost_per_1m_decision_output`: a model serving both chat and decisions no
   longer applies its `cost_per_1m_output` to decisions. The output tokens are
   still recorded.
+- Virtual models: an override that sets `max_tokens` or
+  `max_completion_tokens` replaces the client's value under either name,
+  instead of sending both to an OpenAI-compatible provider.
 
 ### Fixed
 
