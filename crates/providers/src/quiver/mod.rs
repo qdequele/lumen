@@ -254,6 +254,10 @@ impl ImageProvider for QuiverProvider {
         Vec::new()
     }
 
+    fn honours_max_output_tokens(&self) -> bool {
+        true
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }

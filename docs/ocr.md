@@ -335,7 +335,7 @@ print(result.pages[0].markdown)
 | Field | Type | Notes |
 |---|---|---|
 | `model` | string | Required. A foundation or virtual model serving `ocr`. |
-| `document` | object | Required. `{ "type": "document_url", "document_url": ... }` for a PDF or another document, `{ "type": "image_url", "image_url": ... }` for one image (`image_url` is a string or `{ "url": ... }`). The URL is a base64 `data:` URI or an `http(s)` URL. |
+| `document` | object | Required. An inline `image_url` must hold an image: a PDF there is `LM-1001`. `{ "type": "document_url", "document_url": ... }` for a PDF or another document, `{ "type": "image_url", "image_url": ... }` for one image (`image_url` is a string or `{ "url": ... }`). The URL is a base64 `data:` URI or an `http(s)` URL. |
 | `pages` | array or string | 0-based pages: `[0, 2]`, or a range string such as `"0-5"` or `"0,2-4"`. Forwarded as sent. |
 | `include_image_base64` | boolean | Return the images found on the pages as base64. |
 | `image_limit` | integer | The most images to extract. |
@@ -402,10 +402,23 @@ Before the call, budgets and the TPM quota reserve, per expected page, the
 page price, the image estimate and 2 000 output tokens (a chat-backed
 model's `ocr_max_tokens` when it is larger). Expected pages are 1
 for an image, the number of `pages` when given, else one per 100 KB of an
-inline document (at least 1; a remote document counts 1), capped at what
-the primary target processes in one call: a `textract` model reads one page
-whatever `pages` asks for, so it reserves one. The real counts are settled
-after.
+inline document (at least 1), capped at what the target processes in one
+call: a `textract` model reads one page whatever `pages` asks for, so it
+reserves one. The real counts are settled after.
+
+The length of a document sent as an `http(s)` URL is not known until the
+provider has processed and billed it. Without `pages`, a budget reserves
+`server.ocr_remote_document_pages` for it, **50** by default: that covers
+ordinary contracts, reports and papers, and is $0.20 at $0.004 a page. The
+trade-off:
+
+- a longer document can still cost more than its reservation; it is settled at
+  its real length and the next request is refused if the budget is spent;
+- a key with less than 50 pages of budget left is refused (`LM-4001`) even for
+  a short document. Name the `pages` to reserve exactly those, or send the
+  document inline, where its size gives the estimate.
+
+The TPM quota counts such a document as one page until it is settled.
 
 ## Virtual models
 

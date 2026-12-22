@@ -25,7 +25,9 @@
 //!   is used - never message bodies, which could echo prompt content.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError, Usage};
 use serde::Deserialize;
 use serde_json::json;
@@ -58,6 +60,9 @@ pub(super) struct AnthropicTranslator {
     finished: bool,
     /// What the last event read says was used, reported if it is a failure.
     failed_usage: Option<Usage>,
+    /// The attempt this stream belongs to: told the prompt usage and the
+    /// thinking the client is not sent, for a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl AnthropicTranslator {
@@ -73,6 +78,7 @@ impl AnthropicTranslator {
             next_tool_index: 0,
             finished: false,
             failed_usage: None,
+            attempt: attempt::current(),
         }
     }
 
@@ -141,6 +147,10 @@ impl SseTranslator for AnthropicTranslator {
                 self.input_tokens = message.usage.input_tokens;
                 self.cache_read_input_tokens = message.usage.cache_read_input_tokens;
                 self.cache_creation_input_tokens = message.usage.cache_creation_input_tokens;
+                if let Some(attempt) = &self.attempt {
+                    let usage = anthropic_usage(self.input_tokens, 0, self.prompt_details());
+                    attempt.note_stream_usage(usage);
+                }
                 Ok(vec![StreamItem::Chunk(self.chunk(
                     ChatDelta {
                         role: Some("assistant".to_owned()),
@@ -193,7 +203,14 @@ impl SseTranslator for AnthropicTranslator {
                     }));
                     Ok(vec![StreamItem::Chunk(self.chunk(delta, None, None))])
                 }
-                // thinking/signature deltas etc. have no OpenAI equivalent.
+                // Thinking has no OpenAI equivalent, but it is billed output.
+                BlockDelta::ThinkingDelta { thinking } => {
+                    if let Some(attempt) = &self.attempt {
+                        attempt.note_hidden_output(thinking.map_or(0, |t| t.len()));
+                    }
+                    Ok(Vec::new())
+                }
+                // Signature deltas etc. have no OpenAI equivalent.
                 BlockDelta::Other => Ok(Vec::new()),
             },
             AnthropicEvent::MessageDelta { delta, usage } => {
@@ -338,6 +355,10 @@ enum BlockDelta {
     },
     InputJsonDelta {
         partial_json: String,
+    },
+    ThinkingDelta {
+        #[serde(default)]
+        thinking: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -789,5 +810,36 @@ mod tests {
             ))
             .expect("ignored");
         assert!(items.is_empty(), "{items:?}");
+    }
+
+    /// ADR 030: the prompt usage `message_start` carries and the thinking the
+    /// client is not sent are reported, so a stream cut before its final usage
+    /// is settled with them.
+    #[tokio::test]
+    async fn a_stream_reports_its_prompt_usage_and_its_thinking() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async {
+            AnthropicTranslator::new("m", "anthropic-test")
+        })
+        .await;
+        let data = |data: &str| SseEvent {
+            event: None,
+            data: data.to_owned(),
+        };
+        feed(
+            &mut t,
+            &[
+                data(
+                    r#"{"type":"message_start","message":{"id":"i","model":"m","usage":{"input_tokens":10,"cache_read_input_tokens":90}}}"#,
+                ),
+                data(
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"four"}}"#,
+                ),
+            ],
+        );
+        let usage = attempt.stream_usage().unwrap();
+        assert_eq!(usage.prompt_tokens, 100);
+        assert_eq!(usage.cached_tokens(), Some(90));
+        assert_eq!(attempt.hidden_output(), 4);
     }
 }

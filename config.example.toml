@@ -58,6 +58,13 @@ body_limit = 10485760     # max request body in bytes (10 MiB). Raise to 3355443
                           # LM-1002 is the symptom).
 max_embedding_inputs = 2048   # most inputs in one /v1/embeddings request
                               # (LM-1001 above it)
+ocr_remote_document_pages = 50   # pages reserved against a budget for a
+                              # /v1/ocr document sent as an http(s) URL whose
+                              # request names no `pages` (its length is not
+                              # known before it is billed). The real count is
+                              # settled. Higher: long documents never pass a
+                              # hard budget. Lower: small budgets are refused
+                              # less often.
 
 # How long to wait for the upstream's first sign of life before failing with
 # LM-3011 (504). Streaming: time to the first SSE frame. Non-streaming: the
@@ -68,6 +75,11 @@ first_token_timeout_ms = 30000
 # Idle interval after which a `: ping` SSE comment keeps proxies from reaping
 # a silent stream.
 sse_heartbeat_ms = 15000
+
+# How long a chat stream that has started may go without a byte from the
+# upstream before the gateway ends it with an LM-3005 error frame. Raise it for
+# models that pause for minutes in the middle of an answer.
+stream_idle_timeout_ms = 300000
 
 # ---------------------------------------------------------------------------
 # Auth: virtual keys, hard budgets, quotas, usage log. Disabled by
@@ -274,15 +286,18 @@ mode = "heuristic"                # "heuristic" (default) or "accurate"
 # an upstream 429 storm can never destabilise the gateway itself.
 # ---------------------------------------------------------------------------
 [resilience]
-# Retries - applied ONLY to retryable upstream failures (5xx, connect/read
+# Retries - applied ONLY to retryable upstream failures (5xx, connect
 # timeout, 429). A client 4xx is NEVER retried (a fallback would reject it too).
 # Backoff is exponential with equal jitter, and honours an upstream wait hint
 # as a floor: a 429/503 `Retry-After`, or the `estimated_time` of a Hugging
 # Face loading 503. A hint above `retry_after_max_ms` is not waited for (the
 # error is returned or failed over at once), and no wait starts that would end
 # past the total timeout (ADR 021). While streaming, a retry happens only if
-# no chunk has yet reached the client. A retry never bills twice. All four
-# retry knobs can be overridden per provider (see the ollama-local block).
+# no chunk has yet reached the client. A call, streaming or not, that ran into
+# the first-token or read timeout is not sent again to the same target (the
+# provider may still be running and billing it); a fallback target is tried.
+# All four retry knobs can be overridden per provider (see the ollama-local
+# block).
 # An embeddings request split into several upstream calls (more inputs than
 # the provider takes per call) also retries a failed sub-batch on its own,
 # keeping the completed ones: up to min(3, retry_max_attempts) calls per

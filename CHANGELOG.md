@@ -74,6 +74,64 @@ All notable changes to LUMEN are documented here. The format is based on
 - Virtual models: an override that sets `max_tokens` or
   `max_completion_tokens` replaces the client's value under either name,
   instead of sending both to an OpenAI-compatible provider.
+- **A call that was sent and not answered is charged**
+  ([ADR 030](docs/adr/030-settling-unfinished-calls.md)). When the gateway
+  timed out, the client left or the gateway stopped, a call made on a platform
+  key is settled at an estimate marked `estimated`: the input, plus only the
+  output already seen, never the output reserved; for models priced per image,
+  page, second of audio or search unit, the units asked for. A call the
+  provider refused, or whose connection failed, still costs nothing, and so
+  does any call on a team's own key. A call abandoned while its connection is
+  being set up counts as sent. Such a call has its own `usage_log` row (`504`
+  or `499`), so a request that timed out and fell back can have two rows.
+- A call that ran into the first-token or read timeout is not sent again to the
+  same target, whether it streams or not. Fallback targets are still tried, and
+  a connection that failed or timed out is still retried.
+- The local input estimate of a chat request, used for admission and when the
+  provider reports no usage, now counts tool definitions and earlier tool
+  calls. **Upgrade note:** it is also what the `input_tokens` condition of a
+  `switch` virtual model compares, so a request with large tools can match a
+  higher threshold than before, and go to another model. Check the thresholds of
+  rules that serve requests with tools.
+- At the end of the 30 s shutdown drain, the requests still running are closed
+  and settled before the final accounting write. A clean stop can take up to
+  8 s after the drain, 38 s in all: set the supervisor's stop timeout to 45 s
+  (it was documented as 40).
+- **Provider key pools bench a key only for what it was refused**
+  ([ADR 019](docs/adr/019-platform-provider-key-pools.md), team and platform
+  pools). A 429 sets the key aside for the model asked for, during the
+  provider's `Retry-After` (at most 60 s; 30 s when there is none); a 402 or
+  403 for that model during 10 minutes, once another key served the same
+  request; only a 401 for every model.
+- When no key of a platform pool can serve, the answer names the cause:
+  `LM-3001` (429) with a `Retry-After` that tells when a key is free, or
+  `LM-3003` (502) with the provider's status when the keys were refused.
+  Answers given without calling the provider no longer count against its
+  circuit breaker.
+- **A request reserves what it may really cost**
+  ([What a request reserves](docs/operations/keys-budgets.md#what-a-request-reserves)):
+  the dearest target of a virtual model instead of the first one, and, for
+  chat, the output of each of the `n` completions. A team pool with the
+  platform fallback on now reserves the platform's price (settled at $0 when a
+  team key serves), so a group without budget left gets `402 LM-4001` there;
+  with the fallback off its own keys still cost it nothing.
+- Chat requests with `n` outside 1 to 128 are refused with `400 LM-1001`.
+- **OCR of a document sent as a URL without `pages`** reserves 50 pages of
+  budget (new `server.ocr_remote_document_pages`) instead of one, and settles
+  at the pages really processed. A key with less budget left than that is
+  refused: name the `pages`, or lower the setting ([OCR](docs/ocr.md)).
+- `/v1/ocr` refuses an inline `image_url` that does not hold an image with
+  `400 LM-1001` for every provider, not only for chat-backed models.
+- An image request reserves at least 8192 output tokens per image, unless its
+  `max_output_tokens` is lower and the provider is known to stop there
+  (QuiverAI).
+- A request estimated at more tokens than its key's whole `tpm_limit` is a
+  `400 LM-1001` giving the estimate and the limit, instead of a
+  `429 LM-4003` with a `Retry-After`: waiting could not help.
+- The usage log keeps at most 60 refused requests (`402`, `429`) per key and
+  minute; the rest are counted in the new
+  `lumen_usage_refusals_unlogged_total` metric, so served requests always have
+  room in the log.
 
 ### Fixed
 
@@ -105,6 +163,25 @@ All notable changes to LUMEN are documented here. The format is based on
   `cost` leaves out, how to end a scheduled usage export, what
   `--check-config` does not cover in db mode, and the event units and lease
   formula of the Lab integration.
+- A crash or a forced stop no longer leaves the estimates of in-flight
+  requests in the stored budget of a key or a group: only settled spend is
+  written to the database ([ADR 030](docs/adr/030-settling-unfinished-calls.md)).
+- Requests still running when the shutdown drain ends, and answers whose
+  tokens are still being recounted by the accurate tokenizer, are recorded in
+  budgets, usage events and `usage_log`.
+- When a split request (embedding batches, a rerank over several decision
+  calls, several images) fails part way, the calls that completed are charged
+  at their reported usage and the ones still in flight at their estimate. A
+  provider that could not be reached costs nothing. A refused or filtered OCR
+  page, image or rerank whose reply reports the tokens it was billed is charged
+  at that usage too, and so is an embeddings reply that holds the wrong number
+  of vectors.
+- A chat stream that ends without a usage report counts all the output seen
+  (content, reasoning, refusals, tool calls) by the length of its text, parts
+  of a content list included, and uses the prompt usage the provider reported at
+  the start of the stream.
+- A chat reply made of tool calls or reasoning, from a provider that reports
+  no usage, no longer counts zero output tokens.
 - Memory use of split embedding requests and of reranking through a decision
   model no longer grows with the number of upstream calls: each call is built
   when it is sent.
@@ -165,6 +242,22 @@ All notable changes to LUMEN are documented here. The format is based on
   soon as it is complete, with or without a line feed. An upstream
   that sends only comments for longer than `first_token_timeout_ms` now times
   out.
+- Requests in flight together are spread over the keys of a pool.
+- A pool of one platform key retries a rate-limited call with backoff, as a
+  configured key does.
+- The duration of a WAV file is computed from its sample rate, channels and
+  sample size, the values a decoder reads; a WAV holding a compressed codec is
+  timed by its size.
+- A rerank served by a decision model through a `remap` reserves the tokens of
+  the template's questions, and uses them as the estimate when the upstream
+  reports no count.
+- A chat stream whose upstream goes silent after it started ends with an
+  `LM-3005` error frame after five minutes without a byte (new
+  `server.stream_idle_timeout_ms`). Thinking and keepalive events that are not
+  forwarded count as bytes.
+- Costs under one micro-USD add up: a key carries the fraction over to its next
+  request instead of rounding each request on its own, so spend, budgets and
+  usage events follow the real cost of many small requests.
 
 ## [0.16.0] - 2026-12-17
 

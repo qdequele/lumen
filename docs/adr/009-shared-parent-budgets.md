@@ -55,7 +55,8 @@ against it, captured at admission:
 - `settle(actual_cost, actual_tokens)` applies the cost delta to the key AND
   the group (the TPM adjustment is key-only; groups have no TPM).
 - Dropping unsettled refunds both budget reservations; the TPM debit stays,
-  per ADR 007.
+  per ADR 007. What the server settles before it drops one is
+  [ADR 030](030-settling-unfinished-calls.md)'s.
 - A key moved to another group mid-flight settles against the group captured
   at admission - spend is attributed to the pool that admitted it.
 

@@ -31,7 +31,9 @@
 //!   message text, which could echo prompt content) and ends the stream.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -59,6 +61,9 @@ pub(super) struct CohereTranslator {
     finished: bool,
     /// What the last event read says was used, reported if it is a failure.
     failed_usage: Option<lumen_core::Usage>,
+    /// The attempt this stream belongs to: told the thinking the client is
+    /// not sent, for a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl CohereTranslator {
@@ -72,6 +77,7 @@ impl CohereTranslator {
             next_tool_index: 0,
             finished: false,
             failed_usage: None,
+            attempt: attempt::current(),
         }
     }
 
@@ -129,15 +135,21 @@ impl SseTranslator for CohereTranslator {
                     None,
                 ))])
             }
-            CohereEvent::ContentDelta { delta, .. } => Ok(vec![StreamItem::Chunk(self.chunk(
-                ChatDelta {
-                    role: None,
-                    content: Some(delta.message.content.text),
-                    extra: Map::new(),
-                },
-                None,
-                None,
-            ))]),
+            CohereEvent::ContentDelta { delta, .. } => {
+                let content = delta.message.content;
+                if let Some(attempt) = &self.attempt {
+                    attempt.note_hidden_output(content.thinking.map_or(0, |t| t.len()));
+                }
+                Ok(vec![StreamItem::Chunk(self.chunk(
+                    ChatDelta {
+                        role: None,
+                        content: Some(content.text),
+                        extra: Map::new(),
+                    },
+                    None,
+                    None,
+                ))])
+            }
             CohereEvent::ToolCallStart { index, delta } => {
                 let tool_index = self.next_tool_index;
                 self.next_tool_index += 1;
@@ -259,6 +271,9 @@ struct ContentDeltaMessage {
 struct ContentDeltaContent {
     #[serde(default)]
     text: String,
+    /// Reasoning of a thinking model; not forwarded, but billed.
+    #[serde(default)]
+    thinking: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -630,5 +645,21 @@ mod tests {
         assert_eq!(finish.choices[0].finish_reason, None);
         assert_eq!(finish.usage, None);
         assert_eq!(items[1], StreamItem::Done);
+    }
+
+    /// ADR 030: thinking the client is not sent is still billed output.
+    #[tokio::test]
+    async fn a_stream_reports_its_thinking() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async {
+            CohereTranslator::new("m", "cohere-test")
+        })
+        .await;
+        let delta = json!({
+            "type": "content-delta", "index": 0,
+            "delta": { "message": { "content": { "type": "thinking", "thinking": "hmmm" } } }
+        });
+        feed(&mut t, &[event("content-delta", delta)]);
+        assert_eq!(attempt.hidden_output(), 4);
     }
 }

@@ -595,6 +595,11 @@ pub struct ServerConfig {
     /// provider's own batch size. Defaults to 2048 (OpenAI's limit).
     #[serde(default = "default_max_embedding_inputs")]
     pub max_embedding_inputs: usize,
+    /// Pages reserved against a budget for a remote `/v1/ocr` document whose
+    /// request names no `pages`: its length is unknown until it is processed.
+    /// Defaults to 50.
+    #[serde(default = "default_ocr_remote_document_pages")]
+    pub ocr_remote_document_pages: u32,
     /// How long to wait for the upstream's first sign of life before failing
     /// with LM-3011 (504), in milliseconds. Streaming: time to the first SSE
     /// frame; non-streaming: the whole upstream call. Defaults to 30 000.
@@ -604,6 +609,11 @@ pub struct ServerConfig {
     /// streams (keep-alive for proxies), in milliseconds. Defaults to 15 000.
     #[serde(default = "default_sse_heartbeat_ms")]
     pub sse_heartbeat_ms: u64,
+    /// How long a chat stream that has started may go without a byte from the
+    /// upstream before the gateway ends it with an LM-3005 error frame.
+    /// Defaults to 300 000 (five minutes).
+    #[serde(default = "default_stream_idle_timeout_ms")]
+    pub stream_idle_timeout_ms: u64,
 }
 
 /// Guarded server-side image fetching for multimodal embeddings (M9).
@@ -1226,6 +1236,11 @@ pub const DEFAULT_MAX_EMBEDDING_INPUTS: usize = 2048;
 const fn default_max_embedding_inputs() -> usize {
     DEFAULT_MAX_EMBEDDING_INPUTS
 }
+/// Default of `server.ocr_remote_document_pages`.
+pub const DEFAULT_OCR_REMOTE_DOCUMENT_PAGES: u32 = 50;
+const fn default_ocr_remote_document_pages() -> u32 {
+    DEFAULT_OCR_REMOTE_DOCUMENT_PAGES
+}
 const fn default_body_limit() -> usize {
     10 * 1024 * 1024
 }
@@ -1246,6 +1261,9 @@ fn default_image_schemes() -> Vec<String> {
 }
 const fn default_first_token_timeout_ms() -> u64 {
     30_000
+}
+const fn default_stream_idle_timeout_ms() -> u64 {
+    300_000
 }
 const fn default_sse_heartbeat_ms() -> u64 {
     15_000
@@ -1309,8 +1327,10 @@ impl Default for ServerConfig {
             port: default_port(),
             body_limit: default_body_limit(),
             max_embedding_inputs: default_max_embedding_inputs(),
+            ocr_remote_document_pages: default_ocr_remote_document_pages(),
             first_token_timeout_ms: default_first_token_timeout_ms(),
             sse_heartbeat_ms: default_sse_heartbeat_ms(),
+            stream_idle_timeout_ms: default_stream_idle_timeout_ms(),
         }
     }
 }
@@ -2090,11 +2110,19 @@ impl Config {
         if self.server.max_embedding_inputs == 0 {
             return Err(err("server.max_embedding_inputs must not be 0".to_owned()));
         }
+        if self.server.ocr_remote_document_pages == 0 {
+            return Err(err(
+                "server.ocr_remote_document_pages must not be 0".to_owned()
+            ));
+        }
         if self.server.first_token_timeout_ms == 0 {
             return Err(err("server.first_token_timeout_ms must not be 0".to_owned()));
         }
         if self.server.sse_heartbeat_ms == 0 {
             return Err(err("server.sse_heartbeat_ms must not be 0".to_owned()));
+        }
+        if self.server.stream_idle_timeout_ms == 0 {
+            return Err(err("server.stream_idle_timeout_ms must not be 0".to_owned()));
         }
 
         if self.auth.enabled {

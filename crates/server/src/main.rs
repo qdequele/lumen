@@ -45,6 +45,15 @@ const MASTER_KEY_ENV: &str = "LUMEN_MASTER_KEY";
 /// How long to drain in-flight requests after a shutdown signal.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long shutdown waits for the requests cut at the drain deadline, and for
+/// background token recounts, to settle before the final flush (ADR 030).
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the final accounting write may take, all its steps together. With
+/// the drain, [`lifecycle::CUT_TIMEOUT`] and [`SETTLE_TIMEOUT`] a shutdown
+/// takes at most 38 s, under the 45 s stop timeout the docs advise.
+const FINAL_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
 const HELP: &str = "\
 lumen - universal LLM gateway
 
@@ -713,6 +722,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         let guards = lumen_server::StreamGuards {
             first_token_timeout: Duration::from_millis(config.server.first_token_timeout_ms),
             heartbeat_interval: Duration::from_millis(config.server.sse_heartbeat_ms),
+            idle_timeout: Duration::from_millis(config.server.stream_idle_timeout_ms),
         };
         let RegisteredMetrics {
             metrics,
@@ -841,6 +851,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .with_health(health)
             .with_body_limit(config.server.body_limit)
             .with_max_embedding_inputs(config.server.max_embedding_inputs)
+            .with_ocr_remote_document_pages(config.server.ocr_remote_document_pages)
             .with_image_fetch_cell(image_fetch)
             .with_token_counter_cell(token_counter)
             .with_config_context(ctx_for_state)
@@ -852,6 +863,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             usage_logger,
             webhooks,
         );
+        let open_accounting = state.open_accounting.clone();
         let app = build_app(state);
 
         lifecycle::serve(listener, app, DRAIN_TIMEOUT, lifecycle::shutdown_signal())
@@ -863,6 +875,9 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         // shutdown must never wait on a sick receiver (ADR 011 §2).
         webhook_cancel.cancel();
 
+        // Requests cut at the drain deadline and background recounts settle
+        // first, so the final flush holds all of them.
+        lifecycle::settle_open_accounting(&open_accounting, SETTLE_TIMEOUT).await;
         drain_on_shutdown(
             auth_runtime,
             usage_writer,
@@ -974,48 +989,66 @@ async fn boot_usage_events(
     Ok((sender, handle))
 }
 
-/// Clean-shutdown drain: a final budget flush (so a clean shutdown loses zero
-/// accounting), one bounded delivery of the usage events that flush may have
-/// written, then a bounded wait for the usage writer to flush and exit.
-/// `serve` returning dropped the app (and every `UsageLogger` clone), closing
-/// the channel; the waits are bounded so shutdown never hangs on a sick
-/// database or receiver.
+/// Clean-shutdown drain, once every request is settled: a final budget flush
+/// (so a clean shutdown loses zero accounting), then, side by side, one
+/// delivery of the usage events that flush may have written and the usage
+/// writer's last rows. `serve` returning and the last accounting record
+/// closing dropped every `UsageLogger` clone, which closes the writer's
+/// channel. The steps share one deadline ([`FINAL_WRITE_TIMEOUT`]), so
+/// shutdown never hangs on a sick database or receiver.
 async fn drain_on_shutdown(
     auth_runtime: Option<Arc<AuthRuntime>>,
     usage_writer: Option<tokio::task::JoinHandle<()>>,
     usage_events: Option<UsageEventsHandle>,
     usage_events_cancel: CancellationToken,
 ) {
-    if let Some(runtime) = &auth_runtime {
-        // The flush outcome only matters to the admin pre-change path; at
-        // shutdown there is nothing left to do with a failure.
-        let _ = lumen_server::budget_flush::flush_budgets(runtime).await;
+    let flush = async {
+        if let Some(runtime) = &auth_runtime {
+            // The flush outcome only matters to the admin pre-change path; at
+            // shutdown there is nothing left to do with a failure.
+            let _ = lumen_server::budget_flush::flush_budgets(runtime).await;
+        }
+    };
+    final_write(flush, usage_writer, usage_events, usage_events_cancel).await;
+}
+
+/// The steps of [`drain_on_shutdown`], `flush` being the budget flush.
+async fn final_write(
+    flush: impl std::future::Future<Output = ()>,
+    usage_writer: Option<tokio::task::JoinHandle<()>>,
+    usage_events: Option<UsageEventsHandle>,
+    usage_events_cancel: CancellationToken,
+) {
+    let deadline = tokio::time::Instant::now() + FINAL_WRITE_TIMEOUT;
+    if tokio::time::timeout_at(deadline, flush).await.is_err() {
+        tracing::warn!("the final budget flush did not finish in time; giving up");
     }
-    if let Some((sender, handle)) = usage_events {
+    let deliver = async {
+        let Some((sender, handle)) = usage_events else {
+            return;
+        };
         // The final flush above may have written events: one bounded
         // delivery attempt now, the rest is durable and goes out next boot.
         usage_events_cancel.cancel();
-        let _ = handle.await;
-        if tokio::time::timeout(
-            Duration::from_secs(5),
-            sender.deliver_once(lumen_auth::now_unix_ms()),
-        )
-        .await
-        .is_err()
-        {
+        let delivery = async {
+            let _ = handle.await;
+            sender.deliver_once(lumen_auth::now_unix_ms()).await
+        };
+        if tokio::time::timeout_at(deadline, delivery).await.is_err() {
             tracing::warn!(
-                "usage events: final delivery did not finish within 5s; pending events go out next boot"
+                "usage events: final delivery did not finish in time; pending events go out next boot"
             );
         }
-    }
-    if let Some(writer) = usage_writer {
-        if tokio::time::timeout(Duration::from_secs(5), writer)
-            .await
-            .is_err()
-        {
-            tracing::warn!("usage writer did not drain within 5s; giving up");
+    };
+    let write = async {
+        let Some(writer) = usage_writer else {
+            return;
+        };
+        if tokio::time::timeout_at(deadline, writer).await.is_err() {
+            tracing::warn!("usage writer did not drain in time; giving up");
         }
-    }
+    };
+    tokio::join!(deliver, write);
 }
 
 /// Seed the provider-health registry (every provider `unknown`) and, when
@@ -1603,6 +1636,45 @@ async fn migrate_db_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// docs/operations/deployment.md states these times, and tells the
+    /// operator to set the supervisor's stop timeout to 45 s.
+    #[test]
+    fn a_shutdown_leaves_headroom_under_the_documented_stop_timeout() {
+        let after_drain = lifecycle::CUT_TIMEOUT + SETTLE_TIMEOUT + FINAL_WRITE_TIMEOUT;
+        assert_eq!(after_drain, Duration::from_secs(8));
+        assert!(DRAIN_TIMEOUT + after_drain <= Duration::from_secs(40));
+    }
+
+    /// Every step of the final write is stuck: together they still take one
+    /// `FINAL_WRITE_TIMEOUT`.
+    #[tokio::test]
+    async fn the_final_accounting_write_has_one_deadline_for_all_its_steps() {
+        let metrics = lumen_telemetry::Metrics::new();
+        let sender = lumen_server::usage_events::UsageEventsSender::new(
+            lumen_auth::store::KeyStore::in_memory().await.unwrap(),
+            reqwest::Client::new(),
+            "http://127.0.0.1:1/internal/events".to_owned(),
+            "instance".to_owned(),
+            lumen_server::webhooks::SigningKey::new(b"secret".to_vec()),
+            10,
+            lumen_telemetry::usage_events::UsageEventMetrics::register(&metrics).unwrap(),
+        );
+        let stuck = || tokio::spawn(std::future::pending::<()>());
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let slow_flush = tokio::time::sleep(FINAL_WRITE_TIMEOUT * 10);
+        let write = final_write(
+            slow_flush,
+            Some(stuck()),
+            Some((Arc::new(sender), stuck())),
+            CancellationToken::new(),
+        );
+        tokio::time::timeout(Duration::from_secs(60), write)
+            .await
+            .expect("the write is bounded");
+        assert!(start.elapsed() <= FINAL_WRITE_TIMEOUT + Duration::from_millis(100));
+    }
 
     /// The client `build_http_stack` hands to the health probe and the
     /// webhook sender carries no provider credential, so it must keep

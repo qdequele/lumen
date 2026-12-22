@@ -22,8 +22,9 @@
 
 use async_trait::async_trait;
 use futures::future::try_join_all;
+use lumen_core::attempt::{self, Spent};
 use lumen_core::{
-    ImageData, ImageEditRequest, ImageProvider, ImageRequest, ImageResponse, ImageUsage,
+    tokens, ImageData, ImageEditRequest, ImageProvider, ImageRequest, ImageResponse, ImageUsage,
     ProviderError,
 };
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,19 @@ fn image_size(extra: &Map<String, Value>) -> Option<&str> {
     extra.get("image_size").and_then(Value::as_str)
 }
 
+impl Job<'_> {
+    /// The input tokens of one interaction, estimated (ADR 003).
+    fn estimated_input(&self) -> u64 {
+        self.input
+            .iter()
+            .map(|part| match part.text {
+                Some(text) => tokens::estimate_text(text),
+                None => tokens::estimate_image_tokens(None),
+            })
+            .sum()
+    }
+}
+
 impl GoogleProvider {
     async fn generate_one(
         &self,
@@ -185,21 +199,25 @@ impl GoogleProvider {
             .find(|block| {
                 block.kind == "image" && block.data.as_deref().is_some_and(|d| !d.is_empty())
             });
+        let usage = parsed.usage;
+        let input_tokens = usage.as_ref().map_or(0, |u| u.total_input_tokens);
+        let output_tokens = usage.as_ref().map_or(0, |u| {
+            u.total_output_tokens.saturating_add(u.total_thought_tokens)
+        });
         let Some(image) = image else {
             // A refusal or a text-only answer: no image to return. Nothing of
-            // the answer is logged or echoed (it may quote the prompt).
+            // the answer is logged or echoed (it may quote the prompt). The
+            // tokens it reports are billed upstream, so they are settled.
+            attempt::note_refused_usage(input_tokens, output_tokens);
             return Err(ProviderError::Translation(
                 "google interaction response: the model returned no image".to_owned(),
             ));
         };
-        let usage = parsed.usage;
         Ok(Generated {
             b64: image.data.unwrap_or_default(),
             mime_type: image.mime_type,
-            input_tokens: usage.as_ref().map_or(0, |u| u.total_input_tokens),
-            output_tokens: usage.as_ref().map_or(0, |u| {
-                u.total_output_tokens.saturating_add(u.total_thought_tokens)
-            }),
+            input_tokens,
+            output_tokens,
         })
     }
 }
@@ -286,7 +304,21 @@ impl GoogleProvider {
         count: u32,
         cancel: &CancellationToken,
     ) -> Result<ImageResponse, ProviderError> {
-        let calls = (0..count).map(|_| self.generate_one(job, cancel));
+        let calls = (0..count).map(|_| async {
+            // Reported on its own: when another interaction fails, the images
+            // already made are still settled (ADR 030).
+            let call = attempt::sub_call(Spent {
+                tokens_in: job.estimated_input(),
+                units: 1,
+                ..Spent::default()
+            });
+            let result = self.generate_one(job, cancel).await;
+            match &result {
+                Ok(image) => call.completed(Some((image.input_tokens, image.output_tokens))),
+                Err(error) => call.failed(error),
+            }
+            result
+        });
         let images = try_join_all(calls).await?;
 
         let input_tokens = images

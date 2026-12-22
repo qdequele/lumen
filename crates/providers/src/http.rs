@@ -290,6 +290,7 @@ async fn open(
     cancel: &CancellationToken,
 ) -> Result<BoxStream<'static, Result<Bytes, ProviderError>>, ProviderError> {
     let call = async {
+        lumen_core::attempt::mark_sent();
         let response = builder
             .send()
             .await
@@ -306,11 +307,26 @@ async fn open(
     };
 
     let response = with_cancel(cancel, call).await?;
-    let provider = provider.to_owned();
-    Ok(response
+    Ok(body_stream(response, provider.to_owned()))
+}
+
+/// The body of `response` as a stream, every chunk of which is noted on the
+/// running attempt: it is how the server knows a stream is alive while its
+/// translator has nothing to forward.
+pub(crate) fn body_stream(
+    response: reqwest::Response,
+    provider: String,
+) -> BoxStream<'static, Result<Bytes, ProviderError>> {
+    let attempt = lumen_core::attempt::current();
+    response
         .bytes_stream()
-        .map(move |item| item.map_err(|e| map_transport(&provider, &e)))
-        .boxed())
+        .map(move |item| {
+            if let (Some(attempt), Ok(chunk)) = (&attempt, &item) {
+                attempt.note_received(chunk.len());
+            }
+            item.map_err(|e| map_transport(&provider, &e))
+        })
+        .boxed()
 }
 
 /// Send a prepared request, honouring `cancel`, and classify the outcome. On a
@@ -332,6 +348,7 @@ async fn send_classified(
     classify: fn(&str, u16, Option<Duration>, &[u8]) -> ProviderError,
 ) -> Result<Bytes, ProviderError> {
     let call = async {
+        lumen_core::attempt::mark_sent();
         let response = builder
             .send()
             .await
@@ -357,6 +374,9 @@ async fn send_classified(
 /// Map a reqwest transport error to a provider error, distinguishing a timeout
 /// from an unreachable upstream. Never embeds the URL or any request detail.
 pub(crate) fn map_transport(provider: &str, err: &reqwest::Error) -> ProviderError {
+    if err.is_connect() {
+        lumen_core::attempt::mark_unreachable();
+    }
     if err.is_timeout() {
         // A timeout during connection establishment is distinct from a read
         // timeout (LM-3012 vs LM-3005) so operators can tell a dead host from

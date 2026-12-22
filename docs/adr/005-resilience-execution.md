@@ -398,9 +398,10 @@ one more reason a provider call takes longer, not a second resilience layer.
   executor's retry only. The policy is read per request, so a hot reload
   applies to the next request, like the executor's. `providers` still does
   not depend on `router`: the server passes the attempt count.
-- Still open: the upstream usage of a failed executor attempt is lost to
-  accounting (the sub-responses of an attempt that fails for good are
-  dropped). Partial results stay rejected for v1.
+- Closed by [ADR 030](030-settling-unfinished-calls.md): the upstream usage of
+  a failed executor attempt is settled (the sub-responses of an attempt that
+  fails for good are still dropped, not returned). Partial results stay
+  rejected for v1.
 
 ## Amendment 2026-12-22 - what counts as the first content frame
 
@@ -421,3 +422,26 @@ waits in the upstream's queue, or an `error` event.
   `first_token_timeout_ms` while sending comments now times out (`LM-3011`)
   and fails over, instead of holding the request until it answers. Raise the
   provider's `first_token_timeout_ms` for a host with a long queue.
+
+## Amendment 2026-12-22: a timed-out call is not repeated on its target
+
+[ADR 030](030-settling-unfinished-calls.md) section 5. A first-token or read
+timeout stays retryable as a class (`is_retryable()`, the breaker and the
+fallback triggers are unchanged), but neither the retry loop nor the sub-batch
+retry sends a call again to the target it timed out on, and that includes a
+stream that did not open in time: the provider has the request and may be
+working on it. Connect timeouts are retried as before, and so is a stream that
+opened and closed with no content.
+
+## Amendment 2026-12-22: a started stream has an idle timeout
+
+The first-frame-peek amendment made a gap on a later frame a terminal SSE
+error. Its bound is `server.stream_idle_timeout_ms` (boot layer, default
+300 000): with no byte from the upstream for that long, mid-event included, the
+stream ends with `LM-3005`, the call is dropped and the request settled at what
+was received. The silence is the one of the raw upstream bytes, not of the
+frames forwarded: keepalive events and thinking blocks a translator drops count
+as life, the gateway's pings do not. Such bytes do not postpone the pings, since
+the client sees none of them. A stream that already sent `[DONE]` ends cleanly. Five
+minutes leaves room for a model that reasons after its first chunk, while the
+client's total timeout (`total_timeout_ms` plus 30 s) stays the last resort.

@@ -64,3 +64,11 @@ nothing, and most vendors price by the minute of audio.
   the call.
 - A JSON body with the audio as a data URI: no OpenAI SDK sends it, and
   base64 inflates a large upload by a third.
+
+## Amendment 2026-12-22 - how a WAV file is timed
+
+D5's exact WAV duration is computed from the sample rate, the channel count
+and the bits per sample of an uncompressed file (PCM, float, A-law, mu-law),
+the values a decoder uses. The header's byte rate only repeats them and is
+ignored. A WAV holding a compressed codec, or values no recording has, is
+timed by its size like any other file.

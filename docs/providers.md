@@ -1735,9 +1735,16 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
 - A group holds up to 10 keys per provider, managed under
   `/admin/groups/{id}/byok` (keys are sealed at rest and only `label`, `last4`
   and status are ever returned).
-- Keys are used round-robin. A 429 benches a key for `max(Retry-After, 30s)`;
-  a 401/403 (rejected) or a 402 (out of quota or credit) marks it failing
-  for 10 minutes. In Lab mode the change to failing, and back to working, is
+- Keys are used round-robin, requests in flight together included. A key that
+  cannot serve is benched as narrowly as the cause, and the next one is tried:
+  - a 429 benches it for the model asked for, during the provider's
+    `Retry-After` (at most 60 s; 30 s when there is none);
+  - a 401 (rejected) benches it for every model during 10 minutes;
+  - a 402 or 403 (refused) benches it for the model during 10 minutes, once
+    another key served the same request. When every key refuses it, the
+    request itself is the likely cause and no key is benched.
+
+  A 401, 402 or 403 marks the key `failing`. In Lab mode the change to failing, and back to working, is
   reported to the Lab as `provider_key.status_changed`
   ([Lab integration](operations/lab-integration.md#alerts)).
 - When no team key is usable, the request goes to the platform's key only if
@@ -1747,6 +1754,10 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
   reaches the platform's keys.
 - Team-served requests carry no token cost; the gateway bills bandwidth
   instead (request plus response bytes, only when an upstream call was sent).
+- With the fallback off, a request reserves no token cost. With it on, the
+  platform's cost is reserved, since the platform's key may serve, and settles
+  at 0 when a team key did
+  ([What a request reserves](operations/keys-budgets.md#what-a-request-reserves)).
 - A link served from a group's team keys has its own circuit breaker, keyed
   by (provider, model, group): platform-key failures (say a run of 429s on
   the platform key) never stop a team served on its own keys, and a team's
@@ -1768,13 +1779,16 @@ under `/admin/platform-keys` (platform-only: master key, no
   and status are ever returned.
 - Wherever the platform key served a request before (no team pool, or a team
   pool with the fallback on and no usable team key), the pool's enabled keys
-  are tried round-robin with the team-key rules: a 429 benches a key for
-  `max(Retry-After, 30s)`, a 401/403 or a 402 marks it failing for 10
-  minutes.
+  are tried round-robin with the team-key rules above. A pool of one key is
+  not benched by a 429 without `Retry-After`: the request is retried with
+  backoff, as on a configured key.
 - A provider with at least one platform key, enabled or not, has a pool, and
   its configured key (`api_key_env` or `PUT /admin/provider-keys/{name}`) is
-  then ignored. When no pool key is usable, the request ends with the last
-  pool error (a 429 when every key is benched). When every key is disabled,
+  then ignored. When no pool key is usable, the request ends with the cause:
+  `LM-3001` (429) with the wait until the first key is free when at least one
+  only waits for a rate limit, else `LM-3003` (502) with the status the
+  provider refused the keys with. Neither counts against the circuit breaker
+  when no call was made. When every key is disabled,
   it fails `LM-3022` (503) without calling upstream.
 - Only once the provider's last platform key is deleted does its configured
   key serve again.

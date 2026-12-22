@@ -126,8 +126,9 @@ Without upstream usage, an SVG is estimated from the size of its markup and
 any other format at a flat 1290 tokens per image.
 
 Before the call, budgets and the TPM quota reserve the prompt estimate plus an
-output allowance per image: `max_output_tokens` when the request sets it,
-otherwise 8192 tokens, times `n`. The real count is settled after. Reference
+output allowance per image, times `n`: 8192 tokens, or `max_output_tokens`
+when the request sets it to more, or to less on a provider known to stop there
+(QuiverAI). The real count is settled after. Reference
 images (`references`) are not part of the estimate; the upstream usage counts
 them when it reports one.
 

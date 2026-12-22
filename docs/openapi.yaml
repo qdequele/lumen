@@ -216,7 +216,7 @@ components:
         stream: { type: boolean, default: false }
         max_tokens: { type: integer, minimum: 0 }
         max_completion_tokens: { type: integer, minimum: 0 }
-        n: { type: integer, minimum: 0 }
+        n: { type: integer, minimum: 1, maximum: 128, description: "Number of completions, each reserved against the key's budget. Outside 1 to 128 is 400 `LM-1001`; a provider may allow fewer." }
         temperature: { type: number }
         top_p: { type: number }
         stop: { oneOf: [{ type: string }, { type: array, items: { type: string } }] }

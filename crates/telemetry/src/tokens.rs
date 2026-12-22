@@ -31,6 +31,7 @@ pub struct TokenMetrics {
     token_breakdown_total: IntCounterVec,
     tokens_estimated_total: IntCounter,
     usage_log_dropped_total: IntCounter,
+    usage_refusals_unlogged_total: IntCounter,
     metadata_rejected_total: IntCounter,
     virtual_requests_total: IntCounterVec,
     /// Allowlisted metadata keys, in registration order. Values passed to the
@@ -50,26 +51,14 @@ impl TokenMetrics {
         metrics: &Metrics,
         metadata_labels: &[String],
     ) -> Result<Self, prometheus::Error> {
-        let token_label_names: Vec<&str> = TOKEN_LABELS
-            .iter()
-            .copied()
-            .chain(metadata_labels.iter().map(String::as_str))
-            .collect();
-        let unit_label_names: Vec<&str> = SEARCH_UNIT_LABELS
-            .iter()
-            .copied()
-            .chain(metadata_labels.iter().map(String::as_str))
-            .collect();
-        let media_label_names: Vec<&str> = MEDIA_LABELS
-            .iter()
-            .copied()
-            .chain(metadata_labels.iter().map(String::as_str))
-            .collect();
-        let breakdown_label_names: Vec<&str> = BREAKDOWN_LABELS
-            .iter()
-            .copied()
-            .chain(metadata_labels.iter().map(String::as_str))
-            .collect();
+        let with_metadata = |labels: &[&'static str]| -> Vec<&str> {
+            let metadata = metadata_labels.iter().map(String::as_str);
+            labels.iter().copied().chain(metadata).collect()
+        };
+        let token_label_names = with_metadata(&TOKEN_LABELS);
+        let unit_label_names = with_metadata(&SEARCH_UNIT_LABELS);
+        let media_label_names = with_metadata(&MEDIA_LABELS);
+        let breakdown_label_names = with_metadata(&BREAKDOWN_LABELS);
 
         let tokens_total = IntCounterVec::new(
             Opts::new(
@@ -106,15 +95,23 @@ impl TokenMetrics {
             ),
             &breakdown_label_names,
         )?;
-        let tokens_estimated_total = IntCounter::new(
+        let tokens_estimated_total = plain_counter(
+            metrics,
             "lumen_tokens_estimated_total",
             "Tokens that were locally estimated rather than upstream-reported.",
         )?;
-        let usage_log_dropped_total = IntCounter::new(
+        let usage_log_dropped_total = plain_counter(
+            metrics,
             "lumen_usage_log_dropped_total",
             "Usage-log entries dropped: the logging channel was full, or the database refused a batch twice.",
         )?;
-        let metadata_rejected_total = IntCounter::new(
+        let usage_refusals_unlogged_total = plain_counter(
+            metrics,
+            "lumen_usage_refusals_unlogged_total",
+            "Requests refused at admission past the rows one key may log in a minute.",
+        )?;
+        let metadata_rejected_total = plain_counter(
+            metrics,
             "lumen_metadata_rejected_total",
             "x-lumen-metadata headers dropped as malformed or out of bounds.",
         )?;
@@ -133,9 +130,6 @@ impl TokenMetrics {
         registry.register(Box::new(media_total.clone()))?;
         registry.register(Box::new(media_bytes_total.clone()))?;
         registry.register(Box::new(token_breakdown_total.clone()))?;
-        registry.register(Box::new(tokens_estimated_total.clone()))?;
-        registry.register(Box::new(usage_log_dropped_total.clone()))?;
-        registry.register(Box::new(metadata_rejected_total.clone()))?;
         registry.register(Box::new(virtual_requests_total.clone()))?;
 
         Ok(Self {
@@ -146,6 +140,7 @@ impl TokenMetrics {
             token_breakdown_total,
             tokens_estimated_total,
             usage_log_dropped_total,
+            usage_refusals_unlogged_total,
             metadata_rejected_total,
             virtual_requests_total,
             metadata_labels: metadata_labels.to_vec(),
@@ -262,6 +257,11 @@ impl TokenMetrics {
         self.usage_log_dropped_total.inc();
     }
 
+    /// One admission refusal was counted here instead of logged.
+    pub fn inc_refusal_unlogged(&self) {
+        self.usage_refusals_unlogged_total.inc();
+    }
+
     /// One metadata header was rejected (malformed / out of bounds).
     pub fn inc_metadata_rejected(&self) {
         self.metadata_rejected_total.inc();
@@ -360,6 +360,17 @@ impl Direction {
             Direction::Output => "output",
         }
     }
+}
+
+/// Register a counter without labels.
+fn plain_counter(
+    metrics: &Metrics,
+    name: &str,
+    help: &str,
+) -> Result<IntCounter, prometheus::Error> {
+    let counter = IntCounter::new(name, help)?;
+    metrics.registry().register(Box::new(counter.clone()))?;
+    Ok(counter)
 }
 
 #[cfg(test)]

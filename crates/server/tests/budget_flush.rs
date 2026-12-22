@@ -348,3 +348,25 @@ async fn a_lab_budget_alert_is_written_with_the_spend_that_crossed_it() {
         .count();
     assert_eq!(thresholds, 1);
 }
+
+/// ADR 030: a flush while a call is in flight, then a crash. Boot reloads the
+/// settled spend, never the estimate the call was holding.
+#[tokio::test]
+async fn a_restart_after_a_mid_call_flush_reloads_settled_spend_only() {
+    let (rt, plain, group_id) = runtime(true, true).await;
+    spend(&rt, &plain, 250_000);
+    let entry = rt.keys.authenticate(&plain, 1).unwrap();
+    let in_flight = entry.admit(1, 0, 6_000_000).unwrap();
+    assert!(flush_budgets(&rt).await);
+
+    let reloaded = AuthState::load(
+        rt.store.load_groups().await.unwrap(),
+        rt.store.load_auth_entries().await.unwrap(),
+    );
+    assert_eq!(
+        reloaded.authenticate(&plain, 1).unwrap().spent_micro(),
+        250_000
+    );
+    assert_eq!(reloaded.group(&group_id).unwrap().spent_micro(), 250_000);
+    drop(in_flight);
+}

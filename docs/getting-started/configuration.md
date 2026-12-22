@@ -17,9 +17,11 @@ container) and `port` (must not be 0), `body_limit` (max request body in
 bytes), `max_embedding_inputs` (most inputs in one embeddings request, 2048
 by default), `first_token_timeout_ms` (how long to wait for the upstream's first
 sign of life before failing with `LM-3011`; for streaming this is time to the
-first SSE frame, for non-streaming it is the whole upstream call), and
+first SSE frame, for non-streaming it is the whole upstream call),
 `sse_heartbeat_ms` (idle interval after which a `: ping` SSE comment keeps
-proxies from reaping a silent stream).
+proxies from reaping a silent stream), and `stream_idle_timeout_ms` (how long a
+started stream may get nothing from the upstream before it ends with
+`LM-3005`, five minutes by default).
 
 **`[auth]`** - virtual keys, hard budgets, quotas and the usage log.
 Disabled by default, in which case the gateway is an open proxy with no

@@ -18,12 +18,14 @@ use lumen_providers::rerank;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -81,21 +83,26 @@ pub async fn rerank_handler(
     let pricing = state.pricing();
     let estimated_tokens = tokens::estimate_rerank(&req);
     let estimated_units = estimate_search_units(req.documents.len());
+    // A remapped target bills its template's questions too: it says how much.
+    let remapped: Vec<Option<u64>> = chain
+        .iter()
+        .map(|l| l.route.provider.expected_tokens(&req))
+        .collect();
+    let link_tokens = |i: usize| remapped[i].unwrap_or(estimated_tokens);
     // Search-unit price plus, for token-billed rerankers (Jev, and any model
     // pricing `cost_per_1m_input`), the token price.
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
-        0.0
-    } else {
-        pricing.search_cost(&primary, estimated_units)
-            + pricing.token_cost(&primary, estimated_tokens, 0)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| Estimate {
+        tokens: link_tokens(i),
+        cost: pricing.search_cost(model, estimated_units)
+            + pricing.token_cost(model, link_tokens(i), 0),
+    });
     let mut accounting = Accounting::begin(
         &state,
         &headers,
@@ -106,10 +113,17 @@ pub async fn rerank_handler(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_tokens,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    accounting.expect(estimated_tokens, Units::Searches(estimated_units));
+    for (link, tokens) in links.iter().zip(&remapped) {
+        if let Some(tokens) = tokens {
+            accounting.expect_tokens_on(&link.model_id, *tokens);
+        }
+    }
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -125,6 +139,11 @@ pub async fn rerank_handler(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let attempt = &decision.attempts[i];
             let (keys, registry, mark, req, cancel) =
                 (&keys, &*state.registry, &mark, &req, &cancel);
@@ -143,7 +162,7 @@ pub async fn rerank_handler(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.rerank.clone()),
                 )
@@ -153,7 +172,6 @@ pub async fn rerank_handler(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     let billable = matches!(served, Served::Platform);
@@ -166,7 +184,8 @@ pub async fn rerank_handler(
     accounting.set_route(route, decision.account);
 
     let search_units = settle_search_units(&mut response, estimated_units);
-    let (tokens_in, tokens_in_estimated) = settle_tokens(&mut response, estimated_tokens);
+    let (tokens_in, tokens_in_estimated) =
+        settle_tokens(&mut response, link_tokens(executed.index));
 
     // Settle accounting (ADR 003). The cost is search units, plus input
     // tokens for models priced per token (`cost_per_1m_input`; zero for the
@@ -179,7 +198,11 @@ pub async fn rerank_handler(
     // exact BPE on the blocking pool - the response is never delayed, only
     // usage_log/Prometheus gain precision. In practice rerank model ids rarely
     // match an OpenAI tiktoken family, so this refinement is usually a no-op.
-    if tokens_in_estimated && state.token_counter().refines(&executed.model_used) {
+    // Not for a remap: what it bills is its questions, not the documents.
+    if tokens_in_estimated
+        && remapped[executed.index].is_none()
+        && state.token_counter().refines(&executed.model_used)
+    {
         accounting.mark_completed();
         let counter = state.token_counter();
         let model = executed.model_used.clone();

@@ -9,6 +9,9 @@
 //! (LM-3010 downstream). Translation state is bounded: a first-chunk flag and
 //! the ids only - content is never accumulated.
 
+use std::sync::Arc;
+
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{ChatChunk, ChatChunkChoice, ChatDelta, ProviderError, Usage};
 use serde::Deserialize;
 use serde_json::json;
@@ -46,6 +49,9 @@ pub(super) struct GoogleTranslator {
     saw_text: bool,
     /// What the last event read says was used, reported if it is a failure.
     failed_usage: Option<Usage>,
+    /// The attempt this stream belongs to: told the running usage totals, for
+    /// a stream cut short (ADR 030).
+    attempt: Option<Arc<Attempt>>,
 }
 
 impl GoogleTranslator {
@@ -61,6 +67,7 @@ impl GoogleTranslator {
             saw_tool_call: false,
             saw_text: false,
             failed_usage: None,
+            attempt: attempt::current(),
         }
     }
 
@@ -131,6 +138,9 @@ impl SseTranslator for GoogleTranslator {
 
         let usage = parsed.usage_metadata.map(GeminiUsage::into_usage);
         self.failed_usage = usage;
+        if let (Some(attempt), Some(usage)) = (&self.attempt, usage) {
+            attempt.note_stream_usage(usage);
+        }
 
         // A failure after the 200 is an event holding only `error`. Classified
         // before any chunk, so a stream that opens on it can still be retried.
@@ -687,5 +697,23 @@ mod tests {
             let usage = chunks[chunks.len() - 1].usage.unwrap();
             assert_eq!(usage.prompt_tokens_details.unwrap().cached_tokens, Some(8));
         }
+    }
+
+    /// ADR 030: the running usage totals are reported with every fragment, so
+    /// a stream cut before its last one is settled with them.
+    #[tokio::test]
+    async fn a_stream_reports_its_running_usage() {
+        let attempt = Arc::new(Attempt::default());
+        let mut t = attempt::scope(Arc::clone(&attempt), async {
+            GoogleTranslator::new("g", "google-test")
+        })
+        .await;
+        t.translate(&event(serde_json::json!({
+            "candidates": [{ "content": { "parts": [{ "text": "Hel" }], "role": "model" } }],
+            "usageMetadata": { "promptTokenCount": 50, "candidatesTokenCount": 2, "totalTokenCount": 52 }
+        })))
+        .expect("translates");
+        let usage = attempt.stream_usage().expect("reported");
+        assert_eq!((usage.prompt_tokens, usage.completion_tokens), (50, 2));
     }
 }

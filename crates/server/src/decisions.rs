@@ -20,12 +20,14 @@ use lumen_core::{tokens, Answer, Capability, DecisionUsage};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -90,18 +92,17 @@ async fn handle(
     // then, so none is reserved.
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_decisions(&req);
-    // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
-    let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
-        0.0
-    } else {
-        pricing.decision_cost(&primary, estimated_input, 0)
-    };
+    // The dearest target the platform's keys may serve (BYOK: `reserve`).
+    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
+        tokens: estimated_input,
+        cost: pricing.decision_cost(model, estimated_input, 0),
+    });
     let mut accounting = Accounting::begin(
         &state,
         headers,
@@ -112,10 +113,12 @@ async fn handle(
             provider: &first.route.provider_name,
             account_model: decision.account,
         },
-        estimated_input,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing.clone(),
     )?;
+
+    accounting.expect(estimated_input, Units::None);
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -131,6 +134,11 @@ async fn handle(
             let mut attempt = req.clone();
             chain[i].route.upstream_id.clone_into(&mut attempt.model);
             let (keys, registry) = (&keys, &*state.registry);
+            let called = Called {
+                provider: chain[i].route.provider_name.as_str(),
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::DecisionProvider>>| {
@@ -146,7 +154,7 @@ async fn handle(
                 keys.attempt(
                     registry,
                     i,
-                    &provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.decide.clone()),
                 )
@@ -156,7 +164,6 @@ async fn handle(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);

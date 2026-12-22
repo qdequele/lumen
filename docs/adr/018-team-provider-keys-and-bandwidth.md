@@ -110,3 +110,9 @@ downgrading the binary.
   rebuilds the live pools before it answers, under the guard a reload's own
   refresh takes, and does not depend on the config document being valid.
 - A key or fallback write for a group deleted meanwhile is `404 LM-1003`.
+
+## Amendment 2026-12-22 - bench rules
+
+The bench rules of decision 2 are replaced by the ones of the
+[ADR 019 amendment](019-platform-provider-key-pools.md#amendment-2026-12-22---a-bench-as-narrow-as-its-cause),
+which team and platform pools share.

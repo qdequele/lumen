@@ -90,6 +90,7 @@ async fn boot(config: &str, budget: Option<f64>) -> Gateway {
     );
     let state = common::base_state(registry)
         .with_pricing(CostTable::from_config(&cfg))
+        .with_ocr_remote_document_pages(cfg.server.ocr_remote_document_pages)
         .with_resilience(Arc::new(ResilienceRuntime::from_config(&cfg, None)));
     let Some(budget) = budget else {
         return Gateway {
@@ -305,6 +306,35 @@ async fn a_budget_too_small_for_the_expected_pages_is_refused_before_any_upstrea
         .await;
     assert_eq!(resp.status(), 200);
     assert_eq!(calls(&a).await, 1);
+}
+
+/// A remote document's length is unknown: a request that names no `pages`
+/// reserves `server.ocr_remote_document_pages`, one that does reserves those,
+/// and both settle at the pages really processed.
+#[tokio::test]
+async fn a_remote_document_of_unknown_length_reserves_the_configured_pages() {
+    let (a, b) = (MockServer::start().await, MockServer::start().await);
+    mount(&a, 200, answer("mistral-ocr-a", 1)).await;
+    let document =
+        json!({ "type": "document_url", "document_url": "https://example.com/contract.pdf" });
+    let whole = json!({ "model": "mistral-a/ocr", "document": document });
+    let first_page = json!({ "model": "mistral-a/ocr", "document": document, "pages": [0] });
+
+    // The default does not fit $10 at $1 a page.
+    let text = config_text(&a.uri(), &b.uri());
+    let gw = boot(&text, Some(10.0)).await;
+    let resp = gw.post(&whole).await;
+    assert_eq!(resp.status(), 402);
+    assert_eq!(calls(&a).await, 0);
+    assert_eq!(gw.post(&first_page).await.status(), 200);
+
+    let low = format!("[server]\nocr_remote_document_pages = 8\n{text}");
+    let gw = boot(&low, Some(10.0)).await;
+    // One page settled each time: $8 fits in what is left after two calls.
+    for _ in 0..3 {
+        assert_eq!(gw.post(&whole).await.status(), 200);
+    }
+    assert_eq!(gw.post(&whole).await.status(), 402, "$7 left");
 }
 
 /// A target that reads one page per call (Textract) reserves one page,

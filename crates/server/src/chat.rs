@@ -16,11 +16,14 @@
 //! frame is forwarded the request is committed and a later mid-stream error is
 //! emitted as a terminal SSE error frame (never retried).
 //!
-//! The streaming body is wrapped in three guards (see [`to_event_stream`]):
+//! The streaming body is wrapped in four guards (see [`to_event_stream`]):
 //!
 //! * **first-token timeout** - no first frame within the configured window →
 //!   LM-3011 error frame (or a plain 504 when the upstream never even answered
 //!   the request);
+//! * **idle timeout** - a started stream gets no byte from the upstream for
+//!   the configured window, keepalives and thinking the client does not see
+//!   included → LM-3005 error frame;
 //! * **missing terminator** - the upstream ends the stream without ever sending
 //!   `data: [DONE]` → LM-3010 error frame (the terminator only ever comes from
 //!   the provider byte stream: verbatim upstream for passthrough, translated
@@ -42,21 +45,28 @@ use futures::FutureExt;
 use lumen_auth::state::usd_to_micro;
 use std::sync::Arc;
 
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{
     tokens, Capability, ChatCompletion, ChatProvider, ChatRequest, GatewayError, ProviderError,
     Usage,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::accounting::{Accounting, Outcome, StreamAccounting, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, StreamAccounting, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
 use crate::pricing::DEFAULT_RESERVED_OUTPUT_TOKENS;
+use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::{AppState, StreamGuards};
+
+/// The most completions one request may ask for (`n`), OpenAI's own limit.
+/// Each is reserved at admission, so an absurd value is refused as such.
+const MAX_COMPLETIONS: u32 = 128;
 
 /// Handle a chat completion request (streaming or not, per `stream`).
 ///
@@ -85,6 +95,12 @@ pub async fn chat(
 
     if req.messages.is_empty() {
         return Err(GatewayError::InvalidRequest("`messages` must not be empty".to_owned()).into());
+    }
+    if req.n.is_some_and(|n| !(1..=MAX_COMPLETIONS).contains(&n)) {
+        return Err(GatewayError::InvalidRequest(format!(
+            "`n` must be between 1 and {MAX_COMPLETIONS}"
+        ))
+        .into());
     }
 
     // Decide the attempts (ADR 014): a virtual model's routing tree, or the
@@ -127,8 +143,6 @@ pub async fn chat(
     // estimate (prompt heuristic + `max_tokens`, or a default output
     // reservation) against the key's budget; TPM counts the same estimate.
     // The reservation is settled to the real usage afterwards.
-    // A primary served by the group's own keys (BYOK) reserves no token
-    // cost; a fallback to the platform key settles at its real cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -137,13 +151,16 @@ pub async fn chat(
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_chat_prompt(&req);
-    let reserved_output = reserved_output_tokens(&decision, &req);
-    let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
-        0.0
-    } else {
-        pricing.token_cost(&primary, estimated_input, reserved_output)
-    };
-    let accounting = Accounting::begin(
+    // The dearest target the platform's keys may serve (BYOK: `reserve`),
+    // each at its own price and output cap, for every completion asked for.
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let output = reserved_output_tokens(&decision.attempts[i], &req);
+        Estimate {
+            tokens: estimated_input.saturating_add(output),
+            cost: pricing.token_cost(model, estimated_input, output),
+        }
+    });
+    let mut accounting = Accounting::begin(
         &state,
         &headers,
         key.as_deref(),
@@ -153,10 +170,12 @@ pub async fn chat(
             provider: &chain[0].route.provider_name,
             account_model: decision.account,
         },
-        estimated_input + reserved_output,
-        estimated_cost,
+        reserved.tokens,
+        reserved.cost,
         pricing,
     )?;
+
+    accounting.expect(estimated_input, Units::None);
 
     // Per-request cancellation. The guard fires on drop (client disconnect).
     let cancel = CancellationToken::new();
@@ -181,36 +200,30 @@ pub async fn chat(
     }
 }
 
-/// The output tokens to reserve at admission: the largest output cap any
-/// attempt may send upstream once its overrides apply (ADR 014), so a target
-/// that raises the cap cannot run past the key's budget on a small client
-/// value. An attempt's cap is the larger of `max_tokens` and
+/// The output tokens to reserve at admission for `attempt`: the output cap it
+/// sends upstream once its overrides apply (ADR 014), so a target that raises
+/// the cap cannot run past the key's budget on a small client value, times the
+/// completions asked for (`n`). The cap is the larger of `max_tokens` and
 /// `max_completion_tokens` (OpenAI-compatible providers forward the latter
 /// verbatim); an attempt that ends with neither reserves the default. The two
 /// spellings are resolved together, as the overrides treat them as one field:
 /// a `default` on one never adds to a client value under the other.
 fn reserved_output_tokens(
-    decision: &lumen_router::virtual_models::Decision,
+    attempt: &lumen_router::virtual_models::Attempt,
     req: &ChatRequest,
 ) -> u64 {
-    let max_tokens = req.max_tokens.map(serde_json::Value::from);
-    let max_completion_tokens = req.extra.get("max_completion_tokens");
     let cap = |v: Option<serde_json::Value>| {
         v.and_then(|v| v.as_u64())
             .filter(|v| u32::try_from(*v).is_ok())
     };
-    decision
-        .attempts
-        .iter()
-        .map(|a| {
-            let (tokens, completion) =
-                a.output_caps(max_tokens.clone(), max_completion_tokens.cloned());
-            cap(tokens)
-                .max(cap(completion))
-                .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
-        })
-        .max()
+    let (tokens, completion) = attempt.output_caps(
+        req.max_tokens.map(serde_json::Value::from),
+        req.extra.get("max_completion_tokens").cloned(),
+    );
+    cap(tokens)
+        .max(cap(completion))
         .unwrap_or(DEFAULT_RESERVED_OUTPUT_TOKENS)
+        .saturating_mul(u64::from(req.n.unwrap_or(1).max(1)))
 }
 
 /// Reject image inputs the resolved route cannot serve, before any upstream
@@ -431,6 +444,11 @@ async fn chat_streaming(
         |i| {
             let platform = ctx.chain[i].route.provider.clone();
             let provider_name = ctx.chain[i].route.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &ctx.links[i].model_id,
+                log: accounting.attempts(),
+            };
             let cancel = ctx.cancel;
             let (keys, registry, mark) = (ctx.keys, &*ctx.state.registry, ctx.mark);
             async move {
@@ -450,12 +468,15 @@ async fn chat_streaming(
                     mark.mark();
                     let req = ctx.attempt_request(i, true);
                     let stream = provider.chat_stream_bytes(req, cancel.clone()).await?;
-                    lumen_router::peek::peek_first_frame(stream, provider_name, cancel).await
+                    let stream =
+                        lumen_router::peek::peek_first_frame(stream, provider_name, cancel).await?;
+                    // Kept with the stream: its translator reports to it.
+                    Ok((stream, attempt::current()))
                 };
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || open(Some(platform)),
                     |set| open(set.chat.clone()),
                 )
@@ -466,8 +487,7 @@ async fn chat_streaming(
     .await
     // Every attempt failed: still leave a status-only usage row.
     .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
-    let (stream, served) = executed.value;
+    let ((stream, attempt), served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = ctx.decision.route_of(executed.index);
     accounting.set_route(route, ctx.decision.account);
@@ -478,10 +498,12 @@ async fn chat_streaming(
     // M4 frame guards (LM-3010/3011, heartbeat) own the stream from here - no
     // more retries.
     let deadline = tokio::time::Instant::now() + ctx.exec.first_token;
+    let call = attempt.clone();
     let stream_accounting = StreamAccounting::new(
         accounting,
         ctx.estimated_input,
         matches!(served, Served::Platform),
+        attempt,
     );
     let body = Body::from_stream(to_event_stream(
         stream,
@@ -489,6 +511,7 @@ async fn chat_streaming(
         guard,
         ctx.state.guards,
         deadline,
+        call,
         Some(stream_accounting),
     ));
     Ok((
@@ -518,6 +541,11 @@ async fn chat_non_streaming(
         |i| {
             let platform = ctx.chain[i].route.provider.clone();
             let provider_name = ctx.chain[i].route.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &ctx.links[i].model_id,
+                log: accounting.attempts(),
+            };
             let cancel = ctx.cancel;
             let (keys, registry, mark) = (ctx.keys, &*ctx.state.registry, ctx.mark);
             async move {
@@ -533,7 +561,7 @@ async fn chat_non_streaming(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.chat.clone()),
                 )
@@ -544,7 +572,6 @@ async fn chat_non_streaming(
     .await
     // Every attempt failed: still leave a status-only usage row.
     .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = ctx.decision.route_of(executed.index);
     accounting.set_route(route, ctx.decision.account);
@@ -637,16 +664,7 @@ fn settle_non_streaming(
 
     // Upstream reported nothing: the envelope gets the inline heuristic.
     let tokens_in = ctx.estimated_input;
-    let tokens_out: u64 = response
-        .choices
-        .iter()
-        .map(|c| {
-            c.message
-                .content
-                .as_ref()
-                .map_or(0, |c| tokens::estimate_text(&c.text()))
-        })
-        .sum();
+    let tokens_out = tokens::estimate_chat_output(response);
     response.usage = Some(Usage {
         prompt_tokens: u32::try_from(tokens_in).unwrap_or(u32::MAX),
         completion_tokens: u32::try_from(tokens_out).unwrap_or(u32::MAX),
@@ -734,15 +752,13 @@ fn defer_chat_refinement(
                 .unwrap_or_default()
         })
         .collect();
-    // The refined output counts the concatenated completion text in one BPE
-    // pass (choices beyond the first are rare).
-    let output_text: String = response
-        .choices
-        .iter()
-        .filter_map(|c| c.message.content.as_ref().map(|c| c.text()))
-        .collect();
-    // The recount covers the text only: images keep their flat estimate, so
-    // a vision prompt is not refined down to its text (as for embeddings).
+    // The refined output counts everything the model wrote, concatenated, in
+    // one BPE pass (choices beyond the first are rare).
+    let mut output_text = String::new();
+    tokens::for_each_output_text(response, |text| output_text.push_str(text));
+    // The recount covers the text only: images and tools keep their estimate,
+    // so a vision or a tool prompt is not refined down to its text (as for
+    // embeddings).
     let non_text = tokens::estimate_chat_non_text(ctx.req);
     tokio::spawn(async move {
         let (refined_in, refined_out) = counter
@@ -884,6 +900,8 @@ enum Step {
     Ping,
     /// The first frame never arrived within the first-token window.
     FirstTokenTimeout,
+    /// A started stream got no byte from the upstream for the idle window.
+    IdleTimeout,
 }
 
 /// Streaming wrapper state. Bounded: no frame content is retained beyond the
@@ -911,6 +929,15 @@ struct EventStreamState {
     /// wait (a new timer per wait is registered with the time driver, then
     /// cancelled, for every chunk that has to be waited for).
     heartbeat: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// When the upstream was last heard from, as far as the wait for its next
+    /// frame knows: the start of that wait, across the pings sent meanwhile, or
+    /// the last bytes read since. `None` once a frame has arrived.
+    last_heard: Option<tokio::time::Instant>,
+    /// The upstream call behind the stream, which counts the raw bytes read:
+    /// some (keepalives, thinking blocks) give no frame to forward.
+    call: Option<Arc<Attempt>>,
+    /// [`Attempt::received`] when the stream was last polled.
+    received: u64,
     /// Token/cost accounting riding along the stream (M5). `None` in unit
     /// tests that only exercise the guards. Its `Drop` settles the books, so
     /// a client disconnect can never leak a budget reservation.
@@ -918,6 +945,91 @@ struct EventStreamState {
 }
 
 impl EventStreamState {
+    /// The next frame from the upstream. Bytes that arrive without making one
+    /// move `last_heard`.
+    async fn next_frame(
+        inner: &mut BoxStream<'static, Result<Bytes, ProviderError>>,
+        call: Option<&Attempt>,
+        received: &mut u64,
+        last_heard: &mut Option<tokio::time::Instant>,
+    ) -> Option<Result<Bytes, ProviderError>> {
+        std::future::poll_fn(|cx| {
+            let next = inner.poll_next_unpin(cx);
+            let read = call.map_or(0, Attempt::received);
+            if read != *received {
+                *received = read;
+                *last_heard = Some(tokio::time::Instant::now());
+            }
+            next
+        })
+        .await
+    }
+
+    /// Wait for what the client gets next: an upstream frame, a heartbeat, or
+    /// the end of the first-token or idle window.
+    async fn next_step(&mut self) -> Step {
+        // Each wait gets a full heartbeat interval, whatever the upstream sent
+        // that made no frame: the client saw nothing of it.
+        let mut ping_at = None;
+        loop {
+            // A frame that is already there is forwarded without touching a
+            // timer (the upstream always wins a tie, as in the waits below).
+            if let Some(item) = self.inner.next().now_or_never() {
+                return Step::Item(item);
+            }
+            // Re-arming the timer to a later deadline leaves it registered: no
+            // per-chunk registration with the time driver.
+            let now = tokio::time::Instant::now();
+            let ping = *ping_at.get_or_insert(now + self.guards.heartbeat_interval);
+            let step = if self.got_first_frame {
+                // The one timer serves both waits: it fires at the nearest.
+                let heard = *self.last_heard.get_or_insert(now);
+                self.heartbeat
+                    .as_mut()
+                    .reset(ping.min(heard + self.guards.idle_timeout));
+                let next = Self::next_frame(
+                    &mut self.inner,
+                    self.call.as_deref(),
+                    &mut self.received,
+                    &mut self.last_heard,
+                );
+                let item = tokio::select! {
+                    biased;
+                    item = next => Some(item),
+                    () = self.heartbeat.as_mut() => None,
+                };
+                let now = tokio::time::Instant::now();
+                match (item, self.last_heard) {
+                    (Some(item), _) => Step::Item(item),
+                    (None, Some(heard)) if heard + self.guards.idle_timeout <= now => {
+                        Step::IdleTimeout
+                    }
+                    (None, _) if ping <= now => Step::Ping,
+                    // The upstream was heard from since the timer was set.
+                    (None, _) => continue,
+                }
+            } else {
+                self.heartbeat.as_mut().reset(ping);
+                tokio::select! {
+                    biased;
+                    item = self.inner.next() => Step::Item(item),
+                    // On a tie, the harder deadline wins over a mere ping.
+                    () = tokio::time::sleep_until(self.first_frame_deadline) => {
+                        Step::FirstTokenTimeout
+                    }
+                    () = self.heartbeat.as_mut() => Step::Ping,
+                }
+            };
+            // The upstream paused in the middle of an event: a ping inserted
+            // there would be glued into it. Keep waiting instead.
+            if matches!(step, Step::Ping) && !self.on_event_boundary() {
+                ping_at = None;
+                continue;
+            }
+            return step;
+        }
+    }
+
     /// Record a forwarded frame, detecting `data: [DONE]` even when the marker
     /// is split across frame boundaries.
     fn scan_frame(&mut self, frame: &[u8]) {
@@ -927,6 +1039,13 @@ impl EventStreamState {
         if self.tail.push(frame) {
             self.saw_done = true;
         }
+    }
+
+    /// End the stream on `error`: settle it and return its last frame.
+    fn fail(&mut self, error: &GatewayError) -> Bytes {
+        self.ended = true;
+        self.settle_accounting(error.http_status());
+        self.terminal_error_frame(error)
     }
 
     /// The terminal SSE frame for `error`, closing any half-forwarded event
@@ -959,9 +1078,9 @@ impl EventStreamState {
 /// `data: [DONE]\n\n` (verbatim from the upstream for passthrough, or emitted
 /// by the translator on a genuine upstream terminal event - ADR 004), so the
 /// server does not re-frame and never fabricates the terminator. On top of
-/// verbatim forwarding this wrapper adds the three guards described in the
-/// module docs (LM-3011 first-token timeout, LM-3010 missing terminator,
-/// `: ping` heartbeat). A mid-stream provider error becomes a terminal SSE
+/// verbatim forwarding this wrapper adds the four guards described in the
+/// module docs (LM-3011 first-token timeout, LM-3005 idle timeout, LM-3010
+/// missing terminator, `: ping` heartbeat). A mid-stream provider error becomes a terminal SSE
 /// error frame carrying the standard JSON envelope. Both injected frames
 /// respect the event framing of the forwarded bytes: an error frame first
 /// closes an event the upstream left unfinished, and no ping is sent while
@@ -976,6 +1095,7 @@ fn to_event_stream(
     guard: DropGuard,
     guards: StreamGuards,
     first_frame_deadline: tokio::time::Instant,
+    call: Option<Arc<Attempt>>,
     accounting: Option<StreamAccounting>,
 ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
     let state = EventStreamState {
@@ -989,6 +1109,9 @@ fn to_event_stream(
         ended: false,
         tail: Tail::line_start(),
         heartbeat: Box::pin(tokio::time::sleep(guards.heartbeat_interval)),
+        last_heard: None,
+        received: call.as_deref().map_or(0, Attempt::received),
+        call,
         accounting,
     };
 
@@ -997,45 +1120,12 @@ fn to_event_stream(
             return None;
         }
 
-        let step = loop {
-            // A frame that is already there is forwarded without touching a
-            // timer (the upstream always wins a tie, as in the waits below).
-            if let Some(item) = s.inner.next().now_or_never() {
-                break Step::Item(item);
-            }
-            // Each wait gets a full heartbeat interval, as a fresh timer
-            // would give it. Re-arming to a later deadline leaves the timer
-            // registered: no per-chunk registration with the time driver.
-            let rearmed = tokio::time::Instant::now() + s.guards.heartbeat_interval;
-            s.heartbeat.as_mut().reset(rearmed);
-            let step = if s.got_first_frame {
-                tokio::select! {
-                    biased;
-                    item = s.inner.next() => Step::Item(item),
-                    () = s.heartbeat.as_mut() => Step::Ping,
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    item = s.inner.next() => Step::Item(item),
-                    // On a tie, the harder deadline wins over a mere ping.
-                    () = tokio::time::sleep_until(s.first_frame_deadline) => {
-                        Step::FirstTokenTimeout
-                    }
-                    () = s.heartbeat.as_mut() => Step::Ping,
-                }
-            };
-            // The upstream paused in the middle of an event: a ping inserted
-            // there would be glued into it. Keep waiting instead.
-            if matches!(step, Step::Ping) && !s.on_event_boundary() {
-                continue;
-            }
-            break step;
-        };
+        let step = s.next_step().await;
 
         let frame = match step {
             Step::Item(Some(Ok(frame))) => {
                 s.got_first_frame = true;
+                s.last_heard = None;
                 s.scan_frame(&frame);
                 if s.saw_done {
                     // Clean terminator observed: settle now. A client that
@@ -1047,10 +1137,8 @@ fn to_event_stream(
             }
             Step::Item(Some(Err(e))) => {
                 // Mid-stream provider error: terminal error frame, then done.
-                s.ended = true;
                 let error = GatewayError::from_provider(&s.provider, e);
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
             Step::Item(None) => {
                 s.ended = true;
@@ -1063,17 +1151,25 @@ fn to_event_stream(
                 let error = GatewayError::UpstreamStreamInterrupted {
                     provider: s.provider.clone(),
                 };
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
             Step::Ping => Bytes::from_static(b": ping\n\n"),
-            Step::FirstTokenTimeout => {
+            Step::IdleTimeout => {
                 s.ended = true;
+                if s.saw_done {
+                    // Complete already: the upstream only left it open.
+                    return None;
+                }
+                let error = GatewayError::UpstreamTimeout {
+                    provider: s.provider.clone(),
+                };
+                s.fail(&error)
+            }
+            Step::FirstTokenTimeout => {
                 let error = GatewayError::UpstreamFirstTokenTimeout {
                     provider: s.provider.clone(),
                 };
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
         };
         Some((Ok::<Bytes, Infallible>(frame), s))
@@ -1090,6 +1186,108 @@ mod tests {
         StreamGuards {
             first_token_timeout: Duration::from_millis(first_token_ms),
             heartbeat_interval: Duration::from_millis(heartbeat_ms),
+            idle_timeout: Duration::from_secs(300),
+        }
+    }
+
+    /// `first` then silence, under a 40 ms idle timeout and a 15 ms heartbeat.
+    async fn stalled_after(first: &'static [u8]) -> Vec<String> {
+        let stalled = stream::iter(vec![Ok(Bytes::from_static(first))])
+            .chain(stream::pending())
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 15)
+        };
+        collect(wrap(stalled, guards).take(20)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_stalls_ends_with_a_timeout_error() {
+        let out = stalled_after(b"data: {\"x\":1}\n\n").await;
+        assert_eq!(out.len(), 4, "a frame, two pings, the error: {out:?}");
+        assert_eq!(out[1..3], [": ping\n\n", ": ping\n\n"]);
+        assert!(out[3].contains("LM-3005"), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_in_the_middle_of_an_event_ends_too() {
+        let out = stalled_after(b"data: {\"x\"").await;
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].contains("LM-3005"), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_that_never_closes_after_done_ends_cleanly() {
+        let out = stalled_after(b"data: [DONE]\n\n").await;
+        assert!(!out.concat().contains("error"), "{out:?}");
+        assert!(out.len() < 20, "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_stream_is_never_idle_while_frames_arrive() {
+        let slow = stream::iter(0..5)
+            .then(|_| async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(Bytes::from_static(b"data: 1\n\n"))
+            })
+            .chain(stream::iter(vec![Ok(Bytes::from_static(
+                b"data: [DONE]\n\n",
+            ))]))
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 60_000)
+        };
+        let out = collect(wrap(slow, guards)).await;
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert!(!out.concat().contains("error"), "{out:?}");
+    }
+
+    /// One frame, then `hidden` upstream chunks 30 ms apart that give no
+    /// frame, then silence, under a 40 ms idle timeout and a 25 ms heartbeat.
+    async fn hidden_after_a_frame(hidden: usize) -> (Vec<String>, Duration) {
+        let call = Arc::new(Attempt::default());
+        let upstream = Arc::clone(&call);
+        let stream = stream::iter(0..=hidden)
+            .chain(stream::pending())
+            .filter_map(move |i| {
+                let upstream = Arc::clone(&upstream);
+                async move {
+                    if i > 0 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    upstream.note_received(1);
+                    (i == 0).then(|| Ok(Bytes::from_static(b"data: 1\n\n")))
+                }
+            })
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 25)
+        };
+        let start = tokio::time::Instant::now();
+        let stream = to_event_stream(
+            stream,
+            "p".to_owned(),
+            drop_guard(),
+            guards,
+            start + guards.first_token_timeout,
+            Some(call),
+            None,
+        );
+        (collect(stream.take(50)).await, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_bytes_that_make_no_frame_postpone_the_idle_timeout_only() {
+        for (hidden, ends_ms) in [(0, 40), (4, 4 * 30 + 40)] {
+            let (out, elapsed) = hidden_after_a_frame(hidden).await;
+            assert!(out.last().is_some_and(|f| f.contains("LM-3005")), "{out:?}");
+            assert_eq!(elapsed.as_millis(), ends_ms, "{out:?}");
+            // A ping every 25 ms: the client sees none of those bytes.
+            let pings = out.iter().filter(|f| *f == ": ping\n\n").count();
+            assert_eq!(pings as u128, ends_ms / 25, "{out:?}");
         }
     }
 
@@ -1140,11 +1338,20 @@ mod tests {
         serde_json::from_value(body).unwrap()
     }
 
+    /// The largest output any attempt of `d` reserves.
+    fn reserved_by(d: &lumen_router::virtual_models::Decision, req: &ChatRequest) -> u64 {
+        d.attempts
+            .iter()
+            .map(|a| reserved_output_tokens(a, req))
+            .max()
+            .unwrap_or(0)
+    }
+
     #[test]
     fn reservation_follows_the_overrides_of_every_attempt() {
         use serde_json::json;
         let r = |d: &lumen_router::virtual_models::Decision, n: Option<u32>| {
-            reserved_output_tokens(d, &chat_req(n, None))
+            reserved_by(d, &chat_req(n, None))
         };
         // No override: the client value, or the default.
         let plain = decision_with(&[None]);
@@ -1169,20 +1376,11 @@ mod tests {
         // An override that sets only `max_completion_tokens`.
         let completion =
             decision_with(&[Some(json!({ "set": { "max_completion_tokens": 9000 } }))]);
-        assert_eq!(
-            reserved_output_tokens(&completion, &chat_req(None, None)),
-            9000
-        );
-        assert_eq!(
-            reserved_output_tokens(&completion, &chat_req(Some(100), None)),
-            9000
-        );
+        assert_eq!(reserved_by(&completion, &chat_req(None, None)), 9000);
+        assert_eq!(reserved_by(&completion, &chat_req(Some(100), None)), 9000);
         // A client `max_completion_tokens` with no override.
         let plain = decision_with(&[None]);
-        assert_eq!(
-            reserved_output_tokens(&plain, &chat_req(None, Some(4000))),
-            4000
-        );
+        assert_eq!(reserved_by(&plain, &chat_req(None, Some(4000))), 4000);
     }
 
     #[test]
@@ -1192,21 +1390,12 @@ mod tests {
         // other: the upstream request carries the client value, and so does
         // the reservation.
         let default = decision_with(&[Some(json!({ "default": { "max_tokens": 4096 } }))]);
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(None, Some(100))),
-            100
-        );
+        assert_eq!(reserved_by(&default, &chat_req(None, Some(100))), 100);
         let default = decision_with(&[Some(
             json!({ "default": { "max_completion_tokens": 4096 } }),
         )]);
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(Some(100), None)),
-            100
-        );
-        assert_eq!(
-            reserved_output_tokens(&default, &chat_req(None, None)),
-            4096
-        );
+        assert_eq!(reserved_by(&default, &chat_req(Some(100), None)), 100);
+        assert_eq!(reserved_by(&default, &chat_req(None, None)), 4096);
         // What the reservation resolves is what the attempt sends.
         let d = decision_with(&[Some(json!({ "default": { "max_tokens": 4096 } }))]);
         let mut sent = chat_req(None, Some(100));
@@ -1218,10 +1407,7 @@ mod tests {
             "drop": ["max_completion_tokens"],
             "default": { "max_tokens": 700 }
         }))]);
-        assert_eq!(
-            reserved_output_tokens(&dropped, &chat_req(Some(100), Some(5000))),
-            100
-        );
+        assert_eq!(reserved_by(&dropped, &chat_req(Some(100), Some(5000))), 100);
     }
 
     /// Wrap a stream with guards, deadline = now + first_token_timeout.
@@ -1230,7 +1416,15 @@ mod tests {
         g: StreamGuards,
     ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
         let deadline = tokio::time::Instant::now() + g.first_token_timeout;
-        to_event_stream(stream, "p".to_owned(), drop_guard(), g, deadline, None)
+        to_event_stream(
+            stream,
+            "p".to_owned(),
+            drop_guard(),
+            g,
+            deadline,
+            None,
+            None,
+        )
     }
 
     fn frames(

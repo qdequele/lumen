@@ -46,7 +46,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::{BoxStream, StreamExt};
+use futures::stream::BoxStream;
 use lumen_core::{
     ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse, ImageUrl,
     MessageContent, ProviderError, Usage,
@@ -332,6 +332,7 @@ impl BedrockProvider {
         let builder = self.signed_request(path, body_bytes)?;
         let provider = &self.provider_name;
         let call = async {
+            lumen_core::attempt::mark_sent();
             let response = builder
                 .send()
                 .await
@@ -364,6 +365,7 @@ impl BedrockProvider {
         let builder = self.signed_request(path, body_bytes)?;
         let provider = self.provider_name.clone();
         let call = async {
+            lumen_core::attempt::mark_sent();
             let response = builder
                 .send()
                 .await
@@ -379,11 +381,10 @@ impl BedrockProvider {
             }
         };
         let response = with_cancel(cancel, call).await?;
-        let provider = self.provider_name.clone();
-        Ok(response
-            .bytes_stream()
-            .map(move |item| item.map_err(|e| map_transport(&provider, &e)))
-            .boxed())
+        Ok(crate::http::body_stream(
+            response,
+            self.provider_name.clone(),
+        ))
     }
 
     /// Open the upstream stream and translate its event-stream frames.

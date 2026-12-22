@@ -162,6 +162,14 @@ pub trait RerankProvider: Send + Sync {
         req: RerankRequest,
         cancel: CancellationToken,
     ) -> Result<RerankResponse, ProviderError>;
+
+    /// The input tokens the upstream is expected to bill for `req` when they
+    /// are more than the query and the documents (a rerank turned into
+    /// questions repeats its template). `None`: the text of the request.
+    fn expected_tokens(&self, req: &RerankRequest) -> Option<u64> {
+        let _ = req;
+        None
+    }
 }
 
 /// A provider that answers typed decision questions (ADR 017).
@@ -223,6 +231,14 @@ pub trait ImageProvider: Send + Sync {
     /// this provider sends counts: the price of an image can depend on it, and
     /// a field that is not sent must neither be charged nor refused.
     fn requested_sizes(&self, extra: &serde_json::Map<String, serde_json::Value>) -> Vec<String>;
+
+    /// Whether the upstream is known to stop at the client's
+    /// `max_output_tokens`. Admission then reserves that value; otherwise a
+    /// value below the default allowance is not relied on. `false` unless the
+    /// vendor documents the field.
+    fn honours_max_output_tokens(&self) -> bool {
+        false
+    }
 
     /// The configured provider name, for errors.
     fn image_provider_name(&self) -> &str;

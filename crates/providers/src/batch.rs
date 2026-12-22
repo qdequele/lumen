@@ -21,9 +21,10 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::stream::{self, StreamExt, TryStreamExt};
-use lumen_core::ProviderError;
+use lumen_core::attempt::{self, Spent};
 use lumen_core::{
-    EmbedData, EmbedInput, EmbedRequest, EmbedResponse, EmbedUsage, EmbeddingProvider,
+    tokens, EmbedData, EmbedInput, EmbedRequest, EmbedResponse, EmbedUsage, EmbeddingProvider,
+    ProviderError,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -35,8 +36,9 @@ pub const DEFAULT_CONCURRENCY: usize = 4;
 ///
 /// The classification and the backoff maths are the ones the request-level
 /// retry uses (`crates/router/src/retry.rs`): only
-/// [`ProviderError::is_retryable`] errors are retried (429, 5xx, timeouts,
-/// unreachable; never a client fault), the delay is exponential with equal
+/// [`ProviderError::is_retryable`] errors are retried (429, 5xx, connect
+/// timeouts, unreachable; never a client fault, nor a read timeout, whose
+/// call may still be running upstream, ADR 030), the delay is exponential with equal
 /// jitter, and an upstream `Retry-After` is a floor.
 ///
 /// Three bounds keep a retry from amplifying a failing upstream:
@@ -251,27 +253,53 @@ async fn embed_sub_batch(
     let mut failed = 0u32;
     loop {
         pause.wait(cancel).await?;
-        let attempt = if failed + 1 >= max_attempts {
+        let attempt_req = if failed + 1 >= max_attempts {
             sub.take()
         } else {
             sub.clone()
         };
-        let Some(attempt) = attempt else {
+        let Some(attempt_req) = attempt_req else {
             // Unreachable: the request is taken only by the last attempt,
             // which always returns. Kept total instead of panicking.
             return Err(ProviderError::Translation(
                 "embedding sub-batch retry lost its request".to_owned(),
             ));
         };
-        let error = match provider.embed(attempt, cancel.clone()).await {
+        // Reported on its own, so a request that fails on another sub-batch
+        // still settles this one (ADR 030).
+        let call = attempt::sub_call(Spent {
+            tokens_in: tokens::estimate_embed_input(&attempt_req),
+            ..Spent::default()
+        });
+        let error = match provider.embed(attempt_req, cancel.clone()).await {
             Ok(resp) => {
-                check_embedding_count(resp.data.len(), expected)?;
+                let reported = u64::from(resp.usage.prompt_tokens);
+                if let Err(error) = check_embedding_count(resp.data.len(), expected) {
+                    // Answered, so no longer in flight: it settles what it
+                    // reported, or nothing.
+                    if reported > 0 {
+                        call.completed(Some((reported, 0)));
+                    } else {
+                        call.failed(&error);
+                    }
+                    return Err(error);
+                }
+                call.completed(Some((reported, 0)));
                 return Ok(resp);
             }
-            Err(error) => error,
+            Err(error) => {
+                call.failed(&error);
+                error
+            }
         };
         failed += 1;
-        if !error.is_retryable() || failed >= max_attempts || cancel.is_cancelled() {
+        // A sub-batch that timed out may still be running, and billed: it is not
+        // sent again.
+        if error.is_outcome_unknown()
+            || !error.is_retryable()
+            || failed >= max_attempts
+            || cancel.is_cancelled()
+        {
             return Err(error);
         }
         let delay = backoff_delay(failed - 1, &pause.policy, error.retry_after(), jitter01());
@@ -321,7 +349,9 @@ pub async fn embed_batched_with(
     if req.input.len() <= max_batch {
         let expected = req.input.len();
         let resp = provider.embed(req, cancel.clone()).await?;
-        check_embedding_count(resp.data.len(), expected)?;
+        check_embedding_count(resp.data.len(), expected).inspect_err(|_| {
+            attempt::note_refused_usage(u64::from(resp.usage.prompt_tokens), 0);
+        })?;
         return Ok(resp);
     }
 
@@ -689,6 +719,34 @@ mod tests {
 
         fn max_batch_size(&self) -> usize {
             1
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_missing_vectors_settles_what_it_reported() {
+        use lumen_core::attempt::{Attempt, Unfinished};
+        use std::sync::Arc;
+
+        // One call for two inputs, then two calls of two inputs each.
+        for (inputs, reported, owed) in
+            [(2, 7, Some(7)), (2, 0, None), (4, 7, Some(7)), (4, 0, None)]
+        {
+            let provider = MockProvider::new(2, true, vec![reported; 2]);
+            let attempt = Arc::new(Attempt::default());
+            let cancel = CancellationToken::new();
+            let error = attempt::scope(
+                Arc::clone(&attempt),
+                embed_batched(&provider, batch_of(inputs), &cancel, 1),
+            )
+            .await
+            .expect_err("a vector is missing");
+            let owed = owed.map_or(Unfinished::Nothing, |tokens_in| {
+                Unfinished::Calls(Spent {
+                    tokens_in,
+                    ..Spent::default()
+                })
+            });
+            assert_eq!(attempt.unfinished(Some(&error)), owed, "{inputs} inputs");
         }
     }
 
@@ -1075,5 +1133,56 @@ mod tests {
         assert_eq!(resp.data.len(), 3);
         assert_eq!(resp.usage.prompt_tokens, 6);
         assert_eq!(resp.usage.total_tokens, 6);
+    }
+
+    /// ADR 030: when one sub-batch fails for good, the ones that completed
+    /// are reported with their real usage, the refused one with nothing.
+    #[tokio::test]
+    async fn a_partly_failed_request_reports_the_sub_batches_that_completed() {
+        use lumen_core::attempt::{scope, Attempt, Unfinished};
+        let provider = FlakyProvider::new(vec![("2", vec![upstream(400, false)])]);
+        let attempt = std::sync::Arc::new(Attempt::default());
+        let cancel = CancellationToken::new();
+        let error = scope(
+            std::sync::Arc::clone(&attempt),
+            embed_batched_with(&provider, batch_of(6), &cancel, 1, fast_retry()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            attempt.unfinished(Some(&error)),
+            Unfinished::Calls(Spent {
+                tokens_in: 2,
+                ..Spent::default()
+            })
+        );
+    }
+
+    /// ADR 030: a sub-batch that timed out may still be running upstream, so
+    /// it is not sent again, and it stays part of what the request owes.
+    #[tokio::test]
+    async fn a_timed_out_sub_batch_is_not_sent_again() {
+        use lumen_core::attempt::{scope, Attempt, Unfinished};
+        let timeout = ProviderError::Timeout {
+            provider: "p".to_owned(),
+        };
+        let provider = FlakyProvider::new(vec![("1", vec![timeout])]);
+        let attempt = std::sync::Arc::new(Attempt::default());
+        let cancel = CancellationToken::new();
+        let error = scope(
+            std::sync::Arc::clone(&attempt),
+            embed_batched_with(&provider, batch_of(4), &cancel, 1, fast_retry()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(provider.calls_for("1"), 1);
+        assert_eq!(
+            attempt.unfinished(Some(&error)),
+            Unfinished::Calls(Spent {
+                tokens_in: 2,
+                estimated: true,
+                ..Spent::default()
+            })
+        );
     }
 }

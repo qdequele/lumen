@@ -274,8 +274,42 @@ fn media_type_of_extension(filename: &str) -> Option<&'static str> {
     })
 }
 
-/// The exact duration of a PCM WAV file from its `fmt ` and `data` chunks,
-/// or `None` when the bytes are not a WAV file the gateway can read.
+/// The bytes per second of the samples a WAV `fmt ` chunk (from its format
+/// tag on) describes, or `None` for a compressed codec or values no recording
+/// has: the file is then timed by its size. Computed from the sample rate,
+/// channels and bits a decoder reads; the chunk's own `byte_rate` repeats them
+/// and nothing checks it.
+fn wav_sample_bytes_per_second(fmt: &[u8]) -> Option<u32> {
+    /// Uncompressed: PCM, IEEE float, A-law, mu-law.
+    const SAMPLES: [u16; 4] = [1, 3, 6, 7];
+    /// `WAVE_FORMAT_EXTENSIBLE`: the real tag starts the sub-format GUID.
+    const EXTENSIBLE: u16 = 0xFFFE;
+    const MAX_SAMPLE_RATE: u32 = 768_000;
+    const MAX_CHANNELS: u16 = 64;
+    const MAX_BITS: u16 = 64;
+
+    let u16_at = |at: usize| -> Option<u16> {
+        let b = fmt.get(at..at + 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]))
+    };
+    let tag = match u16_at(0)? {
+        EXTENSIBLE => u16_at(24)?,
+        tag => tag,
+    };
+    let channels = u16_at(2)?;
+    let rate = fmt
+        .get(4..8)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))?;
+    let bits = u16_at(14)?;
+    let readable = SAMPLES.contains(&tag)
+        && (1..=MAX_CHANNELS).contains(&channels)
+        && (1..=MAX_SAMPLE_RATE).contains(&rate)
+        && (8..=MAX_BITS).contains(&bits);
+    readable.then(|| rate * u32::from(channels) * u32::from(bits.div_ceil(8)))
+}
+
+/// The duration of an uncompressed WAV file from its `fmt ` and `data`
+/// chunks, or `None` when the bytes are not one the gateway can time.
 fn wav_duration(bytes: &[u8]) -> Option<f64> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return None;
@@ -290,7 +324,7 @@ fn wav_duration(bytes: &[u8]) -> Option<f64> {
         let id = &bytes[at..at + 4];
         let size = usize::try_from(u32_at(at + 4)?).ok()?;
         if id == b"fmt " {
-            byte_rate = u32_at(at + 16).filter(|r| *r > 0);
+            byte_rate = bytes.get(at + 8..).and_then(wav_sample_bytes_per_second);
         } else if id == b"data" {
             // A streamed WAV may leave the data size at 0 or u32::MAX: count
             // what is actually there.
@@ -399,6 +433,41 @@ mod tests {
         let f = file(bytes, "x.bin");
         assert!((f.estimated_seconds() - 3.0).abs() < 1e-9);
         assert_eq!(f.media_type(), "audio/wav");
+    }
+
+    /// `wav(48_000)` (3 s) with one field of its header replaced.
+    fn wav_with(at: usize, value: &[u8]) -> AudioFile {
+        let mut bytes = wav(48_000);
+        bytes[at..at + value.len()].copy_from_slice(value);
+        file(Box::leak(bytes.into_boxed_slice()), "a.wav")
+    }
+
+    #[test]
+    fn a_wav_duration_follows_its_samples_not_its_declared_byte_rate() {
+        for rate in [0u32, 1, u32::MAX] {
+            let f = wav_with(28, &rate.to_le_bytes());
+            assert!((f.estimated_seconds() - 3.0).abs() < 1e-9, "{rate}");
+        }
+        // Mu-law (7), 8 bits a sample: 96 000 bytes at 16 kHz.
+        let mut bytes = wav(48_000);
+        bytes[20..22].copy_from_slice(&7u16.to_le_bytes());
+        bytes[34..36].copy_from_slice(&8u16.to_le_bytes());
+        let f = file(Box::leak(bytes.into_boxed_slice()), "a.wav");
+        assert!((f.estimated_seconds() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_wav_the_gateway_cannot_time_is_estimated_from_its_size() {
+        let by_size = f64::from(44 + 96_000) / ESTIMATED_BYTES_PER_SECOND;
+        for f in [
+            wav_with(20, &0x55u16.to_le_bytes()),  // MP3 in a WAV
+            wav_with(24, &u32::MAX.to_le_bytes()), // no such sample rate
+            wav_with(24, &0u32.to_le_bytes()),
+            wav_with(22, &u16::MAX.to_le_bytes()), // channels
+            wav_with(34, &0u16.to_le_bytes()),     // bits per sample
+        ] {
+            assert!((f.estimated_seconds() - by_size).abs() < 1e-6);
+        }
     }
 
     #[test]
