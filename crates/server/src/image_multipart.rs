@@ -107,20 +107,16 @@ pub async fn edit_request(
                         .into());
                     }
                 }
-                fields.insert(name, text_value(&text));
+                let value = if STRING_FIELDS.contains(&name.as_str()) {
+                    Value::String(text)
+                } else {
+                    text_value(&text)
+                };
+                fields.insert(name, value);
             }
         }
     }
 
-    // The well-known fields are strings in the form; `n` and `stream` are
-    // parsed above as JSON scalars, so the usual deserializer types them.
-    for owned in ["model", "prompt", "response_format", "output_format"] {
-        if let Some(v) = fields.get_mut(owned) {
-            if !v.is_string() {
-                *v = Value::String(v.to_string());
-            }
-        }
-    }
     let mut req: ImageEditRequest = serde_json::from_value(Value::Object(fields))
         .map_err(|e| GatewayError::InvalidRequest(format!("invalid multipart edit: {e}")))?;
     req.images.extend(images);
@@ -130,7 +126,23 @@ pub async fn edit_request(
     Ok(req)
 }
 
-/// A text part as a JSON value: a number, boolean, array or object when it
+/// The fields of the API that are strings: the part's text is their value,
+/// whatever it looks like.
+const STRING_FIELDS: [&str; 11] = [
+    "model",
+    "prompt",
+    "response_format",
+    "output_format",
+    "user",
+    "size",
+    "quality",
+    "background",
+    "moderation",
+    "input_fidelity",
+    "style",
+];
+
+/// Any other text part as a JSON value: a number, boolean, array or object when it
 /// parses as one, else the string itself.
 fn text_value(text: &str) -> Value {
     match serde_json::from_str::<Value>(text) {
