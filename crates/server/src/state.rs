@@ -3,6 +3,7 @@
 use crate::auth::AuthRuntime;
 use crate::config_source::ConfigContext;
 use crate::health::ProviderHealth;
+use crate::image_rescale::ImageRescale;
 use crate::pricing::CostTable;
 use crate::resilience::ResilienceRuntime;
 use crate::tokenizer::TokenCounter;
@@ -10,7 +11,9 @@ use arc_swap::ArcSwap;
 use lumen_auth::usage::UsageLogger;
 use lumen_providers::image_fetch::ImageFetchPolicy;
 use lumen_providers::Registry;
-use lumen_telemetry::{DecisionMetrics, LatencyMetrics, Metrics, TokenMetrics};
+use lumen_telemetry::{
+    DecisionMetrics, ImageRescaleMetrics, LatencyMetrics, Metrics, TokenMetrics,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +62,8 @@ pub struct AppState {
     pub latency: LatencyMetrics,
     /// Decisions counters (ADR 017) - always on.
     pub decision_metrics: DecisionMetrics,
+    /// Image rescaling counters (ADR 031) - always on.
+    pub image_rescale_metrics: ImageRescaleMetrics,
     /// Virtual-key auth runtime; `None` = auth disabled (open gateway).
     pub auth: Option<Arc<AuthRuntime>>,
     /// Usage-log channel; `None` = no usage database.
@@ -83,6 +88,9 @@ pub struct AppState {
     /// reload; take a per-request snapshot via
     /// [`image_fetch`](AppState::image_fetch).
     pub image_fetch: Arc<ArcSwap<ImageFetchPolicy>>,
+    /// Image rescaling (ADR 031): the switch, the bounds and every model's
+    /// limit. Default: disabled. Hot-swapped by config reload.
+    pub image_rescale: Arc<ArcSwap<ImageRescale>>,
     /// Hot-reload trigger; `Some` when the config reloader is armed. The admin
     /// API pings it after storing a provider key so the rotation is applied
     /// without a restart (the reloader re-reads the key from the DB). `None` =
@@ -146,6 +154,8 @@ impl AppState {
         // A second state on the same registry keeps counting, unexported.
         let decision_metrics =
             DecisionMetrics::register(&metrics).unwrap_or_else(|_| DecisionMetrics::detached());
+        let image_rescale_metrics = ImageRescaleMetrics::register(&metrics)
+            .unwrap_or_else(|_| ImageRescaleMetrics::detached());
         Self {
             metrics,
             registry,
@@ -153,6 +163,7 @@ impl AppState {
             tokens,
             latency,
             decision_metrics,
+            image_rescale_metrics,
             auth: None,
             usage: None,
             pricing: Arc::new(ArcSwap::from_pointee(CostTable::default())),
@@ -164,6 +175,7 @@ impl AppState {
             max_embedding_inputs: crate::config::DEFAULT_MAX_EMBEDDING_INPUTS,
             ocr_remote_document_pages: crate::config::DEFAULT_OCR_REMOTE_DOCUMENT_PAGES,
             image_fetch: Arc::new(ArcSwap::from_pointee(ImageFetchPolicy::default())),
+            image_rescale: Arc::new(ArcSwap::from_pointee(ImageRescale::default())),
             reload_trigger: None,
             config: None,
             config_apply_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -221,6 +233,14 @@ impl AppState {
     #[must_use]
     pub fn with_image_fetch_cell(mut self, cell: Arc<ArcSwap<ImageFetchPolicy>>) -> Self {
         self.image_fetch = cell;
+        self
+    }
+
+    /// Share an existing image-rescaling cell (builder style), so the config
+    /// reloader swaps the very settings this state serves requests with.
+    #[must_use]
+    pub fn with_image_rescale_cell(mut self, cell: Arc<ArcSwap<ImageRescale>>) -> Self {
+        self.image_rescale = cell;
         self
     }
 

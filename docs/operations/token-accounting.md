@@ -96,16 +96,17 @@ rows. Calls on a team's own key always cost $0. See
 **Images.** Upstream-reported usage already folds in image cost (OpenAI,
 Anthropic and Gemini all report image tokens as part of `prompt_tokens`),
 so a vision request with upstream usage is exactly as accurate as a
-text-only one. When the upstream reports nothing, the two capabilities
-diverge:
+text-only one. When the upstream reports nothing, it is estimated:
 
 - **Chat** counts each image content part with a flat per-image estimate
   (85 tokens at `"detail": "low"`, 765 tokens otherwise) instead of
-  counting it as zero. See [Vision (image input)](../chat/vision.md).
-- **Embeddings** still estimates image parts as zero tokens when the
-  upstream reports no usage; this undercounts image-heavy requests on a
-  no-usage upstream, and a per-image heuristic for embeddings is a backlog
-  item. Media volume itself (count and decoded bytes) is tracked
+  counting it as zero. When [image rescaling](../images/rescaling.md)
+  applies, the estimate follows the dimensions of the image sent: it is
+  fitted into 2048x2048, then to 768 px on its short side, never enlarged, and
+  counts 85 tokens plus 170 per 512 px tile. A 2048x2048 image is thus 765
+  tokens. `"detail": "low"` stays at 85. See [Vision (image input)](../chat/vision.md).
+- **Embeddings** count each image the same way (85 tokens at `"detail": "low"`,
+  otherwise 765, or its dimensions with rescaling). Media volume itself (count and decoded bytes) is tracked
   separately via `lumen_media_total` / `lumen_media_bytes_total` and the
   `usage_log` `media_count`/`media_bytes` columns, not through the token
   counters. See [Multimodal embeddings](../embeddings/multimodal.md).

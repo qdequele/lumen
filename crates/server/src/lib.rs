@@ -28,6 +28,7 @@ pub mod error;
 pub mod facts;
 pub mod health;
 pub mod image_multipart;
+pub mod image_rescale;
 pub mod images;
 pub mod json_shape;
 pub mod lab_alerts;

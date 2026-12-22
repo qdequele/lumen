@@ -43,6 +43,7 @@ the admin API without a restart.
 | `[telemetry]` (the label allowlist becomes the Prometheus label set, fixed at startup) | `[resilience]` |
 | `auth.enabled`, `auth.db_path` | `[tokenizer]` |
 | `auth.usage_channel_capacity`, `auth.usage_batch_max`, `auth.usage_flush_ms` (the usage-log channel is sized at startup) | `[image_fetch]` |
+| | `[image_rescale]` |
 | `[usage_events]` (billing usage events, ADR 015; the outbox sender is wired at startup) | `[webhooks]` |
 | `config_source` itself | `auth.flush_interval_ms`, `auth.retention_days` |
 
@@ -115,7 +116,7 @@ identically in both modes, and every mutating one requires `If-Match`.
 | `PUT` | `/admin/config/virtual_models/{id}` | Create or replace that virtual model. The path `{id}` must equal the body's own `id` field. |
 | `DELETE` | `/admin/config/virtual_models/{id}` | Remove the virtual model (refused while another virtual model targets it). |
 | `GET` | `/admin/config/virtual_models/{id}/plan` | The fully resolved routing tree, read-only. See [Virtual models](../virtual-models.md#9-admin-api). |
-| `GET` | `/admin/config/{section}` | One of `resilience`, `tokenizer`, `image_fetch`, `webhooks`, `auth` (the dynamic sections; `telemetry` is boot-layer and has no granular route). Response: `{"<section>": <value>, "hash": "<current hash>"}`. |
+| `GET` | `/admin/config/{section}` | One of `resilience`, `tokenizer`, `image_fetch`, `image_rescale`, `webhooks`, `auth` (the dynamic sections; `telemetry` is boot-layer and has no granular route). Response: `{"<section>": <value>, "hash": "<current hash>"}`. |
 | `PUT` | `/admin/config/{section}` | Replace that section. `auth` is special - see [The `auth` section](#the-auth-section-two-knobs-only) below. `webhooks` also accepts `null`, which removes the `[webhooks]` block. |
 
 Two admin surfaces are deliberately **untouched** by any of this:
@@ -261,7 +262,7 @@ requires a restart, since `config_source` is itself boot-layer.
    step 4 below before it is a valid db-mode candidate.
 2. Edit the boot TOML: set `config_source = "db"`, and strip every
    dynamic-layer key (`[[providers]]`, `[[virtual_models]]`, `[resilience]`, `[tokenizer]`,
-   `[image_fetch]`, `[webhooks]`, and `auth.flush_interval_ms` /
+   `[image_fetch]`, `[image_rescale]`, `[webhooks]`, and `auth.flush_interval_ms` /
    `auth.retention_days`) - the boot file must contain only boot-layer keys
    once db mode is selected. Confirm `auth.enabled = true`.
 3. Restart. The process boots with an empty stored document (first boot in

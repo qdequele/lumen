@@ -278,6 +278,36 @@ impl OcrDocument {
         Self::from_value(Value::Object(map))
     }
 
+    /// The same document with its URL replaced by `url` (a rescaled image,
+    /// ADR 031), every other field kept. The replaced URL is not copied. A
+    /// document that is not valid is returned as it is.
+    #[must_use]
+    pub fn with_url(&self, url: String) -> Self {
+        let (Some(source), Value::Object(map)) = (self.source(), self.raw.as_ref()) else {
+            return self.clone();
+        };
+        let field = source.kind.as_str();
+        let mut copy: Map<String, Value> = map
+            .iter()
+            .filter(|(k, _)| *k != field)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let value = match map.get(field) {
+            Some(Value::Object(inner)) => {
+                let mut inner: Map<String, Value> = inner
+                    .iter()
+                    .filter(|(k, _)| *k != "url")
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                inner.insert("url".to_owned(), Value::String(url));
+                Value::Object(inner)
+            }
+            _ => Value::String(url),
+        };
+        copy.insert(field.to_owned(), value);
+        Self::from_value(Value::Object(copy))
+    }
+
     /// The document as the client sent it.
     #[must_use]
     pub fn as_value(&self) -> &Value {

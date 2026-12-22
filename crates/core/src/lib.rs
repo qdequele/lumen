@@ -64,7 +64,7 @@ pub use image::{
     ImageUsage,
 };
 pub use json_shape::{EmbeddedJson, JsonShape};
-pub use media::{measure_media, MediaTypeUsage, MediaUsage};
+pub use media::{measure_media, measure_media_urls, MediaTypeUsage, MediaUsage};
 pub use ocr::{
     DocumentKind, DocumentSource, InlineDocument, OcrDocument, OcrInputSupport, OcrPage, OcrPrompt,
     OcrRequest, OcrResponse, OcrUsage, OcrUsageInfo, PageSelection,

@@ -218,6 +218,7 @@ pub struct DecisionRequest {
     body: Arc<DecisionBody>,
 }
 
+#[derive(Clone)]
 struct DecisionBody {
     input: Input,
     questions: Vec<Question>,
@@ -252,14 +253,22 @@ impl DecisionRequest {
         self.map_body(|b| b.extra = extra)
     }
 
+    /// The image that is part `index` of the input, to be replaced before the
+    /// request is sent (a rescaled image, ADR 031). A body shared with
+    /// another request is copied first, once.
+    pub fn image_mut(&mut self, index: usize) -> Option<&mut Image> {
+        match &mut Arc::make_mut(&mut self.body).input {
+            Input::Messages(parts) => match parts.get_mut(index) {
+                Some(Part::Image(image)) => Some(image),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn map_body(self, f: impl FnOnce(&mut DecisionBody)) -> Self {
         let model = self.model;
-        let mut body = Arc::try_unwrap(self.body).unwrap_or_else(|shared| DecisionBody {
-            input: shared.input.clone(),
-            questions: shared.questions.clone(),
-            safety_identifier: shared.safety_identifier.clone(),
-            extra: shared.extra.clone(),
-        });
+        let mut body = Arc::unwrap_or_clone(self.body);
         f(&mut body);
         Self {
             model,

@@ -8,6 +8,16 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Added
 
+- **Image rescaling** (ADR 031), off by default. With
+  `[image_rescale] enabled = true`, inline JPEG, PNG and WebP images larger
+  than a model's new `image_max_side` (longest side in pixels) are shrunk
+  before they are sent, on chat, embeddings, decisions and image edits. A
+  request chooses with the header `x-lumen-image-max-side: <pixels>` or
+  `off`, which is also how OCR uses it. An image that cannot be rescaled is
+  sent as received. Estimates, budgets and quotas then follow the size of the
+  image sent. New metrics `lumen_image_rescale_total{outcome}` and
+  `lumen_image_rescale_bytes_total{direction}`. See
+  [Image rescaling](docs/images/rescaling.md).
 - `cost_per_1m_decision_output` on a model: USD per million output tokens of
   `/v1/decisions` calls, for a vendor that bills them.
 - `cost_per_1m_image_input` on a model: USD per million image tokens in an
@@ -22,6 +32,8 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ### Changed
 
+- Release builds unwind on panic so that a fault in an image decoder stays
+  within its image. Any other panic still stops the process as before.
 - **Request limits.** Each is refused with `400 LM-1001` before any upstream
   call:
   - on every route, a JSON body of more than 100,000 objects and arrays or

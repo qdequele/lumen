@@ -1241,3 +1241,21 @@ timeout_ms = 5000             # per-fetch timeout
 allowed_schemes = ["https"]   # add "http" to allow plaintext
 allowed_hosts = []            # e.g. ["cdn.example.com", ".mycompany.com"]; empty = any public host
 allowed_url_prefixes = []     # e.g. ["https://cdn.example.com/images/"]; empty = no prefix restriction
+
+# ---------------------------------------------------------------------------
+# Image rescaling (ADR 031) - OFF by default.
+#
+# When enabled, inline images larger than the `image_max_side` of a model
+# (longest side in pixels, on a [[providers.models]] entry) are shrunk to it
+# before they are sent. A request overrides it with the header
+# `x-lumen-image-max-side: <pixels>` or `off`. Models without `image_max_side`
+# get their images as received. What it saves depends on the provider: see
+# docs/images/rescaling.md.
+#
+# An image over a limit below is sent as received.
+# ---------------------------------------------------------------------------
+[image_rescale]
+enabled = false
+max_pixels = 50000000         # one image
+max_total_pixels = 200000000  # all the images decoded for one request
+max_memory_bytes = 268435456  # 256 MiB for all images being decoded at once

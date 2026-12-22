@@ -55,11 +55,17 @@ rejected pre-flight with `LM-2008` (400) instead of surfacing as a confusing
 upstream failure. Details, including the `gs://` / Developer API caveat, are
 in [Providers - Vision](../providers.md#vision-image-input).
 
+## Large images
+
+The gateway can shrink inline images before it sends them, per model
+(`image_max_side`) or per request (`x-lumen-image-max-side`). It is off by
+default. See [Image rescaling](../images/rescaling.md).
+
 ## Token accounting
 
 Upstream-reported `usage` is authoritative and already folds in image
 tokens. When an upstream reports no usage at all, the local estimation
 fallback counts each image content part with a flat per-image heuristic (85
-tokens at `"detail": "low"`, 765 tokens otherwise) rather than counting it as
-zero, and the response is still flagged `"estimated": true`. See
+tokens at `"detail": "low"`, 765 tokens otherwise, or by its dimensions when
+[rescaling](../images/rescaling.md) applies) rather than counting it as zero, and the response is still flagged `"estimated": true`. See
 [Token accounting](../operations/token-accounting.md).

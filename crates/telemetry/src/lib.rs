@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod decisions;
+pub mod image_rescale;
 pub mod latency;
 pub mod logging;
 pub mod metrics;
@@ -18,8 +19,9 @@ pub mod usage_events;
 pub mod webhooks;
 
 pub use decisions::DecisionMetrics;
+pub use image_rescale::ImageRescaleMetrics;
 pub use latency::LatencyMetrics;
-pub use logging::{init_logging, install_panic_flush_hook, LogGuard, LogHandle};
+pub use logging::{init_logging, install_panic_abort_hook, LogGuard, LogHandle};
 pub use metrics::Metrics;
 pub use reload::ReloadMetrics;
 pub use resilience::ResilienceMetrics;

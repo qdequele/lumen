@@ -1746,7 +1746,8 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 use crate::config::{
     boot_layer_diff, ensure_dynamic_only, AuthDynamicKnobs, Config, ConfigError, ConfigSourceKind,
-    ImageFetchConfig, ProviderConfig, ResilienceConfig, TokenizerConfig, WebhooksConfig,
+    ImageFetchConfig, ImageRescaleConfig, ProviderConfig, ResilienceConfig, TokenizerConfig,
+    WebhooksConfig,
 };
 use crate::config_edit;
 use crate::config_source::{ConfigContext, ConfigLoadError, ConfigSourceError};
@@ -2793,7 +2794,7 @@ pub async fn get_virtual_model_plan(
 /// Extract the JSON value of one scalar config section from a parsed
 /// [`Config`]. `None` for a name outside the fixed set `GET|PUT
 /// /admin/config/{section}` serves (`resilience`, `tokenizer`,
-/// `image_fetch`, `webhooks`, `auth`) - the caller maps that to `LM-1003`
+/// `image_fetch`, `image_rescale`, `webhooks`, `auth`) - the caller maps that to `LM-1003`
 /// (404). `auth` reports [`AuthDynamicKnobs`] - the 2 dynamic knobs only,
 /// never a boot-layer `[auth]` key - derived from `cfg.auth`. `telemetry` is
 /// not served: it is wholly boot-layer.
@@ -2810,6 +2811,7 @@ fn section_json(
         "resilience" => serde_json::to_value(cfg.resilience),
         "tokenizer" => serde_json::to_value(cfg.tokenizer),
         "image_fetch" => serde_json::to_value(&cfg.image_fetch),
+        "image_rescale" => serde_json::to_value(cfg.image_rescale),
         "webhooks" => serde_json::to_value(&cfg.webhooks),
         "auth" => serde_json::to_value(AuthDynamicKnobs::from(&cfg.auth)),
         _ => return None,
@@ -2817,7 +2819,7 @@ fn section_json(
 }
 
 /// `GET /admin/config/{section}` for the fixed set of scalar sections
-/// (`resilience`, `tokenizer`, `image_fetch`, `webhooks`,
+/// (`resilience`, `tokenizer`, `image_fetch`, `image_rescale`, `webhooks`,
 /// `auth`): the section's current value plus the document hash, keyed by the
 /// section's own name, e.g. `{"tokenizer": {"mode": "heuristic"}, "hash":
 /// "..."}`.
@@ -2910,6 +2912,7 @@ pub async fn put_config_section(
         "resilience" => replace_section_edit::<ResilienceConfig>(&section, &body)?,
         "tokenizer" => replace_section_edit::<TokenizerConfig>(&section, &body)?,
         "image_fetch" => replace_section_edit::<ImageFetchConfig>(&section, &body)?,
+        "image_rescale" => replace_section_edit::<ImageRescaleConfig>(&section, &body)?,
         "webhooks" => {
             // `null` removes the block, mirroring the `null` GET reports when
             // it is absent; anything else replaces it.

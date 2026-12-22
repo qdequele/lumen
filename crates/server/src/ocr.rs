@@ -40,6 +40,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
@@ -76,6 +77,7 @@ async fn run(
     mark: &UpstreamMark,
     req: OcrRequest,
 ) -> Result<Response, ApiError> {
+    let rescale = image_rescale::Choice::read(&state, headers)?;
     // A deprecated bare id resolves to its `provider/model` id. An account
     // key also resolves its account's own virtual models (ADR 022), a
     // project key its project's (ADR 029).
@@ -117,7 +119,11 @@ async fn run(
     // chat-backed primary's own token cap when it asks for more).
     let pricing = state.pricing();
     let expected_pages = first.route.provider.ocr_input().expected_pages(&req);
-    let estimated_input = tokens::estimate_ocr_pages(expected_pages);
+    // Rescaling (ADR 031): an image document, when the request asks for it.
+    let models = decision.attempts.iter().map(|a| a.model_id.as_str());
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models, &req);
+    let req = Arc::new(req);
+    let flat_estimate = tokens::estimate_ocr_pages(expected_pages);
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -133,7 +139,7 @@ async fn run(
         let cap = route.chat_ocr.as_deref().map(|config| config.max_tokens);
         let tokens = |pages| {
             (
-                tokens::estimate_ocr_pages(pages),
+                plan.reserve(i, tokens::estimate_ocr_pages(pages)),
                 tokens::reserve_ocr_output_capped(pages, cap),
             )
         };
@@ -165,14 +171,15 @@ async fn run(
 
     // A call that never answers is settled at the pages known of: a customer
     // does not pay for the length assumed at admission.
-    accounting.expect(estimated_input, Units::Pages(expected_pages));
+    accounting.expect(flat_estimate, Units::Pages(expected_pages));
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
 
-    let media = document_media(&req);
+    plan.run(0, &req, &cancel).await;
+    plan.expect(&mut accounting, &links, flat_estimate, None);
     let executed =
         lumen_router::executor::execute(&links, &state.resilience.breakers, &exec, &cancel, |i| {
             let link = &chain[i].route;
@@ -183,18 +190,21 @@ async fn run(
                 model: &links[i].model_id,
                 log: accounting.attempts(),
             };
-            let (keys, registry, req, cancel) = (&keys, &*state.registry, &req, &cancel);
+            let (keys, registry, req, plan, cancel) =
+                (&keys, &*state.registry, &req, &plan, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::OcrProvider>>| async move {
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    plan.run(i, req, cancel).await;
                     mark.mark();
                     // The request copy is cheap: the document and the extra
                     // fields are shared (`Arc`), so a copy per attempt and
                     // per pool key only allocates the model id.
-                    let mut upstream = req.clone();
+                    let mut upstream = OcrRequest::clone(req);
+                    plan.apply(i, &mut upstream);
                     link.upstream_id.clone_into(&mut upstream.model);
                     provider.ocr(upstream, cancel.clone()).await
                 };
@@ -225,7 +235,16 @@ async fn run(
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);
 
-    let usage = settle_usage(&response);
+    // The document as sent: a cheap copy, its content is shared.
+    let mut sent = OcrRequest::clone(&req);
+    plan.apply(executed.index, &mut sent);
+    let media = document_media(&sent);
+
+    let mut usage = settle_usage(&response);
+    if response.usage.is_none_or(|u| u.prompt_tokens == 0) {
+        usage.prompt_tokens = plan.estimate(executed.index, usage.prompt_tokens);
+        usage.total_tokens = usage.prompt_tokens.saturating_add(usage.completion_tokens);
+    }
     response.usage = Some(usage);
     let cost = pricing.token_cost(
         &executed.model_used,

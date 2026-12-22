@@ -121,7 +121,7 @@ pub async fn rerank_handler(
     accounting.expect(estimated_tokens, Units::Searches(estimated_units));
     for (link, tokens) in links.iter().zip(&remapped) {
         if let Some(tokens) = tokens {
-            accounting.expect_tokens_on(&link.model_id, *tokens);
+            accounting.expect_tokens_on(&link.model_id, *tokens, 0);
         }
     }
 

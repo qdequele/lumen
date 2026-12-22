@@ -16,6 +16,7 @@
 //!   state preserved;
 //! - the safe **auth knobs** ([`AuthKnobs`]: budget-flush cadence and usage-log
 //!   retention window), read live by the background tasks on their next tick;
+//! - the **image-rescaling settings** (`[image_rescale]`, `image_max_side`);
 //! - the **image-fetch policy** (`[image_fetch]`) and the **tokenizer**
 //!   (`[tokenizer]`; rebuilt only when its mode changes), read per request;
 //! - the **virtual-key table**, re-synced from the auth DB so keys created
@@ -80,6 +81,7 @@ use tokio::sync::{mpsc, Notify};
 use crate::config::{Config, ConfigError, TokenizerMode};
 use crate::config_source::ConfigContext;
 use crate::health::ProviderHealth;
+use crate::image_rescale::ImageRescale;
 use crate::pricing::CostTable;
 use crate::resilience::ResilienceRuntime;
 use crate::tokenizer::TokenCounter;
@@ -222,6 +224,10 @@ pub struct ReloadTargets {
     /// ([`AppState::image_fetch`](crate::AppState::image_fetch)); a reload
     /// swaps in the policy built from the new `[image_fetch]` section.
     pub image_fetch: Option<Arc<ArcSwap<ImageFetchPolicy>>>,
+    /// The image-rescaling cell the request handlers read
+    /// ([`AppState::image_rescale`](crate::AppState::image_rescale)): the
+    /// `[image_rescale]` section and every model's `image_max_side`.
+    pub image_rescale: Option<Arc<ArcSwap<ImageRescale>>>,
     /// The token-counter cell every handler reads
     /// ([`AppState::token_counter`](crate::AppState::token_counter)); a
     /// reload rebuilds it only when `[tokenizer] mode` changed, since
@@ -287,6 +293,10 @@ pub fn apply_reload(config: &Config, targets: &ReloadTargets) -> Result<(), Relo
     apply_webhook_reload(config, targets);
     if let Some(cell) = &targets.image_fetch {
         cell.store(Arc::new(config.image_fetch.to_policy()));
+    }
+    if let Some(cell) = &targets.image_rescale {
+        let next = cell.load().updated(config);
+        cell.store(Arc::new(next));
     }
     if let Some(cell) = &targets.token_counter {
         let wants_accurate = config.tokenizer.mode == TokenizerMode::Accurate;
@@ -870,6 +880,7 @@ mod tests {
             webhooks: None,
             auth_runtime: None,
             image_fetch: None,
+            image_rescale: None,
             token_counter: None,
             health: None,
             team_pools: None,
@@ -892,6 +903,27 @@ mod tests {
         // The new model is now routable - the swap took effect.
         assert!(registry.embedding_route("openai/embed").is_some());
         assert!(registry.knows_model("openai/gpt"));
+    }
+
+    #[test]
+    fn valid_reload_swaps_the_image_rescaling_settings() {
+        let dir = tempdir();
+        let path = write_config(&dir, ONE_MODEL);
+        let cell = Arc::new(ArcSwap::from_pointee(ImageRescale::from_config(&load(
+            &path,
+        ))));
+        let mut t = targets(
+            registry_from(&path),
+            ReloadMetrics::register(&Metrics::new()).unwrap(),
+        );
+        t.image_rescale = Some(Arc::clone(&cell));
+        assert!(!cell.load().is_enabled());
+        write_config(
+            &dir,
+            &format!("{ONE_MODEL}\n[image_rescale]\nenabled = true\n"),
+        );
+        apply_reload(&load(&path), &t).expect("valid reload");
+        assert!(cell.load().is_enabled());
     }
 
     #[test]
@@ -1131,6 +1163,7 @@ mod tests {
             webhooks: None,
             auth_runtime: None,
             image_fetch: None,
+            image_rescale: None,
             token_counter: None,
             health: None,
             team_pools: None,

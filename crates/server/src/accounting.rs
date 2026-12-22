@@ -280,8 +280,9 @@ pub struct Accounting {
     /// Upstream calls that ended without an answer (ADR 030).
     attempts: AttemptLog,
     expected: Expected,
-    /// Expected input tokens of the targets that differ, by model id.
-    expected_on: Vec<(String, u64)>,
+    /// Expected input tokens of the targets that differ, and the image part
+    /// of them, by model id.
+    expected_on: Vec<(String, (u64, u64))>,
     /// Price of one image at the requested size, by model id.
     image_prices: Vec<(String, f64)>,
     /// Held while the record is open: a shutdown waits for every token before
@@ -408,18 +409,23 @@ impl Accounting {
         self.image_prices = prices.map(|(id, price)| (id.to_owned(), price)).collect();
     }
 
-    /// Set the input tokens expected of a call to `model`, when they differ
-    /// from the request's own ([`expect`](Self::expect)).
-    pub fn expect_tokens_on(&mut self, model: &str, tokens_in: u64) {
-        self.expected_on.push((model.to_owned(), tokens_in));
+    /// Set the input tokens expected of a call to `model`, and the part of
+    /// them that is images on an image call, when they differ from the
+    /// request's own ([`expect`](Self::expect)).
+    pub fn expect_tokens_on(&mut self, model: &str, tokens_in: u64, image_tokens_in: u64) {
+        let tokens = (tokens_in, image_tokens_in);
+        self.expected_on.push((model.to_owned(), tokens));
     }
 
     /// What one whole call to `model` is expected to use.
     fn expected(&self, model: &str) -> Expected {
         let on = self.expected_on.iter().find(|(id, _)| id == model);
         let price = self.image_prices.iter().find(|(id, _)| id == model);
+        let own = (self.expected.tokens_in, self.expected.image_tokens_in);
+        let (tokens_in, image_tokens_in) = on.map_or(own, |(_, tokens)| *tokens);
         Expected {
-            tokens_in: on.map_or(self.expected.tokens_in, |(_, tokens)| *tokens),
+            tokens_in,
+            image_tokens_in,
             image_price: price.map_or(0.0, |(_, price)| *price),
             ..self.expected
         }
@@ -1448,6 +1454,22 @@ mod tests {
             started: Instant::now(),
             completed: None,
         }
+    }
+
+    /// ADR 031: a target sent smaller images has its own image part too, or
+    /// its text would be priced as images.
+    #[test]
+    fn a_target_has_its_own_expected_input_and_image_part() {
+        let mut accounting = open_accounting(&Metrics::new());
+        accounting.expect(800, Units::Images(1));
+        accounting.expect_images(765, [("small", 1.0), ("other", 2.0)]);
+        accounting.expect_tokens_on("small", 290, 255);
+        let input = |model: &str| {
+            let expected = accounting.expected(model);
+            (expected.tokens_in, expected.image_tokens_in)
+        };
+        assert_eq!(input("small"), (290, 255));
+        assert_eq!(input("other"), (800, 765));
     }
 
     // Issue #11: the Drop safety net fires exactly when the body stream was

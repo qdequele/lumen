@@ -36,6 +36,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
@@ -106,21 +107,19 @@ impl ImageJob {
         }
     }
 
-    /// Call `provider` with a copy of the request carrying `upstream_id`.
+    /// Call `provider` with this copy of the request, carrying `upstream_id`.
     async fn call(
-        &self,
+        self,
         provider: &dyn ImageProvider,
         upstream_id: &str,
         cancel: CancellationToken,
     ) -> Result<ImageResponse, ProviderError> {
         match self {
-            Self::Generate(r) => {
-                let mut r = r.clone();
+            Self::Generate(mut r) => {
                 upstream_id.clone_into(&mut r.model);
                 provider.generate_image(r, cancel).await
             }
-            Self::Edit(r) => {
-                let mut r = r.clone();
+            Self::Edit(mut r) => {
                 upstream_id.clone_into(&mut r.model);
                 provider.edit_image(r, cancel).await
             }
@@ -169,6 +168,11 @@ async fn run(
     mark: &UpstreamMark,
     job: ImageJob,
 ) -> Result<Response, ApiError> {
+    // Generation takes no image, so the header means nothing there.
+    let rescale = match job {
+        ImageJob::Edit(_) => image_rescale::Choice::read(&state, headers)?,
+        ImageJob::Generate(_) => None,
+    };
     // A deprecated bare id resolves to its `provider/model` id. An account
     // key also resolves its account's own virtual models (ADR 022), a
     // project key its project's (ADR 029).
@@ -226,16 +230,17 @@ async fn run(
                 })
         })
         .collect::<Result<Vec<f64>, _>>()?;
-    let estimated_input = job.estimated_input();
-    let estimated_image_input = job.estimated_image_input();
-    // The input tokens of the whole request on link `i`, and the image part of
-    // them: a provider that makes several calls is billed the input in each.
-    let input_of = |i: usize| {
-        let calls = u64::from(chain[i].route.provider.upstream_calls(job.count()));
-        (
-            estimated_input.saturating_mul(calls),
-            estimated_image_input.saturating_mul(calls),
-        )
+    // Rescaling (ADR 031), planned from the image headers alone.
+    let models = decision.attempts.iter().map(|a| a.model_id.as_str());
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models, &job);
+    let job = Arc::new(job);
+    let flat_estimate = job.estimated_input();
+    let flat_images = job.estimated_image_input();
+    // The input tokens of the whole request on link `i`, given those of one
+    // call: a provider that makes several is billed the input in each.
+    let in_all_calls = |i: usize, input: u64| {
+        let calls = chain[i].route.provider.upstream_calls(job.count());
+        input.saturating_mul(u64::from(calls))
     };
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
@@ -248,7 +253,8 @@ async fn run(
         let honoured = chain[i].route.provider.honours_max_output_tokens();
         let output = reserved_output_tokens(job.extra(), job.count(), honoured);
         let images = image_prices[i] * f64::from(job.count());
-        let (input, image_input) = input_of(i);
+        let input = in_all_calls(i, plan.reserve(i, flat_estimate));
+        let image_input = in_all_calls(i, plan.reserve(i, flat_images));
         Estimate {
             tokens: input.saturating_add(output),
             cost: images + pricing.image_token_cost(model, input, image_input, output),
@@ -269,9 +275,9 @@ async fn run(
         pricing.clone(),
     )?;
 
-    accounting.expect(estimated_input, Units::Images(u64::from(job.count())));
+    accounting.expect(flat_estimate, Units::Images(u64::from(job.count())));
     accounting.expect_images(
-        estimated_image_input,
+        flat_images,
         links
             .iter()
             .zip(&image_prices)
@@ -282,6 +288,8 @@ async fn run(
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
+    plan.run(0, &job, &cancel).await;
+    plan.expect(&mut accounting, &links, flat_estimate, Some(flat_images));
 
     // The client's request is shared by reference across attempts; the one
     // copy an upstream call needs is made when a provider is about to be
@@ -296,15 +304,19 @@ async fn run(
                 model: &links[i].model_id,
                 log: accounting.attempts(),
             };
-            let (keys, registry, job, cancel) = (&keys, &*state.registry, &job, &cancel);
+            let (keys, registry, job, plan, cancel) =
+                (&keys, &*state.registry, &job, &plan, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::ImageProvider>>| async move {
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    plan.run(i, job, cancel).await;
                     mark.mark();
-                    job.call(provider.as_ref(), &link.upstream_id, cancel.clone())
+                    let mut copy = ImageJob::clone(job);
+                    plan.apply(i, &mut copy);
+                    copy.call(provider.as_ref(), &link.upstream_id, cancel.clone())
                         .await
                 };
                 keys.attempt(
@@ -326,8 +338,10 @@ async fn run(
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);
 
-    let (expected_input, expected_image_input) = input_of(executed.index);
-    let usage = settle_usage(&response, expected_input);
+    // The whole input, and the image part of it.
+    let sent = |flat| in_all_calls(executed.index, plan.estimate(executed.index, flat));
+    let expected_image_input = sent(flat_images);
+    let usage = settle_usage(&response, sent(flat_estimate));
     response.usage = Some(usage);
     // Tokens at the token prices, plus the per-image price for vendors that
     // bill by image (a model sets whichever its vendor uses). Without the

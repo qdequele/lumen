@@ -1830,6 +1830,7 @@ async fn a_rejected_document_does_not_hold_team_key_changes_back() {
         webhooks: None,
         auth_runtime: Some(Arc::clone(&h.runtime)),
         image_fetch: None,
+        image_rescale: None,
         token_counter: None,
         health: None,
         team_pools: Some(Arc::clone(&h.pools)),

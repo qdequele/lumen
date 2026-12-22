@@ -287,6 +287,9 @@ Upstream, the image lands in one of four places, by provider kind: inside
 image: it is skipped in a fallback chain, or the request fails with `LM-2003`
 when nothing is left.
 
+To shrink images before they are sent, see
+[Image rescaling](../images/rescaling.md).
+
 Images make bodies large: one 1024x1024 PNG is about 1 to 3 MiB as base64, and
 a request with many images can far exceed the default 10 MiB
 `server.body_limit`. Raise it to 32 MiB (Perplexity's own limit) for

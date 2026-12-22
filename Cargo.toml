@@ -90,6 +90,16 @@ toml_edit = { version = "0.25", features = ["serde"] }
 arc-swap = "1"
 dashmap = "6"
 
+# Image rescaling (ADR 031, off by default). Pure Rust; only the three codecs
+# used, no `rayon`. `fast_image_resize` resizes on 8-bit samples, where the
+# resizer of `image` goes through 32-bit floats and several times the memory.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+# `image` decodes JPEG with this crate already; used directly for what `image`
+# does not expose: decoding at a reduced size, a scan limit and cancellation.
+zune-jpeg = "0.5.17"
+zune-core = "0.5.5"
+fast_image_resize = { version = "6.2", default-features = false, features = ["std"] }
+
 # Tokenization (opt-in accurate per-model token counting, ADR 003). Pure Rust,
 # no C toolchain, no openssl - honors the rustls-only mandate.
 tiktoken-rs = "0.12"
@@ -144,6 +154,9 @@ duration_suboptimal_units = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Unwinding, so that a panic in an image decoder can be contained (ADR 031,
+# section 8). Any other panic still aborts the process, from the panic hook:
+# see `install_panic_abort_hook` in crates/telemetry.
+panic = "unwind"
 strip = true
 opt-level = 3

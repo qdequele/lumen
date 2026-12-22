@@ -76,6 +76,10 @@ pub struct Config {
     /// Dynamic layer.
     #[serde(default)]
     pub image_fetch: ImageFetchConfig,
+    /// Rescaling of inline images before they are sent to a model (ADR 031).
+    /// Off by default. Dynamic layer.
+    #[serde(default)]
+    pub image_rescale: ImageRescaleConfig,
     /// Local token-estimation strategy (ADR 003). Default: the byte
     /// heuristic. Dynamic layer.
     #[serde(default)]
@@ -689,6 +693,67 @@ impl ImageFetchConfig {
     }
 }
 
+/// Rescaling of inline images before they are sent to a model (ADR 031).
+///
+/// Off by default. While it is off, `image_max_side` on a model has no effect
+/// and images are forwarded as received.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageRescaleConfig {
+    /// Master switch.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Most pixels of one image. A larger one is forwarded as received.
+    #[serde(default = "default_rescale_max_pixels")]
+    pub max_pixels: u64,
+    /// Most pixels decoded for one request. Raised to `max_pixels` when
+    /// lower.
+    #[serde(default = "default_rescale_max_total_pixels")]
+    pub max_total_pixels: u64,
+    /// Most memory, in bytes, used by all the images being decoded at one
+    /// time in the process. At least 16 MiB.
+    #[serde(default = "default_rescale_max_memory_bytes")]
+    pub max_memory_bytes: u64,
+}
+
+impl Default for ImageRescaleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_pixels: default_rescale_max_pixels(),
+            max_total_pixels: default_rescale_max_total_pixels(),
+            max_memory_bytes: default_rescale_max_memory_bytes(),
+        }
+    }
+}
+
+impl ImageRescaleConfig {
+    /// The runtime bounds.
+    #[must_use]
+    pub fn limits(&self) -> lumen_providers::image_rescale::RescaleLimits {
+        lumen_providers::image_rescale::RescaleLimits {
+            max_pixels: self.max_pixels,
+            max_total_pixels: self.max_total_pixels.max(self.max_pixels),
+            max_memory_bytes: self.max_memory_bytes,
+        }
+    }
+
+    fn validate(&self, err: &impl Fn(String) -> ConfigError) -> Result<(), ConfigError> {
+        if self.max_pixels == 0 {
+            return Err(err("image_rescale.max_pixels must be at least 1".to_owned()));
+        }
+        if self.max_memory_bytes < MIN_RESCALE_MEMORY_BYTES {
+            return Err(err(format!(
+                "image_rescale.max_memory_bytes must be at least {MIN_RESCALE_MEMORY_BYTES}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Least `image_rescale.max_memory_bytes`: what a small photo needs.
+const MIN_RESCALE_MEMORY_BYTES: u64 = 16 * 1024 * 1024;
+
 /// A single upstream provider and the models it serves.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -830,6 +895,13 @@ pub struct ModelConfig {
     /// page. Added to the token cost.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_per_page: Option<f64>,
+    /// The longest side, in pixels, of the inline images sent to this model
+    /// (ADR 031), from 64 to 16384. A larger image is rescaled to it; a
+    /// smaller one is never touched. Needs `[image_rescale] enabled = true`.
+    /// Unset: images are sent as received. A request overrides it with
+    /// `x-lumen-image-max-side`. Not applied to `/v1/ocr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_max_side: Option<u32>,
     /// The prompt a chat-backed OCR model sends with each page image (ADR
     /// 027, D6): an `ocr` model on a kind served through its chat route
     /// (every kind with chat but `mistral`). Unset: a built-in prompt asking
@@ -896,6 +968,7 @@ impl ModelConfig {
             cost_per_image_by_size: BTreeMap::new(),
             cost_per_minute: None,
             cost_per_page: None,
+            image_max_side: None,
             ocr_prompt: None,
             ocr_max_tokens: None,
             ocr_temperature: None,
@@ -1072,6 +1145,40 @@ impl From<LogFormatConfig> for LogFormat {
             LogFormatConfig::Json => LogFormat::Json,
         }
     }
+}
+
+/// `image_max_side` (ADR 031) is in range and on a model it applies to.
+fn validate_image_max_side(
+    model: &ModelConfig,
+    err: &impl Fn(String) -> ConfigError,
+) -> Result<(), ConfigError> {
+    use lumen_providers::image_rescale::{MAX_MAX_SIDE, MIN_MAX_SIDE};
+    let Some(side) = model.image_max_side else {
+        return Ok(());
+    };
+    if !(MIN_MAX_SIDE..=MAX_MAX_SIDE).contains(&side) {
+        return Err(err(format!(
+            "model '{}': image_max_side must be from {MIN_MAX_SIDE} to {MAX_MAX_SIDE}",
+            model.id
+        )));
+    }
+    let takes_images = [
+        Capability::Chat,
+        Capability::Embed,
+        Capability::Decisions,
+        Capability::ImageGeneration,
+    ]
+    .iter()
+    .any(|c| model.capabilities.contains(c));
+    if !takes_images {
+        return Err(err(format!(
+            "model '{}': image_max_side applies to chat, embeddings, decisions and image \
+             edits, and this model serves none of them (on /v1/ocr only the \
+             x-lumen-image-max-side request header rescales)",
+            model.id
+        )));
+    }
+    Ok(())
 }
 
 /// `ocr_prompt`, `ocr_max_tokens` and `ocr_temperature` (ADR 027, D6, D7):
@@ -1252,6 +1359,15 @@ const fn default_image_max_bytes() -> u64 {
 }
 const fn default_image_max_total_bytes() -> u64 {
     20 * 1024 * 1024
+}
+const fn default_rescale_max_pixels() -> u64 {
+    50_000_000
+}
+const fn default_rescale_max_total_pixels() -> u64 {
+    200_000_000
+}
+const fn default_rescale_max_memory_bytes() -> u64 {
+    256 * 1024 * 1024
 }
 const fn default_image_timeout_ms() -> u64 {
     5000
@@ -2172,6 +2288,7 @@ impl Config {
 
         self.telemetry.validate(path_label)?;
         self.resilience.validate(path_label)?;
+        self.image_rescale.validate(&err)?;
 
         for provider in &self.providers {
             validate_provider_knobs(provider, &err)?;
@@ -2227,6 +2344,7 @@ impl Config {
                     return Err(err(format!("model '{}': {problem}", model.id)));
                 }
                 validate_ocr_fields(provider, model, &err)?;
+                validate_image_max_side(model, &err)?;
                 self.reject_legacy_fields(provider, model, &err)?;
                 if let Some(problem) = foundation_id_problem(&provider.name, &model.id) {
                     return Err(err(format!(
@@ -4238,6 +4356,46 @@ mod tests {
     }
 
     #[test]
+    fn image_rescale_is_off_by_default_and_checked() {
+        let cfg = load_str("").unwrap();
+        assert_eq!(cfg.image_rescale, ImageRescaleConfig::default());
+        assert!(!cfg.image_rescale.enabled);
+        // One image within its own limit always fits the request's.
+        let cfg = load_str("[image_rescale]\nenabled = true\nmax_total_pixels = 1\n").unwrap();
+        let limits = cfg.image_rescale.limits();
+        assert_eq!(limits.max_total_pixels, limits.max_pixels);
+        for bad in [
+            "max_pixels = 0",
+            "max_memory_bytes = 1000",
+            "max_side = 1568",
+        ] {
+            assert!(
+                load_str(&format!("[image_rescale]\n{bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn image_max_side_is_in_range_and_on_a_model_that_takes_images() {
+        let load = |capability: &str, side: u32| {
+            load_str(&format!(
+                "[[providers]]\nname = \"mistral\"\nkind = \"mistral\"\n\
+                 [[providers.models]]\nid = \"mistral/m\"\ncapabilities = [\"{capability}\"]\n\
+                 image_max_side = {side}\n"
+            ))
+        };
+        assert_eq!(
+            load("chat", 1568).unwrap().providers[0].models[0].image_max_side,
+            Some(1568)
+        );
+        for (capability, side) in [("chat", 63), ("chat", 16_385), ("ocr", 1568)] {
+            let err = load(capability, side).unwrap_err().to_string();
+            assert!(err.contains("image_max_side"), "{err}");
+        }
+    }
+
+    #[test]
     fn tokenizer_mode_defaults_to_heuristic_and_parses_accurate() {
         let cfg = load_str("").unwrap();
         assert_eq!(cfg.tokenizer.mode, TokenizerMode::Heuristic);
@@ -4383,7 +4541,7 @@ mod tests {
     fn ensure_dynamic_only_accepts_a_document_with_no_boot_keys() {
         assert!(ensure_dynamic_only(
             "[[providers]]\nname = \"x\"\nkind = \"openai\"\n[auth]\nflush_interval_ms = 5\n\
-             retention_days = 30\n[resilience]\n[tokenizer]\n[image_fetch]\n[webhooks]\n\
+             retention_days = 30\n[resilience]\n[tokenizer]\n[image_fetch]\n[image_rescale]\n[webhooks]\n\
              url = \"https://example.test\"\n",
             "t"
         )
@@ -4528,6 +4686,7 @@ mod tests {
                 "auth",
                 "config_source",
                 "image_fetch",
+                "image_rescale",
                 "log_format",
                 "providers",
                 "resilience",

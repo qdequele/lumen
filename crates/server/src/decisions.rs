@@ -27,6 +27,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::reserve::{dearest, Estimate};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
@@ -57,6 +58,7 @@ async fn handle(
     // This route reads its body whatever the content type says, so the check
     // the middleware skips for a multipart one is made here.
     crate::json_shape::check(body)?;
+    let rescale = image_rescale::Choice::read(&state, headers)?;
     // Malformed JSON, an undetectable format or a contract violation →
     // LM-1001; empty questions → LM-2011; all before any routing.
     let (format, req) = format::parse(body)?;
@@ -91,7 +93,11 @@ async fn handle(
     // estimate, and an output estimate where the model prices it (decision
     // output is free otherwise).
     let pricing = state.pricing();
-    let estimated_input = tokens::estimate_decisions(&req);
+    // Rescaling (ADR 031), planned from the image headers alone.
+    let models = decision.attempts.iter().map(|a| a.model_id.as_str());
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models, &req);
+    let req = Arc::new(req);
+    let flat_estimate = tokens::estimate_decisions(&req);
     let estimated_output = tokens::estimate_decision_output(&req);
     let keys = RequestKeys::new(&state.team_pools, key).for_chain(
         &state.registry,
@@ -100,9 +106,12 @@ async fn handle(
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
     // The dearest target the platform's keys may serve (BYOK: `reserve`).
-    let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
-        tokens: estimated_input,
-        cost: pricing.decision_cost(model, estimated_input, estimated_output),
+    let reserved = dearest(&keys, &state.registry, &links, |i, model| {
+        let input = plan.reserve(i, flat_estimate);
+        Estimate {
+            tokens: input,
+            cost: pricing.decision_cost(model, input, estimated_output),
+        }
     });
     let mut accounting = Accounting::begin(
         &state,
@@ -119,28 +128,34 @@ async fn handle(
         pricing.clone(),
     )?;
 
-    accounting.expect(estimated_input, Units::None);
+    accounting.expect(flat_estimate, Units::None);
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
+    plan.run(0, &req, &cancel).await;
+    plan.expect(&mut accounting, &links, flat_estimate, None);
 
     let executed =
         lumen_router::executor::execute(&links, &state.resilience.breakers, &exec, &cancel, |i| {
             let platform = chain[i].route.provider.clone();
             let provider_name = chain[i].route.provider_name.clone();
             let cancel = cancel.clone();
-            // A refcount bump: the request body is shared.
-            let mut attempt = req.clone();
-            chain[i].route.upstream_id.clone_into(&mut attempt.model);
-            let (keys, registry) = (&keys, &*state.registry);
+            let upstream_id = &chain[i].route.upstream_id;
+            let (keys, registry, req, plan) = (&keys, &*state.registry, &req, &plan);
             let called = Called {
                 provider: chain[i].route.provider_name.as_str(),
                 model: &links[i].model_id,
                 log: accounting.attempts(),
             };
             async move {
+                plan.run(i, req, &cancel).await;
+                // A refcount bump, the request body being shared, unless
+                // this attempt sends rescaled images.
+                let mut attempt = lumen_core::DecisionRequest::clone(req);
+                upstream_id.clone_into(&mut attempt.model);
+                plan.apply(i, &mut attempt);
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::DecisionProvider>>| {
                     let (req, cancel, name) =
@@ -173,7 +188,7 @@ async fn handle(
 
     // ADR 003: upstream-reported usage wins; otherwise the gateway's input
     // estimate, flagged - never a silent zero.
-    let usage = settle_usage(response.usage, estimated_input);
+    let usage = settle_usage(response.usage, plan.estimate(executed.index, flat_estimate));
     response.usage = Some(usage);
     let refusals = response
         .answers

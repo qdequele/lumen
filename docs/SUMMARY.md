@@ -33,6 +33,7 @@
 
 - [Image generation](images/generation.md)
 - [Image edits](images/edits.md)
+- [Image rescaling](images/rescaling.md)
 
 # Speech to text
 
@@ -101,6 +102,7 @@
 - [027 - OCR capability](adr/027-ocr-capability.md)
 - [028 - Google Gemini decision models](adr/028-google-decisions.md)
 - [029 - Project groups](adr/029-project-groups.md)
+- [031 - Rescaling images before they are sent](adr/031-image-rescaling.md)
 
 # Project
 

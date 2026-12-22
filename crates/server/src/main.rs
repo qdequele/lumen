@@ -15,6 +15,7 @@ use lumen_auth::key::hash_key;
 use lumen_auth::state::AuthState;
 use lumen_auth::store::{GroupRecord, KeyStore};
 use lumen_auth::usage::{spawn_usage_writer_with_drop_hook, UsageWriterConfig};
+use lumen_server::image_rescale::ImageRescale;
 use lumen_server::{
     auth::{now_unix, AuthRuntime},
     build_app,
@@ -30,7 +31,7 @@ use lumen_server::{
     webhooks::WebhookController,
 };
 use lumen_telemetry::{
-    logging::{init_logging, install_panic_flush_hook},
+    logging::{init_logging, install_panic_abort_hook},
     LatencyMetrics, LogGuard, LogHandle, Metrics, ReloadMetrics, ResilienceMetrics, TokenMetrics,
 };
 use std::sync::Arc;
@@ -167,10 +168,13 @@ fn main() -> ExitCode {
     // The guard owns the log writer thread: it lives until `main` returns, where
     // dropping it flushes every queued line (including the error logged below).
     let log_guard = init_logging(config.log_format.into(), "info");
-    // A panic aborts (release profile) without dropping the guard: the hook
-    // gives the writer the same bounded flush before the process dies.
-    if let Some(guard) = &log_guard {
-        install_panic_flush_hook(guard.handle());
+    // A panic ends the process (release builds), the log writer flushed
+    // first, unless it comes from an image decoder (ADR 031, section 8).
+    if cfg!(not(debug_assertions)) {
+        install_panic_abort_hook(
+            log_guard.as_ref().map(LogGuard::handle),
+            lumen_providers::image_rescale::is_decoding,
+        );
     }
 
     match run(config_path, log_guard.as_ref().map(LogGuard::handle)) {
@@ -815,6 +819,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         // Config hot reload (M7 §7.3; scope in the `reload` module docs). The
         // cells below are shared with `AppState` so a swap reaches handlers.
         let image_fetch = Arc::new(ArcSwap::new(build_image_fetch_policy(&config)));
+        let image_rescale = Arc::new(ArcSwap::from_pointee(ImageRescale::from_config(&config)));
         let token_counter = Arc::new(ArcSwap::new(build_token_counter(&config)));
         let reload_trigger = Arc::new(tokio::sync::Notify::new());
         let health = boot_health(&config, &client, &resilience_metrics);
@@ -829,6 +834,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             webhooks: webhooks.clone(),
             auth_runtime: auth_runtime.clone(),
             image_fetch: Some(Arc::clone(&image_fetch)),
+            image_rescale: Some(Arc::clone(&image_rescale)),
             token_counter: Some(Arc::clone(&token_counter)),
             health: Some(Arc::clone(&health)),
             team_pools: auth_runtime.as_ref().map(|_| Arc::clone(&team_pools)),
@@ -853,6 +859,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
             .with_max_embedding_inputs(config.server.max_embedding_inputs)
             .with_ocr_remote_document_pages(config.server.ocr_remote_document_pages)
             .with_image_fetch_cell(image_fetch)
+            .with_image_rescale_cell(image_rescale)
             .with_token_counter_cell(token_counter)
             .with_config_context(ctx_for_state)
             .with_team_pools(team_pools);

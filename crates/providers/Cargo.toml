@@ -30,9 +30,14 @@ jsonwebtoken = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
 hex = { workspace = true }
+image = { workspace = true }
+fast_image_resize = { workspace = true }
+zune-jpeg = { workspace = true }
+zune-core = { workspace = true }
 
 [dev-dependencies]
 wiremock = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

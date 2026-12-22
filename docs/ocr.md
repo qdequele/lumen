@@ -381,6 +381,13 @@ through.
 chat call of a chat-backed model). The document services name none: their
 answer carries the gateway id of the model that served (`azure-di/read`).
 
+## Large images
+
+A model's `image_max_side` does not apply to OCR. To shrink an inline image
+for one request, for instance one over a service's size limit, send
+`x-lumen-image-max-side`. Small text may become unreadable. See
+[Image rescaling](images/rescaling.md).
+
 ## Tokens and cost
 
 `usage` follows [token accounting](operations/token-accounting.md), with the
