@@ -76,6 +76,11 @@ first_token_timeout_ms = 30000
 # a silent stream.
 sse_heartbeat_ms = 15000
 
+# How long a chat stream that has started may go without a byte from the
+# upstream before the gateway ends it with an LM-3005 error frame. Raise it for
+# models that pause for minutes in the middle of an answer.
+stream_idle_timeout_ms = 300000
+
 # ---------------------------------------------------------------------------
 # Auth: virtual keys, hard budgets, quotas, usage log. Disabled by
 # default - the gateway is then an open proxy with no database at all.

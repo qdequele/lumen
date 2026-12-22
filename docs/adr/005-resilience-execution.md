@@ -411,3 +411,14 @@ fallback triggers are unchanged), but the retry loop no longer sends a
 non-streaming call again to the target it timed out on
 (`ExecConfig::retry_timeouts`), and neither does the sub-batch retry. Connect
 timeouts and stream openings are retried as before.
+
+## Amendment 2026-12-22: a started stream has an idle timeout
+
+The first-frame-peek amendment made a gap on a later frame a terminal SSE
+error. Its bound is `server.stream_idle_timeout_ms` (boot layer, default
+300 000): with no byte from the upstream for that long, mid-event included, the
+stream ends with `LM-3005`, the call is dropped and the request settled at what
+was received. An upstream's own keepalive comments count as life, the
+gateway's pings do not. A stream that already sent `[DONE]` ends cleanly. Five
+minutes leaves room for a model that reasons after its first chunk, while the
+client's total timeout (`total_timeout_ms` plus 30 s) stays the last resort.

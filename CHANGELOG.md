@@ -107,6 +107,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - A rerank served by a decision model through a `remap` reserves the tokens of
   the template's questions, and uses them as the estimate when the upstream
   reports no count.
+- A chat stream whose upstream goes silent after it started ends with an
+  `LM-3005` error frame after five minutes without a byte (new
+  `server.stream_idle_timeout_ms`), instead of being kept open by heartbeats.
 
 ## [0.16.0] - 2026-12-17
 

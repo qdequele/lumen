@@ -16,8 +16,7 @@ use std::time::Duration;
 
 /// Guard timings for the chat request path (see `chat::to_event_stream`).
 ///
-/// Fine-grained per-phase upstream timeouts (connect / total) arrive in M6;
-/// these two cover the M4 acceptance criteria.
+/// The connect and total timeouts of a call are the executor's (ADR 005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamGuards {
     /// How long to wait for the upstream's first sign of life before failing
@@ -27,6 +26,9 @@ pub struct StreamGuards {
     /// Idle interval after which a `: ping` SSE comment keeps intermediaries
     /// from reaping a silent stream.
     pub heartbeat_interval: Duration,
+    /// How long a stream that has started may go without a byte from the
+    /// upstream before it is ended with a terminal LM-3005 frame.
+    pub idle_timeout: Duration,
 }
 
 impl Default for StreamGuards {
@@ -34,6 +36,7 @@ impl Default for StreamGuards {
         Self {
             first_token_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(15),
+            idle_timeout: Duration::from_secs(300),
         }
     }
 }

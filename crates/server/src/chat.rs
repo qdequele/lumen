@@ -16,11 +16,13 @@
 //! frame is forwarded the request is committed and a later mid-stream error is
 //! emitted as a terminal SSE error frame (never retried).
 //!
-//! The streaming body is wrapped in three guards (see [`to_event_stream`]):
+//! The streaming body is wrapped in four guards (see [`to_event_stream`]):
 //!
 //! * **first-token timeout** - no first frame within the configured window →
 //!   LM-3011 error frame (or a plain 504 when the upstream never even answered
 //!   the request);
+//! * **idle timeout** - a started stream gets nothing from the upstream for
+//!   the configured window → LM-3005 error frame;
 //! * **missing terminator** - the upstream ends the stream without ever sending
 //!   `data: [DONE]` → LM-3010 error frame (the terminator only ever comes from
 //!   the provider byte stream: verbatim upstream for passthrough, translated
@@ -898,6 +900,8 @@ enum Step {
     Ping,
     /// The first frame never arrived within the first-token window.
     FirstTokenTimeout,
+    /// A started stream got nothing from the upstream for the idle window.
+    IdleTimeout,
 }
 
 /// Streaming wrapper state. Bounded: no frame content is retained beyond the
@@ -925,6 +929,9 @@ struct EventStreamState {
     /// wait (a new timer per wait is registered with the time driver, then
     /// cancelled, for every chunk that has to be waited for).
     heartbeat: std::pin::Pin<Box<tokio::time::Sleep>>,
+    /// When the wait for the next upstream frame began, across the pings sent
+    /// meanwhile; `None` once a frame has arrived.
+    waiting_since: Option<tokio::time::Instant>,
     /// Token/cost accounting riding along the stream (M5). `None` in unit
     /// tests that only exercise the guards. Its `Drop` settles the books, so
     /// a client disconnect can never leak a budget reservation.
@@ -941,6 +948,13 @@ impl EventStreamState {
         if self.tail.push(frame) {
             self.saw_done = true;
         }
+    }
+
+    /// End the stream on `error`: settle it and return its last frame.
+    fn fail(&mut self, error: &GatewayError) -> Bytes {
+        self.ended = true;
+        self.settle_accounting(error.http_status());
+        self.terminal_error_frame(error)
     }
 
     /// The terminal SSE frame for `error`, closing any half-forwarded event
@@ -973,9 +987,9 @@ impl EventStreamState {
 /// `data: [DONE]\n\n` (verbatim from the upstream for passthrough, or emitted
 /// by the translator on a genuine upstream terminal event - ADR 004), so the
 /// server does not re-frame and never fabricates the terminator. On top of
-/// verbatim forwarding this wrapper adds the three guards described in the
-/// module docs (LM-3011 first-token timeout, LM-3010 missing terminator,
-/// `: ping` heartbeat). A mid-stream provider error becomes a terminal SSE
+/// verbatim forwarding this wrapper adds the four guards described in the
+/// module docs (LM-3011 first-token timeout, LM-3005 idle timeout, LM-3010
+/// missing terminator, `: ping` heartbeat). A mid-stream provider error becomes a terminal SSE
 /// error frame carrying the standard JSON envelope. Both injected frames
 /// respect the event framing of the forwarded bytes: an error frame first
 /// closes an event the upstream left unfinished, and no ping is sent while
@@ -1003,6 +1017,7 @@ fn to_event_stream(
         ended: false,
         tail: Tail::line_start(),
         heartbeat: Box::pin(tokio::time::sleep(guards.heartbeat_interval)),
+        waiting_since: None,
         accounting,
     };
 
@@ -1020,15 +1035,22 @@ fn to_event_stream(
             // Each wait gets a full heartbeat interval, as a fresh timer
             // would give it. Re-arming to a later deadline leaves the timer
             // registered: no per-chunk registration with the time driver.
-            let rearmed = tokio::time::Instant::now() + s.guards.heartbeat_interval;
-            s.heartbeat.as_mut().reset(rearmed);
+            let now = tokio::time::Instant::now();
+            let rearmed = now + s.guards.heartbeat_interval;
             let step = if s.got_first_frame {
+                // The one timer serves both waits: it fires at the nearest.
+                let since = *s.waiting_since.get_or_insert(now);
+                let idle = since + s.guards.idle_timeout;
+                s.heartbeat.as_mut().reset(rearmed.min(idle));
                 tokio::select! {
                     biased;
                     item = s.inner.next() => Step::Item(item),
-                    () = s.heartbeat.as_mut() => Step::Ping,
+                    () = s.heartbeat.as_mut() => {
+                        if idle <= rearmed { Step::IdleTimeout } else { Step::Ping }
+                    }
                 }
             } else {
+                s.heartbeat.as_mut().reset(rearmed);
                 tokio::select! {
                     biased;
                     item = s.inner.next() => Step::Item(item),
@@ -1050,6 +1072,7 @@ fn to_event_stream(
         let frame = match step {
             Step::Item(Some(Ok(frame))) => {
                 s.got_first_frame = true;
+                s.waiting_since = None;
                 s.scan_frame(&frame);
                 if s.saw_done {
                     // Clean terminator observed: settle now. A client that
@@ -1061,10 +1084,8 @@ fn to_event_stream(
             }
             Step::Item(Some(Err(e))) => {
                 // Mid-stream provider error: terminal error frame, then done.
-                s.ended = true;
                 let error = GatewayError::from_provider(&s.provider, e);
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
             Step::Item(None) => {
                 s.ended = true;
@@ -1077,17 +1098,25 @@ fn to_event_stream(
                 let error = GatewayError::UpstreamStreamInterrupted {
                     provider: s.provider.clone(),
                 };
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
             Step::Ping => Bytes::from_static(b": ping\n\n"),
-            Step::FirstTokenTimeout => {
+            Step::IdleTimeout => {
                 s.ended = true;
+                if s.saw_done {
+                    // Complete already: the upstream only left it open.
+                    return None;
+                }
+                let error = GatewayError::UpstreamTimeout {
+                    provider: s.provider.clone(),
+                };
+                s.fail(&error)
+            }
+            Step::FirstTokenTimeout => {
                 let error = GatewayError::UpstreamFirstTokenTimeout {
                     provider: s.provider.clone(),
                 };
-                s.settle_accounting(error.http_status());
-                s.terminal_error_frame(&error)
+                s.fail(&error)
             }
         };
         Some((Ok::<Bytes, Infallible>(frame), s))
@@ -1104,7 +1133,62 @@ mod tests {
         StreamGuards {
             first_token_timeout: Duration::from_millis(first_token_ms),
             heartbeat_interval: Duration::from_millis(heartbeat_ms),
+            idle_timeout: Duration::from_secs(300),
         }
+    }
+
+    /// `first` then silence, under a 40 ms idle timeout and a 15 ms heartbeat.
+    async fn stalled_after(first: &'static [u8]) -> Vec<String> {
+        let stalled = stream::iter(vec![Ok(Bytes::from_static(first))])
+            .chain(stream::pending())
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 15)
+        };
+        collect(wrap(stalled, guards).take(20)).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_stalls_ends_with_a_timeout_error() {
+        let out = stalled_after(b"data: {\"x\":1}\n\n").await;
+        assert_eq!(out.len(), 4, "a frame, two pings, the error: {out:?}");
+        assert_eq!(out[1..3], [": ping\n\n", ": ping\n\n"]);
+        assert!(out[3].contains("LM-3005"), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stall_in_the_middle_of_an_event_ends_too() {
+        let out = stalled_after(b"data: {\"x\"").await;
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[1].contains("LM-3005"), "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_upstream_that_never_closes_after_done_ends_cleanly() {
+        let out = stalled_after(b"data: [DONE]\n\n").await;
+        assert!(!out.concat().contains("error"), "{out:?}");
+        assert!(out.len() < 20, "{out:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_stream_is_never_idle_while_frames_arrive() {
+        let slow = stream::iter(0..5)
+            .then(|_| async {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                Ok(Bytes::from_static(b"data: 1\n\n"))
+            })
+            .chain(stream::iter(vec![Ok(Bytes::from_static(
+                b"data: [DONE]\n\n",
+            ))]))
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 60_000)
+        };
+        let out = collect(wrap(slow, guards)).await;
+        assert_eq!(out.len(), 6, "{out:?}");
+        assert!(!out.concat().contains("error"), "{out:?}");
     }
 
     fn drop_guard() -> DropGuard {

@@ -151,6 +151,7 @@ async fn gateway(main: &str, backup: &str, total_ms: u64, first_token_ms: u64) -
         .with_guards(StreamGuards {
             first_token_timeout: Duration::from_millis(first_token_ms),
             heartbeat_interval: Duration::from_secs(60),
+            idle_timeout: Duration::from_secs(300),
         })
         .with_auth(Arc::clone(&runtime))
         .with_max_embedding_inputs(4096)

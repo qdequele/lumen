@@ -720,6 +720,7 @@ fn run(config_path: PathBuf, log: Option<LogHandle>) -> anyhow::Result<()> {
         let guards = lumen_server::StreamGuards {
             first_token_timeout: Duration::from_millis(config.server.first_token_timeout_ms),
             heartbeat_interval: Duration::from_millis(config.server.sse_heartbeat_ms),
+            idle_timeout: Duration::from_millis(config.server.stream_idle_timeout_ms),
         };
         let RegisteredMetrics {
             metrics,
