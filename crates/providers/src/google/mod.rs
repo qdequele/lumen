@@ -2262,20 +2262,30 @@ mod tests {
         assert!(translate_request(&with_schemas(1, &half, format), "google").is_err());
     }
 
+    /// Without references nothing is repeated, so the request's own limits
+    /// are enough.
     #[test]
     fn a_large_set_of_ordinary_tools_is_accepted() {
-        let properties: serde_json::Map<_, _> = (0..15)
+        let properties: serde_json::Map<_, _> = (0..40)
             .map(|i| {
                 let text = "What this argument means, in one ordinary sentence of text.";
+                let kind = if i % 2 == 0 {
+                    json!("string")
+                } else {
+                    json!(["string", "integer", "null"])
+                };
                 (
                     format!("argument_{i}"),
-                    json!({ "type": "string", "description": text }),
+                    json!({ "type": kind, "description": text }),
                 )
             })
             .collect();
-        let tool =
-            json!({ "type": "object", "properties": properties, "required": ["argument_0"] });
-        assert!(translate_request(&with_schemas(256, &tool, None), "google").is_ok());
+        let required: Vec<_> = properties.keys().collect();
+        let tool = json!({ "type": "object", "properties": properties, "required": required,
+            "additionalProperties": false });
+        for tools in [128, 1_000] {
+            assert!(translate_request(&with_schemas(tools, &tool, None), "google").is_ok());
+        }
     }
 
     /// ADR 030: a blocked prompt and a failed generation settle the tokens

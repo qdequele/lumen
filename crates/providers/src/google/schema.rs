@@ -22,12 +22,17 @@ use std::collections::HashSet;
 use lumen_core::ProviderError;
 use serde_json::{json, Map, Value};
 
-/// What the schemas of one request may cost to convert, in units of about one
-/// byte of the result. Definitions that refer to each other several times
-/// grow exponentially once inlined, and a request holds many schemas, so all
-/// of them (every tool's `parameters` and the `response_format`) draw on the
-/// same amount. Everything the conversion reads, writes or moves is charged.
-/// An ordinary property costs about 750: 256 tools of 15 properties fit.
+/// What the conversion may add to the schemas of one request, in units of
+/// about one byte of the result. Definitions that refer to each other several
+/// times grow exponentially once inlined, and a request holds many schemas,
+/// so all of them (every tool's `parameters` and the `response_format`) draw
+/// on the same amount.
+///
+/// Converting each schema of the request once costs nothing: its result is
+/// about as large as what the client sent, which the limits on the body
+/// already bound. Charged are a schema converted again, through a reference,
+/// for everything read and written, what is merged into another schema, and
+/// the branches a list of types becomes.
 const REQUEST_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Charged for each object written: a subschema, or one inside a copied value.
@@ -36,8 +41,7 @@ const SUBSCHEMA: usize = 384;
 /// Charged for each value or map entry, on top of its text.
 const NODE: usize = 96;
 
-/// Deepest nesting of the expanded schema. A schema without references never
-/// gets there: the JSON parser stops first.
+/// Deepest nesting of the expanded schema, far more than an ordinary one has.
 const MAX_DEPTH: usize = 100;
 
 /// Keywords the two APIs share as they are.
@@ -65,7 +69,7 @@ const KEPT: &[&str] = &[
 /// names are never touched and their order is kept.
 ///
 /// # Errors
-/// [`ProviderError::UnsupportedInput`] when the schema costs more than what
+/// [`ProviderError::UnsupportedInput`] when the conversion adds more than what
 /// is left of the request's `budget`, or is deeper than [`MAX_DEPTH`].
 pub(super) fn gemini_schema(
     schema: &Value,
@@ -83,12 +87,19 @@ pub(super) fn gemini_schema(
 }
 
 /// What is left of a request's [`REQUEST_BUDGET`]. One is made per request
-/// and shared by all its schemas.
-pub(super) struct SchemaBudget(usize);
+/// and shared by all its schemas, which must outlive it.
+pub(super) struct SchemaBudget {
+    left: usize,
+    /// The schemas already converted, by address.
+    converted: HashSet<*const Value>,
+}
 
 impl Default for SchemaBudget {
     fn default() -> Self {
-        Self(REQUEST_BUDGET)
+        Self {
+            left: REQUEST_BUDGET,
+            converted: HashSet::new(),
+        }
     }
 }
 
@@ -105,7 +116,10 @@ struct Converter<'a, 'b> {
 
 impl<'a> Converter<'a, '_> {
     fn convert(&mut self, schema: &'a Value) -> Result<Map<String, Value>, ProviderError> {
-        self.charge(SUBSCHEMA)?;
+        let again = !self.budget.converted.insert(std::ptr::from_ref(schema));
+        if again {
+            self.charge(SUBSCHEMA)?;
+        }
         if self.depth > MAX_DEPTH {
             return Err(self.too_large());
         }
@@ -114,7 +128,7 @@ impl<'a> Converter<'a, '_> {
             return Ok(Map::new());
         };
         self.depth += 1;
-        let out = self.convert_object(map);
+        let out = self.convert_object(map, again);
         self.depth -= 1;
         out
     }
@@ -129,8 +143,8 @@ impl<'a> Converter<'a, '_> {
     }
 
     fn charge(&mut self, units: usize) -> Result<(), ProviderError> {
-        let left = self.budget.0.checked_sub(units);
-        self.budget.0 = left.unwrap_or(0);
+        let left = self.budget.left.checked_sub(units);
+        self.budget.left = left.unwrap_or(0);
         left.map(|_| ()).ok_or_else(|| self.too_large())
     }
 
@@ -142,12 +156,12 @@ impl<'a> Converter<'a, '_> {
             "$ref" => value
                 .as_str()
                 .map_or(NODE, |r| r.len() + NODE * r.split('/').count()),
-            // Each type may become a branch of its own.
-            "type" => value_bytes(value) + SUBSCHEMA * value.as_array().map_or(0, Vec::len),
             "properties" => value
                 .as_object()
                 .map_or(NODE, |props| props.keys().map(|k| NODE + k.len()).sum()),
-            "const" | "enum" | "exclusiveMinimum" | "exclusiveMaximum" => value_bytes(value),
+            "type" | "const" | "enum" | "exclusiveMinimum" | "exclusiveMaximum" => {
+                value_bytes(value)
+            }
             kept if KEPT.contains(&kept) => value_bytes(value),
             _ => NODE,
         };
@@ -223,13 +237,18 @@ impl<'a> Converter<'a, '_> {
         Ok(())
     }
 
+    /// `again` when this schema was already converted once: its keywords are
+    /// then charged.
     fn convert_object(
         &mut self,
         map: &'a Map<String, Value>,
+        again: bool,
     ) -> Result<Map<String, Value>, ProviderError> {
         let mut out = Map::new();
         for (key, value) in map {
-            self.charge_keyword(key, value)?;
+            if again {
+                self.charge_keyword(key, value)?;
+            }
             match key.as_str() {
                 "$ref" => {
                     let target = self.convert_ref(value)?;
@@ -290,6 +309,9 @@ impl<'a> Converter<'a, '_> {
         // that type moved into it.
         if out.get("type").is_some_and(Value::is_array) {
             if let Some(Value::Array(types)) = out.shift_remove("type") {
+                // The schema and its list are as large as two branches.
+                let free = if again { 0 } else { 2 };
+                self.charge(SUBSCHEMA * types.len().saturating_sub(free))?;
                 split_types(&mut out, types);
             }
         }
@@ -397,7 +419,10 @@ fn set_type(out: &mut Map<String, Value>, map: &Map<String, Value>, value: &Valu
 fn split_types(out: &mut Map<String, Value>, types: Vec<Value>) {
     let bounds: Vec<(&str, Value)> = ["minimum", "maximum"]
         .into_iter()
-        .filter_map(|bound| Some((bound, out.get(bound)?.clone())))
+        .filter_map(|bound| Some((bound, out.get(bound)?)))
+        // Anything else is no bound: it is moved like the other keywords.
+        .filter(|(_, value)| value.is_number())
+        .map(|(bound, value)| (bound, value.clone()))
         .collect();
     let mut branches = Vec::with_capacity(types.len());
     for t in types {
@@ -732,5 +757,31 @@ mod tests {
             let schema = json!({ "$defs": { "d": def }, "type": "object", "properties": props });
             assert!(gemini_schema(&schema, "google", &mut SchemaBudget::default()).is_err());
         }
+    }
+
+    #[test]
+    fn a_long_list_of_types_is_refused() {
+        // Each would become a branch, many times longer than its name.
+        let types: Vec<_> = (0..100_000).map(|i| format!("t{i}")).collect();
+        let schema = json!({ "type": types });
+        assert!(gemini_schema(&schema, "google", &mut SchemaBudget::default()).is_err());
+    }
+
+    #[test]
+    fn a_definition_is_charged_from_its_second_use() {
+        let text = "x".repeat(REQUEST_BUDGET);
+        let with = |uses: usize| {
+            let props: Map<String, Value> = (0..uses)
+                .map(|i| (format!("p{i}"), json!({ "$ref": "#/$defs/d" })))
+                .collect();
+            json!({ "$defs": { "d": { "description": text } }, "properties": props })
+        };
+        assert!(gemini_schema(&with(1), "google", &mut SchemaBudget::default()).is_ok());
+        assert!(gemini_schema(&with(2), "google", &mut SchemaBudget::default()).is_err());
+        // The next schema of the request is its own.
+        let (one, other) = (with(1), with(1));
+        let mut budget = SchemaBudget::default();
+        assert!(gemini_schema(&one, "google", &mut budget).is_ok());
+        assert!(gemini_schema(&other, "google", &mut budget).is_ok());
     }
 }
