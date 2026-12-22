@@ -26,6 +26,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -91,6 +92,8 @@ pub async fn embeddings(
     // default plain-text rejection); a body over the limit → LM-1002.
     let Json(mut req) = payload.map_err(|e| body_rejection(&e, state.body_limit))?;
 
+    let rescale = image_rescale::Choice::read(&state, &headers)?;
+
     if req.input.is_empty() {
         return Err(GatewayError::InvalidRequest("`input` must not be empty".to_owned()).into());
     }
@@ -155,7 +158,12 @@ pub async fn embeddings(
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
-    let estimated_input = tokens::estimate_embed_input(&req);
+    // Rescaling (ADR 031): what the headers of the inline images say. Remote
+    // ones are not fetched yet, and keep the flat estimate until they are.
+    let models = || decision.attempts.iter().map(|a| a.model_id.as_str());
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models(), &req);
+    let flat_estimate = tokens::estimate_embed_input(&req);
+    let estimated_input = plan.reserve(flat_estimate);
     let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
         0.0
     } else {
@@ -194,6 +202,11 @@ pub async fn embeddings(
     )
     .await?;
 
+    // Fetched images are inline by now, and rescaled like the others.
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models(), &req);
+    let req = Arc::new(req);
+    plan.run(0, &req, &cancel).await;
+
     // Execute across the chain with retries, fallback, circuit breaking and the
     // per-model timeouts. The client's request is shared by reference across
     // attempts, retries and key rotations: the one copy an upstream call needs
@@ -205,8 +218,8 @@ pub async fn embeddings(
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
             let attempt = &decision.attempts[i];
-            let (keys, registry, mark, req, cancel) =
-                (&keys, &*state.registry, &mark, &req, &cancel);
+            let (keys, registry, mark, req, plan, cancel) =
+                (&keys, &*state.registry, &mark, &req, &plan, &cancel);
             // A split request retries a failed sub-batch within this link's
             // retry policy: off when the policy allows no retry (ADR 005).
             let sub_batch_retry =
@@ -217,8 +230,10 @@ pub async fn embeddings(
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    plan.run(i, req, cancel).await;
                     mark.mark();
-                    let mut attempt_req = req.clone();
+                    let mut attempt_req = EmbedRequest::clone(req);
+                    plan.apply(i, &mut attempt_req);
                     attempt.apply(&mut attempt_req);
                     link.upstream_id.clone_into(&mut attempt_req.model);
                     embed_upstream(provider.as_ref(), attempt_req, cancel, sub_batch_retry).await
@@ -244,6 +259,16 @@ pub async fn embeddings(
     accounting.set_route(route, decision.account);
     let billable = matches!(served, Served::Platform);
 
+    // What was sent, for the accounting: the rescaled images when there are.
+    let sent = Sent {
+        req: &req,
+        media: plan.sent(executed.index, &*req).map_or_else(
+            || lumen_core::measure_media(&req.input),
+            lumen_core::measure_media_urls,
+        ),
+        non_text: plan.estimate(executed.index, tokens::estimate_embed_non_text(&req)),
+    };
+
     let mut response = match completion {
         // The upstream body already is the client's answer: usage reported,
         // every vector in the requested encoding. It is forwarded as the
@@ -255,7 +280,7 @@ pub async fn embeddings(
                 accounting,
                 &pricing,
                 &executed.model_used,
-                &req,
+                sent,
                 (tokens_in, false),
                 billable,
             );
@@ -275,7 +300,7 @@ pub async fn embeddings(
     let (tokens_in, estimated) = if response.usage.prompt_tokens > 0 {
         (u64::from(response.usage.prompt_tokens), false)
     } else {
-        (estimated_input, true)
+        (plan.estimate(executed.index, flat_estimate), true)
     };
     if estimated {
         // Surface the estimate in the response too (flagged, per ADR 003).
@@ -288,7 +313,7 @@ pub async fn embeddings(
         accounting,
         &pricing,
         &executed.model_used,
-        &req,
+        sent,
         (tokens_in, estimated),
         billable,
     );
@@ -349,6 +374,17 @@ async fn embed_upstream(
     Ok(completion)
 }
 
+/// What the serving attempt sent, for the accounting.
+struct Sent<'a> {
+    /// The client's request.
+    req: &'a EmbedRequest,
+    /// M9: the images sent. They are all `data:` URIs by then (resolved
+    /// before execution), so they were measured with no I/O.
+    media: lumen_core::MediaUsage,
+    /// The part of the input estimate that is not text.
+    non_text: u64,
+}
+
 /// Close the embed accounting record: inline for upstream-reported or
 /// heuristic counts; deferred to a background refinement task when the opt-in
 /// accurate tokenizer refines this model (ADR 003). The deferred task recounts
@@ -360,13 +396,15 @@ fn finish_embed(
     mut accounting: Accounting,
     pricing: &std::sync::Arc<crate::pricing::CostTable>,
     model_used: &str,
-    req: &lumen_core::EmbedRequest,
+    sent: Sent<'_>,
     (tokens_in, estimated): (u64, bool),
     billable: bool,
 ) {
-    // M9: media accounting. `req.input`'s image parts are now `data:` URIs
-    // (resolved before execution), so this measures decoded bytes with no I/O.
-    let media = lumen_core::measure_media(&req.input);
+    let Sent {
+        req,
+        media,
+        non_text,
+    } = sent;
 
     if estimated && state.token_counter().refines(model_used) {
         accounting.mark_completed();
@@ -375,7 +413,6 @@ fn finish_embed(
         let texts: Vec<String> = req.input.iter().map(str::to_owned).collect();
         // The recount covers the text only: images and pre-tokenized ids keep
         // their estimate, so an image-only item is not refined down to zero.
-        let non_text = tokens::estimate_embed_non_text(req);
         let pricing_task = pricing.clone();
         tokio::spawn(async move {
             let refined = counter

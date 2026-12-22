@@ -225,6 +225,7 @@ async fn spawn_admin_with_reloader() -> Harness {
         webhooks: None,
         auth_runtime: None,
         image_fetch: None,
+        image_rescale: None,
         token_counter: None,
         health: Some(Arc::clone(&health)),
         team_pools: None,

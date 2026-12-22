@@ -150,6 +150,9 @@ duration_suboptimal_units = "allow"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# Unwinding, so that a panic in an image decoder can be contained (ADR 031,
+# section 8). Any other panic still aborts the process, from the panic hook:
+# see `install_panic_abort_hook` in crates/telemetry.
+panic = "unwind"
 strip = true
 opt-level = 3

@@ -129,6 +129,7 @@ async fn spawn() -> H {
         webhooks: None,
         auth_runtime: None,
         image_fetch: None,
+        image_rescale: None,
         token_counter: None,
         health: None,
         team_pools: None,

@@ -35,6 +35,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::resilience::routing_headers;
 use crate::state::AppState;
 
@@ -96,21 +97,19 @@ impl ImageJob {
         }
     }
 
-    /// Call `provider` with a copy of the request carrying `upstream_id`.
+    /// Call `provider` with this copy of the request, carrying `upstream_id`.
     async fn call(
-        &self,
+        self,
         provider: &dyn ImageProvider,
         upstream_id: &str,
         cancel: CancellationToken,
     ) -> Result<ImageResponse, ProviderError> {
         match self {
-            Self::Generate(r) => {
-                let mut r = r.clone();
+            Self::Generate(mut r) => {
                 upstream_id.clone_into(&mut r.model);
                 provider.generate_image(r, cancel).await
             }
-            Self::Edit(r) => {
-                let mut r = r.clone();
+            Self::Edit(mut r) => {
                 upstream_id.clone_into(&mut r.model);
                 provider.edit_image(r, cancel).await
             }
@@ -159,6 +158,11 @@ async fn run(
     mark: &UpstreamMark,
     job: ImageJob,
 ) -> Result<Response, ApiError> {
+    // Generation takes no image, so the header means nothing there.
+    let rescale = match job {
+        ImageJob::Edit(_) => image_rescale::Choice::read(&state, headers)?,
+        ImageJob::Generate(_) => None,
+    };
     // A deprecated bare id resolves to its `provider/model` id. An account
     // key also resolves its account's own virtual models (ADR 022), a
     // project key its project's (ADR 029).
@@ -200,7 +204,12 @@ async fn run(
     // output, so the reservation covers it: the request's own cap per image,
     // or a default, times `n`. Settled to the real count below.
     let pricing = state.pricing();
-    let estimated_input = job.estimated_input();
+    // Rescaling (ADR 031), planned from the image headers alone.
+    let models = decision.attempts.iter().map(|a| a.model_id.as_str());
+    let plan = RescalePlan::new(&state, rescale.as_ref(), models, &job);
+    let job = Arc::new(job);
+    let flat_estimate = job.estimated_input();
+    let estimated_input = plan.reserve(flat_estimate);
     let reserved_output = reserved_output_tokens(job.extra(), job.count());
     // A primary served by the group's own keys (BYOK) reserves no cost.
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
@@ -234,6 +243,7 @@ async fn run(
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
+    plan.run(0, &job, &cancel).await;
 
     // The client's request is shared by reference across attempts; the one
     // copy an upstream call needs is made when a provider is about to be
@@ -243,15 +253,19 @@ async fn run(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
-            let (keys, registry, job, cancel) = (&keys, &*state.registry, &job, &cancel);
+            let (keys, registry, job, plan, cancel) =
+                (&keys, &*state.registry, &job, &plan, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::ImageProvider>>| async move {
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    plan.run(i, job, cancel).await;
                     mark.mark();
-                    job.call(provider.as_ref(), &link.upstream_id, cancel.clone())
+                    let mut copy = ImageJob::clone(job);
+                    plan.apply(i, &mut copy);
+                    copy.call(provider.as_ref(), &link.upstream_id, cancel.clone())
                         .await
                 };
                 keys.attempt(
@@ -274,7 +288,7 @@ async fn run(
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);
 
-    let usage = settle_usage(&response, estimated_input);
+    let usage = settle_usage(&response, plan.estimate(executed.index, flat_estimate));
     response.usage = Some(usage);
     // Tokens at the token prices, plus the per-image price for vendors that
     // bill by image (a model sets whichever its vendor uses).

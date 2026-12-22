@@ -54,6 +54,7 @@ use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
 use crate::error::{body_rejection, ApiError};
 use crate::facts::Facts;
+use crate::image_rescale::{self, RescalePlan};
 use crate::pricing::DEFAULT_RESERVED_OUTPUT_TOKENS;
 use crate::resilience::routing_headers;
 use crate::state::{AppState, StreamGuards};
@@ -82,6 +83,8 @@ pub async fn chat(
     // is only found over the limit while it is read, so it surfaces here as a
     // 413 rejection, mapped to the same `LM-1002`.
     let Json(mut req) = payload.map_err(|e| body_rejection(&e, state.body_limit))?;
+
+    let rescale = image_rescale::Choice::read(&state, &headers)?;
 
     if req.messages.is_empty() {
         return Err(GatewayError::InvalidRequest("`messages` must not be empty".to_owned()).into());
@@ -136,7 +139,13 @@ pub async fn chat(
     // Links served from a team pool get their own breaker (ADR 018).
     keys.scope_links(&state.registry, &mut links);
     let pricing = state.pricing();
-    let estimated_input = tokens::estimate_chat_prompt(&req);
+    // Rescaling (ADR 031) is planned here from the image headers alone, so
+    // that the reservation describes the images that will be sent.
+    let models = decision.attempts.iter().map(|a| a.model_id.as_str());
+    let rescale = RescalePlan::new(&state, rescale.as_ref(), models, &req);
+    let req = Arc::new(req);
+    let flat_estimate = tokens::estimate_chat_prompt(&req);
+    let estimated_input = rescale.reserve(flat_estimate);
     let reserved_output = reserved_output_tokens(&decision, &req);
     let estimated_cost = if keys.has_usable_pool(&chain[0].route.provider_name) {
         0.0
@@ -162,6 +171,10 @@ pub async fn chat(
     let cancel = CancellationToken::new();
     let guard = cancel.clone().drop_guard();
 
+    // The primary's images, outside its timeouts; a fallback with another
+    // limit does its own when its turn comes.
+    rescale.run(0, &req, &cancel).await;
+
     let ctx = ChatExec {
         state: &state,
         chain: &chain,
@@ -170,7 +183,8 @@ pub async fn chat(
         exec,
         cancel: &cancel,
         req: &req,
-        estimated_input,
+        rescale: &rescale,
+        flat_estimate,
         mark: &mark,
         keys: &keys,
     };
@@ -384,16 +398,24 @@ struct ChatExec<'a> {
     decision: &'a lumen_router::virtual_models::Decision,
     exec: lumen_router::executor::ExecConfig,
     cancel: &'a CancellationToken,
-    req: &'a ChatRequest,
-    estimated_input: u64,
+    req: &'a Arc<ChatRequest>,
+    rescale: &'a RescalePlan,
+    /// The input estimate with every image at the flat rate: see
+    /// [`estimated_input`](Self::estimated_input).
+    flat_estimate: u64,
     mark: &'a UpstreamMark,
     keys: &'a RequestKeys,
 }
 
 impl ChatExec<'_> {
+    /// The input estimate of what link `i` sends.
+    fn estimated_input(&self, i: usize) -> u64 {
+        self.rescale.estimate(i, self.flat_estimate)
+    }
+
     /// The request one upstream call sends for link `i`: the client's request
     /// with that attempt's overrides (ADR 014) and the link's upstream model
-    /// id. `stream` is forced on for the streaming path and left as the
+    /// id, its images rescaled. `stream` is forced on for the streaming path and left as the
     /// client sent it otherwise.
     ///
     /// This is the only deep copy of the request on the request path. The
@@ -401,8 +423,10 @@ impl ChatExec<'_> {
     /// and key rotation; a copy is made here, when a provider is about to be
     /// called, because [`ChatProvider`] takes its request by value (providers
     /// rewrite and consume it).
-    fn attempt_request(&self, i: usize, stream: bool) -> ChatRequest {
-        let mut req = self.req.clone();
+    async fn attempt_request(&self, i: usize, stream: bool) -> ChatRequest {
+        self.rescale.run(i, self.req, self.cancel).await;
+        let mut req = ChatRequest::clone(self.req);
+        self.rescale.apply(i, &mut req);
         self.decision.attempts[i].apply(&mut req);
         if stream {
             req.stream = true;
@@ -447,8 +471,8 @@ async fn chat_streaming(
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    let req = ctx.attempt_request(i, true).await;
                     mark.mark();
-                    let req = ctx.attempt_request(i, true);
                     let stream = provider.chat_stream_bytes(req, cancel.clone()).await?;
                     lumen_router::peek::peek_first_frame(stream, provider_name, cancel).await
                 };
@@ -480,7 +504,7 @@ async fn chat_streaming(
     let deadline = tokio::time::Instant::now() + ctx.exec.first_token;
     let stream_accounting = StreamAccounting::new(
         accounting,
-        ctx.estimated_input,
+        ctx.estimated_input(executed.index),
         matches!(served, Served::Platform),
     );
     let body = Body::from_stream(to_event_stream(
@@ -526,8 +550,8 @@ async fn chat_non_streaming(
                     let provider = provider.ok_or_else(|| ProviderError::Unavailable {
                         provider: provider_name.to_owned(),
                     })?;
+                    let req = ctx.attempt_request(i, false).await;
                     mark.mark();
-                    let req = ctx.attempt_request(i, false);
                     provider.chat_completion(req, cancel.clone()).await
                 };
                 keys.attempt(
@@ -567,8 +591,8 @@ async fn chat_non_streaming(
                 .into_response()
         }
         ChatCompletion::Typed(mut response) => {
-            let cost =
-                settle_non_streaming(ctx, accounting, &served_model, &mut response, billable);
+            let served = (executed.index, served_model.as_str());
+            let cost = settle_non_streaming(ctx, accounting, served, &mut response, billable);
             insert_cost_header(&mut headers, cost, billable);
             (headers, Json(response)).into_response()
         }
@@ -624,7 +648,7 @@ fn settle_reported(
 fn settle_non_streaming(
     ctx: &ChatExec<'_>,
     accounting: Accounting,
-    client_model: &str,
+    (index, client_model): (usize, &str),
     response: &mut lumen_core::ChatResponse,
     billable: bool,
 ) -> f64 {
@@ -636,7 +660,7 @@ fn settle_non_streaming(
     }
 
     // Upstream reported nothing: the envelope gets the inline heuristic.
-    let tokens_in = ctx.estimated_input;
+    let tokens_in = ctx.estimated_input(index);
     let tokens_out: u64 = response
         .choices
         .iter()
@@ -667,7 +691,7 @@ fn settle_non_streaming(
         defer_chat_refinement(
             ctx,
             accounting,
-            client_model,
+            (index, client_model),
             (tokens_in, tokens_out),
             response,
             billable,
@@ -715,7 +739,7 @@ fn insert_cost_header(headers: &mut HeaderMap, cost_usd: f64, billable: bool) {
 fn defer_chat_refinement(
     ctx: &ChatExec<'_>,
     mut accounting: Accounting,
-    client_model: &str,
+    (index, client_model): (usize, &str),
     heuristic: (u64, u64),
     response: &lumen_core::ChatResponse,
     billable: bool,
@@ -741,9 +765,11 @@ fn defer_chat_refinement(
         .iter()
         .filter_map(|c| c.message.content.as_ref().map(|c| c.text()))
         .collect();
-    // The recount covers the text only: images keep their flat estimate, so
+    // The recount covers the text only: images keep their estimate, so
     // a vision prompt is not refined down to its text (as for embeddings).
-    let non_text = tokens::estimate_chat_non_text(ctx.req);
+    let non_text = ctx
+        .rescale
+        .estimate(index, tokens::estimate_chat_non_text(ctx.req));
     tokio::spawn(async move {
         let (refined_in, refined_out) = counter
             .refine_chat(&model, message_texts, output_text)

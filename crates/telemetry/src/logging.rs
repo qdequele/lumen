@@ -64,7 +64,7 @@ const FLUSH_POLL: Duration = Duration::from_millis(5);
 ///
 /// It is not dropped when the process ends through `std::process::exit` or an
 /// aborting panic. For the panic case, pass [`LogGuard::handle`] to
-/// [`install_panic_flush_hook`]; lines still queued at a
+/// [`install_panic_abort_hook`]; lines still queued at a
 /// `std::process::exit` are lost.
 #[must_use = "dropping the guard stops the log writer thread; hold it until the process exits"]
 #[derive(Debug)]
@@ -79,7 +79,7 @@ impl LogGuard {
     }
 
     /// A handle on the same writer, for the places that outlive a borrow of
-    /// the guard: the panic hook (see [`install_panic_flush_hook`]).
+    /// the guard: the panic hook (see [`install_panic_abort_hook`]).
     pub fn handle(&self) -> LogHandle {
         self.handle.clone()
     }
@@ -241,31 +241,39 @@ impl Collector for DroppedLinesCollector {
     }
 }
 
-/// Make a panic flush the log queue before the process aborts.
+/// Make a panic end the process, the log queue flushed first, unless
+/// `contained` says the panicking thread catches its own panics.
 ///
-/// The release profile builds with `panic = "abort"`, so a panic ends the
-/// process without unwinding: the [`LogGuard`] in `main` is never dropped,
-/// and without this hook the lines queued just before the crash (the ones
-/// that explain it) would be lost. The hook first runs the hook that was
-/// installed before it (the default one prints the panic message to stderr),
-/// then calls [`LogHandle::flush`], whose wait is bounded.
+/// A panic is a bug, and a gateway that keeps running after one may hold
+/// broken state: the process stops, as it does with `panic = "abort"`. The
+/// release profile unwinds only so that image decoders, which run on
+/// untrusted files, can be the exception (ADR 031, section 8).
 ///
-/// Call it once, from `main`, right after [`init_logging`]. It does nothing
-/// in a build where panics unwind (dev and test profiles): there a panic
-/// inside a task is caught and the process keeps running, so stopping the
-/// log writer would silence every later line.
-pub fn install_panic_flush_hook(handle: LogHandle) {
-    if cfg!(panic = "abort") {
-        set_panic_flush_hook(handle);
-    }
+/// The hook first runs the hook installed before it (the default one prints
+/// the panic message to stderr), then calls [`LogHandle::flush`], whose wait
+/// is bounded: the abort never drops the [`LogGuard`] in `main`, and the lines
+/// queued just before the crash are the ones that explain it.
+///
+/// Call it once, from `main`, right after [`init_logging`], and in release
+/// builds only: in a dev build a panic inside a task is caught by the runtime
+/// and the process keeps running.
+pub fn install_panic_abort_hook(handle: Option<LogHandle>, contained: fn() -> bool) {
+    set_panic_hook(handle, contained, std::process::abort);
 }
 
-/// Chain a hook that flushes `handle` after the current panic hook.
-fn set_panic_flush_hook(handle: LogHandle) {
+/// Chain a hook that flushes `handle` and calls `end` after the current
+/// panic hook, unless the panic is `contained`.
+fn set_panic_hook<T: 'static>(handle: Option<LogHandle>, contained: fn() -> bool, end: fn() -> T) {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
-        handle.flush();
+        if contained() {
+            return;
+        }
+        if let Some(handle) = &handle {
+            handle.flush();
+        }
+        end();
     }));
 }
 
@@ -490,15 +498,44 @@ mod tests {
         emit(writer, 10);
         sink.open();
 
-        // Installed unconditionally here: the public entry point only does
-        // so when a panic aborts, which a test build does not.
-        set_panic_flush_hook(guard.handle());
+        // Without the abort, which would end the test run.
+        set_panic_hook(Some(guard.handle()), || false, || ());
         let panicked = std::thread::spawn(|| panic!("boom")).join();
         assert!(panicked.is_err());
 
         // The guard is still alive: only the hook can have stopped the writer.
         assert!(guard.handle().is_stopped());
         assert_eq!(sink.lines().len(), 11);
+    }
+
+    /// Run in a child process: the hook is global, and one case aborts.
+    #[test]
+    fn a_contained_panic_lets_the_process_live_and_any_other_ends_it() {
+        const CASE: &str = "LUMEN_TEST_PANIC_CASE";
+        if let Ok(case) = std::env::var(CASE) {
+            let contained: fn() -> bool = if case == "contained" {
+                || true
+            } else {
+                || false
+            };
+            install_panic_abort_hook(None, contained);
+            assert!(std::panic::catch_unwind(|| panic!("boom")).is_err());
+            return;
+        }
+        let run = |case: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::tests::a_contained_panic_lets_the_process_live_and_any_other_ends_it",
+                ])
+                .env(CASE, case)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(run("contained"));
+        assert!(!run("other"));
     }
 
     #[test]
