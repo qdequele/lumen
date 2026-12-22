@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chat::{enable_stream_usage, single_shot_stream};
 use crate::http::{open_stream, post_json};
+use crate::passthrough::guard_errors;
 
 mod content;
 pub mod ocr;
@@ -175,6 +176,7 @@ impl ChatProvider for MistralProvider {
             &cancel,
         )
         .await?;
+        let bytes = guard_errors(bytes, &self.provider_name);
         Ok(content::normalize_stream(bytes))
     }
 }

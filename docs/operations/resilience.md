@@ -24,7 +24,8 @@ total timeout is not started: in both cases the upstream error is returned
 While streaming, commitment happens at the **first content
 frame**, not at the open: after the upstream opens (2xx + headers), the
 gateway peeks the first frame before committing. An upstream that opens
-`200` then errors or closes before delivering any content still retries and
+`200` then errors (also with an `error` event in the stream), sends nothing
+but comments, or closes before delivering any content still retries and
 falls over, charging the circuit breaker like an open failure, instead of
 surfacing a terminal SSE error frame - so an immediately-dead stream is
 still retried even though it opened. Once the first content frame reaches

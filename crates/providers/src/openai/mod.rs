@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::chat::{enable_stream_usage, single_shot_stream};
 use crate::http::{open_stream, post_json};
+use crate::passthrough::guard_errors;
 
 /// Default OpenAI API base (includes the `/v1` prefix).
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
@@ -207,11 +208,11 @@ impl ChatProvider for OpenAiProvider {
     ) -> Result<BoxStream<'static, Result<Bytes, ProviderError>>, ProviderError> {
         // Zero-copy passthrough: OpenAI already speaks OpenAI SSE, so forward
         // the upstream body bytes verbatim (framing + `[DONE]`), no per-chunk
-        // serde round trip. See ADR 004.
+        // serde round trip. See ADR 004. An in-stream error is an error.
         enable_stream_usage(&mut req);
         self.prepare_roles(&mut req);
         let url = format!("{}/chat/completions", self.base_url);
-        open_stream(
+        let bytes = open_stream(
             &self.client,
             &url,
             &req,
@@ -219,6 +220,7 @@ impl ChatProvider for OpenAiProvider {
             &self.provider_name,
             &cancel,
         )
-        .await
+        .await?;
+        Ok(guard_errors(bytes, &self.provider_name))
     }
 }

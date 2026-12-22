@@ -401,3 +401,23 @@ one more reason a provider call takes longer, not a second resilience layer.
 - Still open: the upstream usage of a failed executor attempt is lost to
   accounting (the sub-responses of an attempt that fails for good are
   dropped). Partial results stay rejected for v1.
+
+## Amendment 2026-12-22 - what counts as the first content frame
+
+For an upstream that speaks OpenAI SSE the peeked item was a raw transport
+chunk, so any byte committed the response: a comment sent while the request
+waits in the upstream's queue, or an `error` event.
+
+- **Decision.** The providers that forward bytes (`openai` and the hosts that
+  speak its format, `azure`, `mistral`) release nothing before the first
+  complete event with data. Comments sent before it are held, then forwarded
+  as they came; past 8 KiB they are dropped. A stream of comments alone is an
+  empty stream.
+- An event with a top-level `error` is the provider error the same answer
+  would be outside a stream (status from its `code`, `status` or `type`, else
+  500). First in the stream, it is a pre-commit failure: retry, fallback,
+  breaker.
+- **Consequence.** An upstream that queues a request for longer than
+  `first_token_timeout_ms` while sending comments now times out (`LM-3011`)
+  and fails over, instead of holding the request until it answers. Raise the
+  provider's `first_token_timeout_ms` for a host with a long queue.
