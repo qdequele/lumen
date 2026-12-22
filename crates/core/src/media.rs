@@ -60,19 +60,29 @@ impl MediaUsage {
 /// (should not occur post-resolve) is counted with 0 bytes and type `unknown`.
 #[must_use]
 pub fn measure_media(input: &EmbedInput) -> MediaUsage {
-    let mut usage = MediaUsage::default();
     let EmbedInput::Multi(items) = input else {
-        return usage;
+        return MediaUsage::default();
     };
-    for item in items {
-        if let EmbedItem::Parts(parts) = item {
-            for part in parts {
-                if let Some(image) = part.image() {
-                    let (media_type, bytes) = measure_data_uri(&image.url);
-                    usage.add(media_type, bytes);
-                }
-            }
-        }
+    measure_media_urls(
+        items
+            .iter()
+            .filter_map(|item| match item {
+                EmbedItem::Parts(parts) => Some(parts),
+                EmbedItem::Text(_) => None,
+            })
+            .flatten()
+            .filter_map(|part| part.image().map(|image| image.url.as_str())),
+    )
+}
+
+/// [`measure_media`] over the image URLs themselves, for a request whose
+/// images are not sent as received (ADR 031).
+#[must_use]
+pub fn measure_media_urls<'a>(urls: impl Iterator<Item = &'a str>) -> MediaUsage {
+    let mut usage = MediaUsage::default();
+    for url in urls {
+        let (media_type, bytes) = measure_data_uri(url);
+        usage.add(media_type, bytes);
     }
     usage
 }

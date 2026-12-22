@@ -61,6 +61,32 @@ pub fn estimate_image_tokens(detail: Option<&str>) -> u64 {
     }
 }
 
+/// [`estimate_image_tokens`] for an image whose size in pixels is known (ADR
+/// 031): OpenAI's tile formula, the one [`DEFAULT_IMAGE_TOKENS`] is an
+/// instance of. The image is fitted into 2048x2048, then to 768 px on its
+/// short side (never enlarged), then cut into 512 px tiles.
+#[must_use]
+pub fn estimate_sized_image_tokens(detail: Option<&str>, width: u32, height: u32) -> u64 {
+    if detail == Some("low") {
+        return LOW_DETAIL_IMAGE_TOKENS;
+    }
+    let (long, short) = (
+        u64::from(width.max(height)).max(1),
+        u64::from(width.min(height)).max(1),
+    );
+    // Both steps multiply by a fraction at most 1: keep the smaller one.
+    let (num, den) = if long * 768 > short * 2048 {
+        (2048, long)
+    } else {
+        (768, short)
+    };
+    let tiles = |side: u64| {
+        let scaled = if num < den { side * num / den } else { side };
+        scaled.max(1).div_ceil(512)
+    };
+    LOW_DETAIL_IMAGE_TOKENS + 170 * tiles(long) * tiles(short)
+}
+
 /// Sum the per-image token estimate over every image part of one message's
 /// content. Text parts and non-image `extra` payloads contribute nothing
 /// here (see [`estimate_text`] for the text side).
@@ -565,6 +591,21 @@ mod tests {
             estimate_chat_prompt(&req),
             PER_MESSAGE_OVERHEAD + DEFAULT_IMAGE_TOKENS
         );
+    }
+
+    #[test]
+    fn a_sized_image_follows_the_tile_formula() {
+        let sized = |w, h| estimate_sized_image_tokens(None, w, h);
+        assert_eq!(sized(1024, 1024), estimate_image_tokens(None));
+        // The two examples of OpenAI's documentation.
+        assert_eq!(sized(2048, 4096), 1105);
+        assert_eq!(estimate_sized_image_tokens(Some("low"), 4096, 8192), 85);
+        // Never enlarged, never zero, and no overflow.
+        assert_eq!(sized(512, 512), 255);
+        assert_eq!(sized(300, 100), 255);
+        assert_eq!(sized(0, 0), 255);
+        assert_eq!(sized(u32::MAX, 1), 85 + 170 * 4);
+        assert_eq!(sized(u32::MAX, u32::MAX), 765);
     }
 
     #[test]

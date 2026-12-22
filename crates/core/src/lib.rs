@@ -55,7 +55,7 @@ pub use error::{
     BudgetScope, ErrorBody, ErrorEnvelope, ErrorType, GatewayError, ProviderError, QuotaKind,
 };
 pub use image::{ImageData, ImageEditRequest, ImageInput, ImageRequest, ImageResponse, ImageUsage};
-pub use media::{measure_media, MediaTypeUsage, MediaUsage};
+pub use media::{measure_media, measure_media_urls, MediaTypeUsage, MediaUsage};
 pub use ocr::{
     DocumentKind, DocumentSource, InlineDocument, OcrDocument, OcrInputSupport, OcrPage, OcrPrompt,
     OcrRequest, OcrResponse, OcrUsage, OcrUsageInfo, PageSelection,
