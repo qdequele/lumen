@@ -98,6 +98,9 @@ All notable changes to LUMEN are documented here. The format is based on
 - Requests in flight together are spread over the keys of a pool.
 - A pool of one platform key retries a rate-limited call with backoff, as a
   configured key does.
+- The duration of a WAV file is computed from its sample rate, channels and
+  sample size, the values a decoder reads; a WAV holding a compressed codec is
+  timed by its size.
 
 ## [0.16.0] - 2026-12-17
 

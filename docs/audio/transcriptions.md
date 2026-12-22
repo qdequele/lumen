@@ -145,7 +145,8 @@ the audio duration as a second dimension:
 - **seconds**: the upstream's (Whisper's `seconds`, the verbose `duration`
   the Whisper hosts are always asked for,
   Mistral's `prompt_audio_seconds`, the end of ElevenLabs' last word), else
-  read from the file: exact for WAV, otherwise its size at 16 000 bytes per
+  read from the file: exact for an uncompressed WAV (from its sample rate,
+  channels and sample size), otherwise its size at 16 000 bytes per
   second (a 128 kbit/s stream);
 - **input tokens**: the upstream's, else 1 000 per minute of audio plus the
   prompt;
