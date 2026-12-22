@@ -236,6 +236,7 @@ running when it ends is cut: its connection is closed, its provider call is
 cancelled, and what it used so far is settled and logged with status `499`
 ([ADR 030](../adr/030-settling-unfinished-calls.md)). A clean stop can then
 spend up to 8 more seconds settling and writing the final accounting below.
+That is 38 seconds at most, and 45 leaves some headroom.
 Tune your supervisor against the whole path: systemd `TimeoutStopSec=45`
 (the unit above), Kubernetes `terminationGracePeriodSeconds: 45`. A
 supervisor that kills sooner turns graceful restarts into the crash case
@@ -245,9 +246,9 @@ Accounting across a stop, when auth is enabled:
 
 - **Clean shutdown attempts a final accounting flush with a bounded wait.**
   After the drain, the gateway waits up to 3 seconds for the requests it cut
-  and for background token recounts to settle, performs a final budget
-  flush, then waits up to 5 seconds for the last usage-event delivery and
-  for the usage-log writer to drain its channel.
+  and for background token recounts to settle. It then has 5 seconds, all
+  steps together, for a final budget flush, the last usage-event delivery and
+  the usage-log writer to drain its channel.
   Usage rows still in the channel when the wait expires are lost, as are
   rows from database write failures (both logged as warnings rather than
   blocking exit). In the common case, a clean shutdown loses no accounting.

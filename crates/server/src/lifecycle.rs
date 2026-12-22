@@ -14,7 +14,7 @@ use tokio_util::task::TaskTracker;
 
 /// How long [`serve`] waits, past the drain deadline, for the connections it
 /// closed to end their requests.
-const CUT_TIMEOUT: Duration = Duration::from_secs(1);
+pub const CUT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Wrap the accept loop so every accepted client socket gets `TCP_NODELAY`.
 ///

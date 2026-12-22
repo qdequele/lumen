@@ -49,8 +49,8 @@ All notable changes to LUMEN are documented here. The format is based on
   rules that serve requests with tools.
 - At the end of the 30 s shutdown drain, the requests still running are closed
   and settled before the final accounting write. A clean stop can take up to
-  8 s after the drain: set the supervisor's stop timeout to 45 s (it was
-  documented as 40).
+  8 s after the drain, 38 s in all: set the supervisor's stop timeout to 45 s
+  (it was documented as 40).
 - **Provider key pools bench a key only for what it was refused**
   ([ADR 019](docs/adr/019-platform-provider-key-pools.md), team and platform
   pools). A 429 sets the key aside for the model asked for, during the
