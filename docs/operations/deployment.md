@@ -177,7 +177,13 @@ read error keeps the previous snapshot rather than stripping a working key.
 In-flight requests are unaffected. If the new config is invalid, it is
 **rejected** - the old config keeps serving, and
 `lumen_config_reload_failures_total` increments so the failed reload is
-visible in your dashboards.
+visible in your dashboards. Team and platform provider keys are not part of
+the document, so their changes apply even then.
+
+The file watch follows a config path that is a symlink: swapping a link on the
+way (what a Kubernetes ConfigMap update does) or editing the file it leads to
+both reload. If the file cannot be watched at all, the gateway logs it at boot
+and keeps reloading on `SIGHUP` and on admin writes.
 
 The **boot layer** stays boot-time only and needs a real restart:
 `[server]` (bind address, body limit, stream timeouts), `log_format`,

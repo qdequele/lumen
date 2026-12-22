@@ -29,9 +29,59 @@ All notable changes to LUMEN are documented here. The format is based on
 - `GET /admin/config/virtual_models/{id}/plan` expands a virtual model that
   is reached several times once; its other targets carry `"repeated": true`
   instead of `plan`.
+- **Key and group bodies refuse unknown fields.** A create, patch or grant of a
+  key or a group with a field Lumen does not know is `400 LM-1001` instead of
+  succeeding without it. Upgrade note: a client that sends extra fields must
+  stop.
+- A path called with a method it does not take answers `405 LM-1005` (new
+  code) in the usual error envelope, with the `Allow` header.
+- `POST /admin/groups` for a project that already has a live project group
+  under the same parent answers `200` with that group, unchanged, so a create
+  whose answer was lost can be sent again.
+- `x-request-id` is kept only when it is 1 to 128 characters of
+  `[A-Za-z0-9._-]`; anything else is replaced with a generated id.
+- **Team keys fail closed at boot.** A stored team or platform key that cannot
+  be decrypted (sealed with another master key) keeps its place in its pool and
+  serves nothing, so its team is not served on the platform's key unless it
+  turned the fallback on; the log names the key's id. If the key tables cannot
+  be read at all, the gateway refuses to start.
+- `PUT /admin/provider-keys/{name}` refuses, with `400 LM-1001`, a key the
+  provider's kind cannot use (service-account credentials that do not parse),
+  and config writes are validated with the stored keys a restart would use.
+- Migration 0024 adds an index on `usage_log (group_id, ts)`: account and
+  project usage reports read only their time window. It is built at the first
+  boot, in time proportional to the usage log.
 
 ### Fixed
 
+- An admin write runs to its end when the client disconnects, so the running
+  gateway always matches what was stored. Deleting a key or a team key again
+  also evicts it if it was still live.
+- Team and platform key changes, and the fallback switch, are live before the
+  call answers, and apply even while the config document is invalid. They
+  cannot be undone by a reload in progress, nor land in a group that was
+  deleted meanwhile (`404`).
+- Two writes that disable the same key at once send one `key.disabled` event,
+  and concurrent `/admin/webhooks` writes always end on the stored settings.
+- `total_timeout_ms` and the global `connect_timeout_ms` above their boot value
+  are honoured after a reload, and a provider's longer `total_timeout_ms` is no
+  longer cut at the global one.
+- A config file that cannot be watched no longer turns off reloads by `SIGHUP`
+  and by admin writes, and a config reached through a symlink (a Kubernetes
+  ConfigMap) reloads when the link or its target changes.
+- A blank `api_key_env` variable counts as unset, so the stored key is used.
+- `accurate` token counting handles very long runs of the same kind of
+  character, whitespace included, in linear time.
+- Upstream error messages in the logs leave out signed URLs, and webhook log
+  lines name only the receiver's scheme, host and port.
+- An embeddings request refused while fetching its images is counted in the
+  metrics and the usage log like any other failure.
+- Multipart `/v1/images/edits`: the API's string fields (`prompt`, `user`,
+  `size`...) are forwarded exactly as sent.
+- Docs: the statuses of the admin routes in `openapi.yaml`, what a usage row's
+  `cost` leaves out, how to end a scheduled usage export, what
+  `--check-config` does not cover in db mode, and the event units and lease
+  formula of the Lab integration.
 - Memory use of split embedding requests and of reranking through a decision
   model no longer grows with the number of upstream calls: each call is built
   when it is sent.
