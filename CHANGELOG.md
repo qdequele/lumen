@@ -112,8 +112,10 @@ All notable changes to LUMEN are documented here. The format is based on
   circuit breaker.
 - **A request reserves what it may really cost**
   ([What a request reserves](docs/operations/keys-budgets.md#what-a-request-reserves)):
-  the dearest target of a virtual model instead of the first one, and, for
-  chat, the output of each of the `n` completions. A team pool with the
+  the dearest target of a virtual model instead of the first one; for chat, the
+  output of each of the `n` completions; for images, the price of the requested
+  size, the image input price, and the input once per upstream call; for
+  decisions, an output estimate when the model prices it. A team pool with the
   platform fallback on now reserves the platform's price (settled at $0 when a
   team key serves), so a group without budget left gets `402 LM-4001` there;
   with the fallback off its own keys still cost it nothing.

@@ -64,6 +64,8 @@ upstream (`ImageProvider::requested_sizes`), and only those count: a field it
 drops is neither charged nor refused. OpenAI also prices the image part of an edit's input apart
 from its text: `cost_per_1m_image_input` applies to
 `usage.input_tokens_details.image_tokens`, and defaults to the input price.
+The reservation and the settlement of a call that did not finish use both
+prices ([ADR 030](030-settling-unfinished-calls.md)).
 
 ## Consequences
 

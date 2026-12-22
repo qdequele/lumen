@@ -93,7 +93,8 @@ fallbacks and metrics in front of it.
 
    Amendment (2026-12-22): one model can serve both chat and decisions, so a
    decision call no longer reads `cost_per_1m_output`. Its output is free
-   unless the model sets `cost_per_1m_decision_output`.
+   unless the model sets `cost_per_1m_decision_output`; admission then also
+   reserves an output estimate ([ADR 030](030-settling-unfinished-calls.md)).
 
 6. **Privacy.** `state`, questions and answers are request content: never
    logged, never in `usage_log`, never in errors, exactly like prompts.

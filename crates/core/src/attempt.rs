@@ -30,6 +30,9 @@ tokio::task_local! {
 pub struct Spent {
     /// Input tokens.
     pub tokens_in: u64,
+    /// The part of `tokens_in` that is images, for the models that price it
+    /// apart; 0 for a call that has none.
+    pub image_tokens_in: u64,
     /// Output tokens.
     pub tokens_out: u64,
     /// Units the model may be priced by (images); 0 for a call that has none.
@@ -42,6 +45,7 @@ impl Spent {
     fn plus(self, other: Self) -> Self {
         Self {
             tokens_in: self.tokens_in.saturating_add(other.tokens_in),
+            image_tokens_in: self.image_tokens_in.saturating_add(other.image_tokens_in),
             tokens_out: self.tokens_out.saturating_add(other.tokens_out),
             units: self.units.saturating_add(other.units),
             estimated: self.estimated || other.estimated,
@@ -51,6 +55,7 @@ impl Spent {
     fn minus(self, other: Self) -> Self {
         Self {
             tokens_in: self.tokens_in.saturating_sub(other.tokens_in),
+            image_tokens_in: self.image_tokens_in.saturating_sub(other.image_tokens_in),
             tokens_out: self.tokens_out.saturating_sub(other.tokens_out),
             units: self.units.saturating_sub(other.units),
             estimated: self.estimated,
@@ -216,16 +221,20 @@ pub fn mark_unreachable() {
 /// Note the tokens a provider reported for an answer that is not served, such
 /// as a refusal, so they are settled although the client gets an error.
 pub fn note_refused_usage(tokens_in: u64, tokens_out: u64) {
-    if tokens_in == 0 && tokens_out == 0 {
+    note_refused(Spent {
+        tokens_in,
+        tokens_out,
+        ..Spent::default()
+    });
+}
+
+/// [`note_refused_usage`] for a call whose input holds images.
+pub fn note_refused(refused: Spent) {
+    if refused.tokens_in == 0 && refused.tokens_out == 0 {
         return;
     }
     let _ = CURRENT.try_with(|attempt| {
         let mut calls = attempt.calls();
-        let refused = Spent {
-            tokens_in,
-            tokens_out,
-            ..Spent::default()
-        };
         calls.done = Some(calls.done.unwrap_or_default().plus(refused));
     });
 }
@@ -258,7 +267,8 @@ pub struct SubCall {
 
 impl SubCall {
     /// The call was answered, with `(input, output)` tokens when the provider
-    /// reported any; its estimate stands in for a missing report.
+    /// reported any; its estimate stands in for a missing report, and says how
+    /// much of the input is images.
     pub fn completed(self, reported: Option<(u64, u64)>) {
         let Some(attempt) = &self.attempt else {
             return;
@@ -266,6 +276,7 @@ impl SubCall {
         let spent = match reported {
             Some((tokens_in, tokens_out)) if tokens_in > 0 || tokens_out > 0 => Spent {
                 tokens_in,
+                image_tokens_in: self.estimate.image_tokens_in.min(tokens_in),
                 tokens_out,
                 units: self.estimate.units,
                 estimated: false,
@@ -407,8 +418,7 @@ mod tests {
             Unfinished::Calls(Spent {
                 tokens_in: 25,
                 tokens_out: 3,
-                units: 0,
-                estimated: false,
+                ..Spent::default()
             })
         );
     }

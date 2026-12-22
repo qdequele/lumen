@@ -64,6 +64,12 @@ replaces the reservation at the end, so the unused part comes back at once.
 - **OCR** reserves the pages the request names, else an estimate from the
   document's size, else, for a document sent as a URL, 50 pages
   (`server.ocr_remote_document_pages`, see [OCR](../ocr.md)).
+- **Images** reserve the price of the requested size for each image, the input
+  estimate (its images at `cost_per_1m_image_input`) once per upstream call,
+  and an output allowance per image ([Images](../images/generation.md)).
+- **Decisions** reserve the input estimate and, on a model that sets
+  `cost_per_1m_decision_output`, 16 output tokens per question plus 4 per
+  option or level.
 - **Rerank through a `remap`** reserves the questions the template asks about
   every document, not only the query and the documents.
 - **Team provider keys**: a request only they can serve reserves nothing. With

@@ -465,6 +465,28 @@ pub fn estimate_decisions(req: &crate::decisions::DecisionRequest) -> u64 {
     input.saturating_add(questions)
 }
 
+/// Output tokens assumed per decision question, and per option or level of it.
+const DECISION_OUTPUT_PER_QUESTION: u64 = 16;
+const DECISION_OUTPUT_PER_OPTION: u64 = 4;
+
+/// Output tokens to reserve for a decision request on a model that prices
+/// them. An answer is a value and a probability per option, so it grows with
+/// the questions and their options, not with the input.
+#[must_use]
+pub fn estimate_decision_output(req: &crate::decisions::DecisionRequest) -> u64 {
+    use crate::decisions::QuestionKind;
+    req.questions().iter().fold(0, |sum: u64, q| {
+        let options = match &q.kind {
+            QuestionKind::Predicate { .. } => 0,
+            QuestionKind::Choice { choices } => choices.len(),
+            QuestionKind::Score { levels } => levels.len(),
+        };
+        let options = u64::try_from(options).unwrap_or(u64::MAX);
+        sum.saturating_add(DECISION_OUTPUT_PER_QUESTION)
+            .saturating_add(options.saturating_mul(DECISION_OUTPUT_PER_OPTION))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

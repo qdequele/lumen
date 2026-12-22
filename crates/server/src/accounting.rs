@@ -132,17 +132,30 @@ pub enum Units {
 #[derive(Debug, Clone, Copy, Default)]
 struct Expected {
     tokens_in: u64,
+    /// The part of `tokens_in` that is images, on an image call.
+    image_tokens_in: u64,
     units: Units,
+    /// The price of one image at the requested size, on an image call.
+    image_price: f64,
 }
 
 impl Expected {
-    /// The measured result of an attempt that owes `owed`, priced at `model`.
-    fn outcome(self, pricing: &CostTable, model: &str, owed: &Unfinished, status: u16) -> Outcome {
+    /// The measured result of an attempt of a `capability` request that owes
+    /// `owed`, priced at `model`.
+    fn outcome(
+        self,
+        pricing: &CostTable,
+        capability: &str,
+        model: &str,
+        owed: &Unfinished,
+        status: u16,
+    ) -> Outcome {
         let (spent, units) = match *owed {
             Unfinished::Nothing => (Spent::default(), Units::None),
             Unfinished::Whole => {
                 let spent = Spent {
                     tokens_in: self.tokens_in,
+                    image_tokens_in: self.image_tokens_in,
                     estimated: true,
                     ..Spent::default()
                 };
@@ -162,14 +175,25 @@ impl Expected {
         let units_cost = match units {
             Units::None => 0.0,
             Units::Images(n) => {
-                // The price of the requested size is not known here.
                 #[allow(clippy::cast_precision_loss)]
                 let images = n as f64;
-                pricing.image_unit_price(model, &[]).unwrap_or(0.0) * images
+                self.image_price * images
             }
             Units::Pages(n) => pricing.page_cost(model, n),
             Units::AudioSeconds(s) => pricing.audio_cost(model, s),
             Units::Searches(n) => pricing.search_cost(model, n),
+        };
+        // The same prices as an answered call: decision output and image input
+        // have their own.
+        let token_cost = if capability == "decisions" {
+            pricing.decision_cost(model, spent.tokens_in, spent.tokens_out)
+        } else {
+            pricing.image_token_cost(
+                model,
+                spent.tokens_in,
+                spent.image_tokens_in,
+                spent.tokens_out,
+            )
         };
         Outcome {
             tokens_in: spent.tokens_in,
@@ -181,7 +205,7 @@ impl Expected {
             },
             breakdown: TokenBreakdown::default(),
             media: lumen_core::MediaUsage::default(),
-            cost: units_cost + pricing.token_cost(model, spent.tokens_in, spent.tokens_out),
+            cost: units_cost + token_cost,
             status,
             billable: true,
         }
@@ -232,6 +256,8 @@ pub struct Accounting {
     expected: Expected,
     /// Expected input tokens of the targets that differ, by model id.
     expected_on: Vec<(String, u64)>,
+    /// Price of one image at the requested size, by model id.
+    image_prices: Vec<(String, f64)>,
     /// Held while the record is open: a shutdown waits for every token before
     /// the final flush.
     _open: TaskTrackerToken,
@@ -330,6 +356,7 @@ impl Accounting {
             attempts: AttemptLog::new(),
             expected: Expected::default(),
             expected_on: Vec::new(),
+            image_prices: Vec::new(),
             _open: state.open_accounting.token(),
         })
     }
@@ -338,7 +365,21 @@ impl Accounting {
     /// and the units its model may be priced by. Settled, flagged estimated,
     /// for a call that was sent and whose outcome is unknown (ADR 030).
     pub fn expect(&mut self, tokens_in: u64, units: Units) {
-        self.expected = Expected { tokens_in, units };
+        self.expected.tokens_in = tokens_in;
+        self.expected.units = units;
+    }
+
+    /// Set what an image call is expected to use besides
+    /// [`expect`](Self::expect): the image part of its input tokens, and the
+    /// price of one image at the requested size on each target.
+    pub fn expect_images<'a>(
+        &mut self,
+        image_tokens_in: u64,
+        prices: impl IntoIterator<Item = (&'a str, f64)>,
+    ) {
+        self.expected.image_tokens_in = image_tokens_in;
+        let prices = prices.into_iter();
+        self.image_prices = prices.map(|(id, price)| (id.to_owned(), price)).collect();
     }
 
     /// Set the input tokens expected of a call to `model`, when they differ
@@ -350,9 +391,11 @@ impl Accounting {
     /// What one whole call to `model` is expected to use.
     fn expected(&self, model: &str) -> Expected {
         let on = self.expected_on.iter().find(|(id, _)| id == model);
+        let price = self.image_prices.iter().find(|(id, _)| id == model);
         Expected {
             tokens_in: on.map_or(self.expected.tokens_in, |(_, tokens)| *tokens),
-            units: self.expected.units,
+            image_price: price.map_or(0.0, |(_, price)| *price),
+            ..self.expected
         }
     }
 
@@ -447,9 +490,13 @@ impl Accounting {
             self.charge(record, record.status.unwrap_or_else(|| cut_status(record)));
         }
         let ended = last.status.unwrap_or_else(|| cut_status(&last));
-        let outcome =
-            self.expected(&last.model)
-                .outcome(&self.pricing, &last.model, &last.owed, ended);
+        let outcome = self.expected(&last.model).outcome(
+            &self.pricing,
+            self.capability,
+            &last.model,
+            &last.owed,
+            ended,
+        );
         if let Some(reservation) = self.reservation.take() {
             reservation.settle_usage(settled(&outcome));
         }
@@ -462,6 +509,7 @@ impl Accounting {
     fn charge(&self, record: &Record, status: u16) {
         let outcome = self.expected(&record.model).outcome(
             &self.pricing,
+            self.capability,
             &record.model,
             &record.owed,
             status,
@@ -1351,6 +1399,7 @@ mod tests {
             attempts: AttemptLog::new(),
             expected: Expected::default(),
             expected_on: Vec::new(),
+            image_prices: Vec::new(),
             _open: tokio_util::task::TaskTracker::new().token(),
             capability: "chat",
             model: "gpt".to_owned(),

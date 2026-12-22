@@ -373,7 +373,7 @@ async fn a_refused_image_reports_what_both_interactions_used() {
             tokens_in: 24,
             tokens_out: 1205,
             units: 1,
-            estimated: false,
+            ..Spent::default()
         })
     );
 }

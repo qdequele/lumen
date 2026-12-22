@@ -387,7 +387,8 @@ Every `/v1/decisions` response carries a token count (ADR 003):
 Decision models bill **input tokens only**, so price them with
 `cost_per_1m_input`. Their output is recorded and costs nothing, even on a
 model that also serves chat and sets `cost_per_1m_output`. For a vendor that
-does bill decision output, set `cost_per_1m_decision_output`.
+does bill decision output, set `cost_per_1m_decision_output`; budgets then also
+reserve 16 output tokens per question plus 4 per option or level.
 
 | Model | `cost_per_1m_input` |
 |---|---|

@@ -125,7 +125,9 @@ before any upstream call, on every target of a virtual model. Without
 Without upstream usage, an SVG is estimated from the size of its markup and
 any other format at a flat 1290 tokens per image.
 
-Before the call, budgets and the TPM quota reserve the prompt estimate plus an
+Before the call, budgets reserve the price of the requested size, and budgets
+and the TPM quota the prompt estimate (times `n` on `google`, which is called
+once per image) plus an
 output allowance per image, times `n`: 8192 tokens, or `max_output_tokens`
 when the request sets it to more, or to less on a provider known to stop there
 (QuiverAI). The real count is settled after. Reference

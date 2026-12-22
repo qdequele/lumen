@@ -153,6 +153,15 @@ in flight. The reservation is what the request may really be billed:
    is what a call with an unknown outcome settles, and it stands in for a
    count the upstream did not report.
 
+5. **The prices the settlement will use.** An image request reserves the price
+   of the size it asks for and the image input price for the image part of its
+   input, and counts the input once per upstream call: a provider that makes
+   one call per image is sent it in each (`ImageProvider::upstream_calls`). A
+   decision request reserves an output estimate, 16 tokens per question and 4
+   per option or level, at the decision output price. A call that did not
+   finish is settled with the same prices; its unseen output still costs
+   nothing.
+
 The reservation stays an estimate. A chat request without a cap reserves 2048
 output tokens per completion rather than the model's largest output, and a
 chain reserves one target rather than all of them, so that small budgets keep

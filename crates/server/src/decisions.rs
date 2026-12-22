@@ -88,10 +88,11 @@ async fn handle(
     // Each link is retried on its own provider's policy (ADR 021).
     state.resilience.apply_retry_overrides(&mut links);
     // Admission BEFORE the upstream call (M5 §5.2): reserve the input
-    // estimate. Decision output is free unless the model prices it, and tiny
-    // then, so none is reserved.
+    // estimate, and an output estimate where the model prices it (decision
+    // output is free otherwise).
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_decisions(&req);
+    let estimated_output = tokens::estimate_decision_output(&req);
     let keys = RequestKeys::new(&state.team_pools, key).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -101,7 +102,7 @@ async fn handle(
     // The dearest target the platform's keys may serve (BYOK: `reserve`).
     let reserved = dearest(&keys, &state.registry, &links, |_, model| Estimate {
         tokens: estimated_input,
-        cost: pricing.decision_cost(model, estimated_input, 0),
+        cost: pricing.decision_cost(model, estimated_input, estimated_output),
     });
     let mut accounting = Accounting::begin(
         &state,

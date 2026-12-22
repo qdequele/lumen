@@ -232,6 +232,14 @@ pub trait ImageProvider: Send + Sync {
     /// a field that is not sent must neither be charged nor refused.
     fn requested_sizes(&self, extra: &serde_json::Map<String, serde_json::Value>) -> Vec<String>;
 
+    /// How many upstream calls a request for `count` images is made of. Each
+    /// is billed the whole input, so admission and settlement count the input
+    /// that many times. One unless the provider sends a call per image.
+    fn upstream_calls(&self, count: u32) -> u32 {
+        let _ = count;
+        1
+    }
+
     /// Whether the upstream is known to stop at the client's
     /// `max_output_tokens`. Admission then reserves that value; otherwise a
     /// value below the default allowance is not relied on. `false` unless the

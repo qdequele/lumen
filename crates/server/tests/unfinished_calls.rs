@@ -74,6 +74,34 @@ fn config(main: &str, backup: &str, total_ms: u64, first_token_ms: u64) -> Confi
             upstream_id = "gpt-image-1"
             capabilities = ["image_generation"]
             cost_per_image = 1.0
+            [[providers.models]]
+            id = "main/sized"
+            upstream_id = "gpt-image-1"
+            capabilities = ["image_generation"]
+            cost_per_1m_input = 1000000.0
+            cost_per_1m_image_input = 3000000.0
+            cost_per_image = 1.0
+            cost_per_image_by_size = {{ "1024x1536" = 4.0 }}
+            [[providers.models]]
+            id = "main/decide"
+            upstream_id = "gpt-6-luna"
+            capabilities = ["decisions"]
+            cost_per_1m_input = 1000000.0
+            cost_per_1m_output = 7000000.0
+            cost_per_1m_decision_output = 2000000.0
+
+            [[providers]]
+            name = "gemini"
+            kind = "google"
+            base_url = "{main}"
+            [[providers.models]]
+            id = "gemini/image"
+            upstream_id = "gemini-image"
+            capabilities = ["image_generation"]
+            cost_per_1m_input = 1000000.0
+            cost_per_1m_image_input = 3000000.0
+            cost_per_image = 1.0
+            cost_per_image_by_size = {{ "4K" = 4.0 }}
 
             [[providers]]
             name = "claude"
@@ -285,6 +313,152 @@ async fn a_client_that_leaves_an_image_call_pays_the_images_it_asked_for() {
     let rows = gw.rows(1).await;
     assert_eq!((rows[0].2, rows[0].3, rows[0].4), (0, true, 2.0));
     assert_eq!(gw.entry.spent_micro(), 2 * DOLLAR);
+}
+
+/// An edit of one image: 3 tokens of prompt and the gateway's flat estimate
+/// of an image.
+fn edit(model: &str, n: u32, size: &Value) -> Value {
+    let mut body = json!({
+        "model": model, "prompt": "make it blue", "n": n,
+        "images": [{ "image_url": "data:image/png;base64,iVBORw0KGgo=" }]
+    });
+    for (name, value) in size.as_object().expect("an object") {
+        body[name] = value.clone();
+    }
+    body
+}
+
+const EDIT_TEXT: i64 = 3;
+const EDIT_IMAGE: i64 = 765;
+
+#[tokio::test]
+async fn an_unanswered_edit_costs_its_size_and_its_image_input_as_reserved() {
+    let upstream = mock(silent()).await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let body = edit("main/sized", 2, &json!({ "size": "1024x1536" }));
+    let request = tokio::spawn(gw.post(&base, "/v1/images/edits", &body).send());
+    wait_for_calls(&upstream, 1).await;
+    // Two images at $4, the text at $1 a token and the image at $3.
+    let cost = 2 * 4 + EDIT_TEXT + 3 * EDIT_IMAGE;
+    assert_eq!(gw.entry.spent_micro(), cost * DOLLAR);
+    request.abort();
+    let rows = gw.rows(1).await;
+    assert_eq!((rows[0].1, rows[0].2), (EDIT_TEXT + EDIT_IMAGE, 0));
+    assert_eq!(gw.entry.spent_micro(), cost * DOLLAR);
+}
+
+#[tokio::test]
+async fn an_edit_made_of_several_calls_counts_its_input_in_each() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "steps": [{
+                "type": "model_output",
+                "content": [{ "type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo=" }]
+            }]
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_delay(Duration::from_millis(500)))
+        .mount(&upstream)
+        .await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let body = edit("gemini/image", 2, &json!({ "image_size": "4K" }));
+    let request = tokio::spawn(gw.post(&base, "/v1/images/edits", &body).send());
+    wait_for_calls(&upstream, 2).await;
+    let one = 4 + EDIT_TEXT + 3 * EDIT_IMAGE;
+    assert_eq!(gw.entry.spent_micro(), 2 * one * DOLLAR);
+    // One image was made, the other call was refused.
+    let resp = request.await.expect("join").expect("send");
+    assert_eq!(resp.status(), 502);
+    let rows = gw.rows(1).await;
+    assert_eq!((rows[0].1, rows[0].3), (EDIT_TEXT + EDIT_IMAGE, true));
+    assert_eq!(gw.entry.spent_micro(), one * DOLLAR);
+}
+
+#[tokio::test]
+async fn an_answered_edit_made_of_several_calls_prices_the_input_of_each() {
+    let upstream = mock(ResponseTemplate::new(200).set_body_json(json!({
+        "steps": [{
+            "type": "model_output",
+            "content": [{ "type": "image", "mime_type": "image/png", "data": "iVBORw0KGgo=" }]
+        }],
+        "usage": { "total_input_tokens": EDIT_TEXT + EDIT_IMAGE, "total_output_tokens": 9 }
+    })))
+    .await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let body = edit("gemini/image", 2, &json!({ "image_size": "4K" }));
+    let resp = gw.post(&base, "/v1/images/edits", &body).send().await;
+    assert_eq!(resp.expect("send").status(), 200);
+    gw.rows(1).await;
+    let one = 4 + EDIT_TEXT + 3 * EDIT_IMAGE;
+    assert_eq!(gw.entry.spent_micro(), 2 * one * DOLLAR);
+}
+
+#[tokio::test]
+async fn a_priced_decision_output_is_reserved_and_never_charged_unseen() {
+    let upstream = mock(silent()).await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let body = json!({
+        "model": "main/decide", "input": "the site is down",
+        "questions": [
+            { "type": "predicate", "name": "urgent", "instructions": "Is it urgent?" },
+            { "type": "choice", "name": "team", "instructions": "Which team?",
+              "choices": [{ "value": "tech" }, { "value": "billing" }] }
+        ]
+    });
+    let request = tokio::spawn(gw.post(&base, "/v1/decisions", &body).send());
+    wait_for_calls(&upstream, 1).await;
+    let reserved = gw.entry.spent_micro();
+    request.abort();
+    let rows = gw.rows(1).await;
+    let input = rows[0].1;
+    assert_eq!((rows[0].2, gw.entry.spent_micro()), (0, input * DOLLAR));
+    // 16 tokens a question and 4 an option, at $2.
+    assert_eq!(reserved, (input + 2 * (2 * 16 + 2 * 4)) * DOLLAR);
+}
+
+/// A failed generation is retried: each call the provider worked on is
+/// settled at the tokens it reported.
+async fn failed_generations(model: &str, answer: ResponseTemplate, stream: bool) {
+    let upstream = mock(answer).await;
+    let gw = gateway(&upstream.uri(), &upstream.uri(), 60_000, 60_000).await;
+    let base = gw.spawn().await;
+    let mut body = chat(model);
+    body["stream"] = json!(stream);
+    let resp = gw.post(&base, "/v1/chat/completions", &body).send().await;
+    assert_eq!(resp.expect("send").status(), 502, "{model}");
+    for row in gw.rows(3).await {
+        assert_eq!(row, (model.to_owned(), 25, 5, false, 30.0, 502));
+    }
+    assert_eq!(gw.entry.spent_micro(), 3 * 30 * DOLLAR);
+}
+
+#[tokio::test]
+async fn a_failed_generation_settles_the_usage_it_reported() {
+    let answer = ResponseTemplate::new(200).set_body_json(json!({
+        "id": "m", "model": "claude", "content": [], "stop_reason": "schema_enforcement_failed",
+        "usage": { "input_tokens": 25, "output_tokens": 5 }
+    }));
+    failed_generations("claude/chat", answer, false).await;
+}
+
+#[tokio::test]
+async fn a_stream_that_opens_on_a_failure_settles_the_usage_it_reported() {
+    let event = json!({
+        "error": { "code": 500, "message": "failed" },
+        "usage": { "prompt_tokens": 25, "completion_tokens": 5, "total_tokens": 30 }
+    });
+    let answer =
+        ResponseTemplate::new(200).set_body_raw(format!("data: {event}\n\n"), "text/event-stream");
+    failed_generations("main/chat", answer, true).await;
 }
 
 #[tokio::test]

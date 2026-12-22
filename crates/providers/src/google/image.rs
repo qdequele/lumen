@@ -151,6 +151,12 @@ impl Job<'_> {
             })
             .sum()
     }
+
+    /// The part of [`estimated_input`](Self::estimated_input) that is images.
+    fn estimated_image_input(&self) -> u64 {
+        let images = self.input.iter().filter(|part| part.text.is_none());
+        images.map(|_| tokens::estimate_image_tokens(None)).sum()
+    }
 }
 
 impl GoogleProvider {
@@ -208,7 +214,12 @@ impl GoogleProvider {
             // A refusal or a text-only answer: no image to return. Nothing of
             // the answer is logged or echoed (it may quote the prompt). The
             // tokens it reports are billed upstream, so they are settled.
-            attempt::note_refused_usage(input_tokens, output_tokens);
+            attempt::note_refused(Spent {
+                tokens_in: input_tokens,
+                image_tokens_in: job.estimated_image_input().min(input_tokens),
+                tokens_out: output_tokens,
+                ..Spent::default()
+            });
             return Err(ProviderError::Translation(
                 "google interaction response: the model returned no image".to_owned(),
             ));
@@ -281,6 +292,11 @@ impl ImageProvider for GoogleProvider {
         image_size(extra).map(str::to_owned).into_iter().collect()
     }
 
+    /// One interaction yields one image.
+    fn upstream_calls(&self, count: u32) -> u32 {
+        count
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }
@@ -309,6 +325,7 @@ impl GoogleProvider {
             // already made are still settled (ADR 030).
             let call = attempt::sub_call(Spent {
                 tokens_in: job.estimated_input(),
+                image_tokens_in: job.estimated_image_input(),
                 units: 1,
                 ..Spent::default()
             });

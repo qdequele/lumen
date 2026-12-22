@@ -227,6 +227,16 @@ async fn run(
         })
         .collect::<Result<Vec<f64>, _>>()?;
     let estimated_input = job.estimated_input();
+    let estimated_image_input = job.estimated_image_input();
+    // The input tokens of the whole request on link `i`, and the image part of
+    // them: a provider that makes several calls is billed the input in each.
+    let input_of = |i: usize| {
+        let calls = u64::from(chain[i].route.provider.upstream_calls(job.count()));
+        (
+            estimated_input.saturating_mul(calls),
+            estimated_image_input.saturating_mul(calls),
+        )
+    };
     let keys = RequestKeys::new(&state.team_pools, key.as_deref()).for_chain(
         &state.registry,
         chain.iter().map(|l| l.route.provider_name.as_str()),
@@ -238,15 +248,10 @@ async fn run(
         let honoured = chain[i].route.provider.honours_max_output_tokens();
         let output = reserved_output_tokens(job.extra(), job.count(), honoured);
         let images = image_prices[i] * f64::from(job.count());
+        let (input, image_input) = input_of(i);
         Estimate {
-            tokens: estimated_input.saturating_add(output),
-            cost: images
-                + pricing.image_token_cost(
-                    model,
-                    estimated_input,
-                    job.estimated_image_input(),
-                    output,
-                ),
+            tokens: input.saturating_add(output),
+            cost: images + pricing.image_token_cost(model, input, image_input, output),
         }
     });
     let mut accounting = Accounting::begin(
@@ -265,6 +270,13 @@ async fn run(
     )?;
 
     accounting.expect(estimated_input, Units::Images(u64::from(job.count())));
+    accounting.expect_images(
+        estimated_image_input,
+        links
+            .iter()
+            .zip(&image_prices)
+            .map(|(link, price)| (link.model_id.as_str(), *price)),
+    );
 
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
@@ -314,7 +326,8 @@ async fn run(
     let route = decision.route_of(executed.index);
     accounting.set_route(route, decision.account);
 
-    let usage = settle_usage(&response, estimated_input);
+    let (expected_input, expected_image_input) = input_of(executed.index);
+    let usage = settle_usage(&response, expected_input);
     response.usage = Some(usage);
     // Tokens at the token prices, plus the per-image price for vendors that
     // bill by image (a model sets whichever its vendor uses). Without the
@@ -322,7 +335,7 @@ async fn run(
     let images = u32::try_from(response.data.len()).unwrap_or(u32::MAX);
     let image_input = usage
         .input_tokens_details
-        .map_or_else(|| job.estimated_image_input(), |d| d.image_tokens);
+        .map_or(expected_image_input, |d| d.image_tokens);
     let image_price = image_prices
         .get(executed.index)
         .copied()
