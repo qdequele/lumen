@@ -32,6 +32,7 @@
 
 mod embed;
 mod image;
+mod schema;
 mod stream;
 pub mod vertex;
 
@@ -40,7 +41,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use lumen_core::{
     ChatChoice, ChatChunk, ChatMessage, ChatProvider, ChatRequest, ChatResponse,
-    CompletionTokensDetails, MessageContent, ProviderError, Usage,
+    CompletionTokensDetails, MessageContent, PromptTokensDetails, ProviderError, Usage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -49,6 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
+use self::schema::{gemini_schema, SchemaBudget};
 use self::stream::GoogleTranslator;
 use crate::chat::{items_to_chunks, items_to_sse_bytes, translate_sse_stream, StreamItem};
 use crate::http::{open_stream_with_headers, post_json_with_headers};
@@ -68,6 +70,7 @@ pub(crate) const UNSUPPORTED_CHAT_FIELDS: &[&str] = &[
     "top_logprobs",
     "logit_bias",
     "parallel_tool_calls",
+    "reasoning_effort",
 ];
 
 /// A Google Gemini chat provider.
@@ -325,8 +328,7 @@ struct GeminiGenerationConfig {
     #[serde(rename = "responseMimeType", skip_serializing_if = "Option::is_none")]
     response_mime_type: Option<String>,
     /// OpenAI `response_format.json_schema.schema` -> Gemini's OpenAPI-subset
-    /// schema (unsupported JSON Schema keys stripped - see
-    /// [`sanitize_gemini_schema`]).
+    /// schema (converted by [`gemini_schema`]).
     #[serde(rename = "responseSchema", skip_serializing_if = "Option::is_none")]
     response_schema: Option<serde_json::Value>,
     /// OpenAI `seed` passes through natively (issue #72).
@@ -342,6 +344,8 @@ struct GeminiGenerationConfig {
 
 #[derive(Deserialize)]
 struct GeminiResponse {
+    #[serde(rename = "responseId", default)]
+    response_id: Option<String>,
     #[serde(default)]
     candidates: Vec<GeminiCandidate>,
     #[serde(rename = "usageMetadata", default)]
@@ -437,6 +441,10 @@ pub(super) struct GeminiUsage {
     /// `prompt + tool-use prompt + thoughts + response candidates`.
     #[serde(rename = "thoughtsTokenCount", default)]
     thoughts: Option<u32>,
+    /// Prompt tokens read from Gemini's cache (implicit or explicit), a part
+    /// of `promptTokenCount`. `None` when the upstream reported none.
+    #[serde(rename = "cachedContentTokenCount", default)]
+    cached_content: Option<u32>,
     /// `None` when the upstream sent no total (never read as a real 0).
     #[serde(rename = "totalTokenCount", default)]
     total: Option<u32>,
@@ -466,8 +474,11 @@ impl GeminiUsage {
             completion_tokens,
             total_tokens: self.total.unwrap_or_default().max(parts),
             estimated: None,
-            // Gemini cached-content tokens are not surfaced yet (issue #99 scope).
-            prompt_tokens_details: None,
+            // Already part of `promptTokenCount`, as in OpenAI's breakdown.
+            prompt_tokens_details: self.cached_content.map(|cached| PromptTokensDetails {
+                cached_tokens: Some(cached),
+                cache_creation_tokens: None,
+            }),
             completion_tokens_details: self.thoughts.map(|t| CompletionTokensDetails {
                 reasoning_tokens: Some(t),
             }),
@@ -507,25 +518,59 @@ pub(super) fn with_thought_signature(
 /// result with its call by id). Replay does not depend on the format:
 /// [`translate_request`] maps whatever id the history carries to its name.
 pub(super) fn new_tool_call_id_prefix() -> String {
+    format!("call_{}", unique_suffix())
+}
+
+/// The id of a completion: Gemini's `responseId`, or one made up for this
+/// response (OpenAI clients expect it non-empty and unique).
+pub(super) fn completion_id(response_id: Option<String>) -> String {
+    response_id
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| format!("chatcmpl-{}", unique_suffix()))
+}
+
+/// Wall-clock nanoseconds plus a process-wide counter.
+fn unique_suffix() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("call_{nanos:x}{n:x}")
+    format!("{nanos:x}{n:x}")
 }
 
 /// Translate a Gemini `finishReason` to an OpenAI `finish_reason`.
-fn map_finish_reason(reason: Option<&str>) -> Option<String> {
-    match reason {
-        Some("MAX_TOKENS") => Some("length".to_owned()),
-        Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT") => {
-            Some("content_filter".to_owned())
+/// `answered` says whether the response held any text or tool call.
+///
+/// # Errors
+/// A retryable upstream error when the model failed to write a usable answer
+/// (a malformed or unexpected function call) and there is nothing else to
+/// return.
+fn map_finish_reason(
+    provider: &str,
+    reason: Option<&str>,
+    answered: bool,
+) -> Result<Option<String>, ProviderError> {
+    let Some(reason) = reason else {
+        return Ok(None);
+    };
+    Ok(Some(match reason {
+        "STOP" => "stop".to_owned(),
+        "MAX_TOKENS" => "length".to_owned(),
+        "SAFETY"
+        | "RECITATION"
+        | "BLOCKLIST"
+        | "PROHIBITED_CONTENT"
+        | "SPII"
+        | "LANGUAGE"
+        | "IMAGE_SAFETY"
+        | "IMAGE_PROHIBITED_CONTENT"
+        | "IMAGE_RECITATION" => "content_filter".to_owned(),
+        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" | "MALFORMED_RESPONSE" if !answered => {
+            return Err(crate::mapping::failed_generation(provider, reason));
         }
-        // "STOP" and any unrecognised reason map to the default stop.
-        Some(_) => Some("stop".to_owned()),
-        None => None,
-    }
+        other => crate::mapping::unknown_finish_reason(provider, other),
+    }))
 }
 
 /// Build the Gemini request body from an OpenAI-shaped [`ChatRequest`].
@@ -591,10 +636,13 @@ fn translate_request(
         .as_ref()
         .map(collect_stop_sequences)
         .unwrap_or_default();
+    // One amount of schema conversion for the whole request.
+    let mut budget = SchemaBudget::default();
     let (response_mime_type, response_schema) = req
         .extra
         .get("response_format")
-        .map(translate_response_format)
+        .map(|format| translate_response_format(format, provider_name, &mut budget))
+        .transpose()?
         .unwrap_or_default();
     let generation_config = GeminiGenerationConfig {
         max_output_tokens: req.effective_max_tokens(),
@@ -626,7 +674,7 @@ fn translate_request(
             })
         },
         generation_config: Some(generation_config),
-        tools: translate_tools(req),
+        tools: translate_tools(req, provider_name, &mut budget)?,
         tool_config: req.extra.get("tool_choice").and_then(translate_tool_choice),
     })
 }
@@ -725,37 +773,49 @@ fn tool_response_value(text: &str) -> serde_json::Value {
 /// parameters}}`) → one Gemini `tools[]` entry whose `functionDeclarations`
 /// hold every function. Non-function entries are skipped. `parameters` is the
 /// same OpenAPI-subset `Schema` type as `responseSchema`, so it goes through
-/// the same [`sanitize_gemini_schema`] pass: OpenAI clients (and strict-mode
-/// tool schemas in particular) routinely send `additionalProperties: false`
-/// and `$schema`, which Gemini rejects as unknown fields.
-fn translate_tools(req: &ChatRequest) -> Vec<GeminiTool> {
-    let Some(tools) = req.extra.get("tools").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let declarations: Vec<GeminiFunctionDeclaration> = tools
-        .iter()
-        .filter_map(|tool| {
-            let function = tool.get("function")?;
-            Some(GeminiFunctionDeclaration {
-                name: function.get("name")?.as_str()?.to_owned(),
-                description: function
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                parameters: function.get("parameters").cloned().map(|mut schema| {
-                    sanitize_gemini_schema(&mut schema);
-                    schema
-                }),
-            })
-        })
-        .collect();
-    if declarations.is_empty() {
+/// the same [`gemini_schema`] conversion.
+///
+/// # Errors
+/// [`gemini_schema`]'s.
+fn translate_tools(
+    req: &ChatRequest,
+    provider: &str,
+    budget: &mut SchemaBudget,
+) -> Result<Vec<GeminiTool>, ProviderError> {
+    let mut declarations = Vec::new();
+    for tool in req
+        .extra
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(function) = tool.get("function") else {
+            continue;
+        };
+        let Some(name) = function.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        declarations.push(GeminiFunctionDeclaration {
+            name: name.to_owned(),
+            description: function
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            parameters: function
+                .get("parameters")
+                .filter(|schema| !schema.is_null())
+                .map(|schema| gemini_schema(schema, provider, budget))
+                .transpose()?,
+        });
+    }
+    Ok(if declarations.is_empty() {
         Vec::new()
     } else {
         vec![GeminiTool {
             function_declarations: declarations,
         }]
-    }
+    })
 }
 
 /// OpenAI `tool_choice` → Gemini `toolConfig.functionCallingConfig`. Unknown
@@ -825,21 +885,27 @@ fn gemini_parts(
 /// OpenAI `response_format` -> Gemini `generationConfig` JSON-mode fields
 /// (issue #72): `{"type": "json_object"}` becomes
 /// `responseMimeType: "application/json"`; `{"type": "json_schema"}`
-/// additionally carries `json_schema.schema` as `responseSchema` (sanitized to
-/// Gemini's OpenAPI subset). `{"type": "text"}` is the default and unknown
+/// additionally carries `json_schema.schema` as `responseSchema` (converted to
+/// Gemini's OpenAPI subset by [`gemini_schema`]). `{"type": "text"}` is the default and unknown
 /// shapes are dropped with a `debug` trace, not guessed (matching the
 /// `tool_choice` precedent).
+///
+/// # Errors
+/// [`gemini_schema`]'s.
 fn translate_response_format(
     format: &serde_json::Value,
-) -> (Option<String>, Option<serde_json::Value>) {
+    provider: &str,
+    budget: &mut SchemaBudget,
+) -> Result<(Option<String>, Option<serde_json::Value>), ProviderError> {
     const JSON_MIME: &str = "application/json";
-    match format.get("type").and_then(|v| v.as_str()) {
+    Ok(match format.get("type").and_then(|v| v.as_str()) {
         Some("json_object") => (Some(JSON_MIME.to_owned()), None),
         Some("json_schema") => {
-            let schema = format.pointer("/json_schema/schema").cloned().map(|mut s| {
-                sanitize_gemini_schema(&mut s);
-                s
-            });
+            let schema = format
+                .pointer("/json_schema/schema")
+                .filter(|schema| !schema.is_null())
+                .map(|schema| gemini_schema(schema, provider, budget))
+                .transpose()?;
             if schema.is_none() {
                 tracing::debug!(
                     "gemini chat: response_format type json_schema without a \
@@ -860,42 +926,7 @@ fn translate_response_format(
             );
             (None, None)
         }
-    }
-}
-
-/// Strip JSON Schema keywords Gemini's OpenAPI-subset `Schema` type (used by
-/// `responseSchema` and by function-declaration `parameters`) rejects
-/// (`additionalProperties`, `$schema`), recursing only through positions that
-/// hold sub-SCHEMAS (`properties` values, `items`, `anyOf`/`allOf`/`oneOf`
-/// entries) so a property literally named `additionalProperties` is untouched.
-fn sanitize_gemini_schema(schema: &mut serde_json::Value) {
-    let Some(map) = schema.as_object_mut() else {
-        return;
-    };
-    for keyword in ["additionalProperties", "$schema"] {
-        if map.remove(keyword).is_some() {
-            tracing::debug!(
-                keyword,
-                "gemini chat: stripped a JSON Schema keyword Gemini's \
-                 Schema type does not accept (it is dropped, not enforced)"
-            );
-        }
-    }
-    if let Some(props) = map.get_mut("properties").and_then(|v| v.as_object_mut()) {
-        for sub in props.values_mut() {
-            sanitize_gemini_schema(sub);
-        }
-    }
-    if let Some(items) = map.get_mut("items") {
-        sanitize_gemini_schema(items);
-    }
-    for key in ["anyOf", "allOf", "oneOf"] {
-        if let Some(subs) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
-            for sub in subs {
-                sanitize_gemini_schema(sub);
-            }
-        }
-    }
+    })
 }
 
 /// OpenAI `stop` is a string or array of strings; normalise to a list.
@@ -914,7 +945,7 @@ fn collect_stop_sequences(stop: &serde_json::Value) -> Vec<String> {
 ///
 /// # Errors
 /// Returns [`ProviderError::ContentFiltered`] when Gemini blocked the prompt
-/// (`promptFeedback.blockReason` with no candidates).
+/// (`promptFeedback.blockReason` with no candidates), or [`map_finish_reason`]'s.
 fn translate_response(
     resp: GeminiResponse,
     requested_model: &str,
@@ -932,7 +963,7 @@ fn translate_response(
     let mut finish_reason = None;
     let id_prefix = new_tool_call_id_prefix();
     if let Some(candidate) = resp.candidates.into_iter().next() {
-        finish_reason = map_finish_reason(candidate.finish_reason.as_deref());
+        let reason = candidate.finish_reason;
         for part in candidate.content.parts {
             if let Some(call) = part.function_call {
                 // Gemini omits a call id; synthesize one unique to this
@@ -959,12 +990,17 @@ fn translate_response(
                 text.push_str(&part.text);
             }
         }
+        let answered = !text.is_empty() || !tool_calls.is_empty();
+        finish_reason = map_finish_reason(provider_name, reason.as_deref(), answered)?;
     }
 
     let mut extra = serde_json::Map::new();
     if !tool_calls.is_empty() {
         // Gemini reports `STOP` even for tool calls; OpenAI expects `tool_calls`.
-        finish_reason = Some("tool_calls".to_owned());
+        // Any other reason stands: a call cut by `MAX_TOKENS` is not complete.
+        if finish_reason.as_deref().is_none_or(|r| r == "stop") {
+            finish_reason = Some("tool_calls".to_owned());
+        }
         extra.insert(
             "tool_calls".to_owned(),
             serde_json::Value::Array(tool_calls),
@@ -980,9 +1016,10 @@ fn translate_response(
     let usage = resp.usage_metadata.into_usage();
 
     Ok(ChatResponse {
-        id: String::new(),
+        id: completion_id(resp.response_id),
         object: "chat.completion".to_owned(),
-        created: 0, // Gemini does not return a creation timestamp.
+        // Gemini does not return a creation timestamp.
+        created: crate::mapping::unix_timestamp(),
         model: requested_model.to_owned(),
         choices: vec![ChatChoice {
             index: 0,
@@ -1006,11 +1043,12 @@ impl ChatProvider for GoogleProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         // The model is part of the path; the key is a header, never the URL.
         let url = format!(
@@ -1110,11 +1148,12 @@ impl GoogleProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         // `alt=sse` selects SSE framing; the key stays in a header, never the URL.
         let url = format!(
@@ -1533,6 +1572,7 @@ mod tests {
     #[test]
     fn response_concatenates_parts_and_maps_usage() {
         let resp = GeminiResponse {
+            response_id: None,
             candidates: vec![GeminiCandidate {
                 content: GeminiResponseContent {
                     parts: vec![
@@ -1552,6 +1592,7 @@ mod tests {
             }],
             prompt_feedback: None,
             usage_metadata: GeminiUsage {
+                cached_content: None,
                 prompt: 7,
                 candidates: 4,
                 tool_use_prompt: 0,
@@ -1575,12 +1616,77 @@ mod tests {
 
     #[test]
     fn finish_reason_mapping() {
-        assert_eq!(map_finish_reason(Some("STOP")).as_deref(), Some("stop"));
-        assert_eq!(
-            map_finish_reason(Some("SAFETY")).as_deref(),
-            Some("content_filter")
-        );
-        assert_eq!(map_finish_reason(None), None);
+        let map = |r, answered| map_finish_reason("google", Some(r), answered);
+        for (reason, expected) in [
+            ("STOP", "stop"),
+            ("MAX_TOKENS", "length"),
+            ("SAFETY", "content_filter"),
+            ("SPII", "content_filter"),
+            ("LANGUAGE", "content_filter"),
+            ("IMAGE_SAFETY", "content_filter"),
+            ("OTHER", "stop"),
+            ("MALFORMED_FUNCTION_CALL", "stop"),
+        ] {
+            assert_eq!(
+                map(reason, true).unwrap().as_deref(),
+                Some(expected),
+                "{reason}"
+            );
+        }
+        assert_eq!(map_finish_reason("google", None, false).unwrap(), None);
+        for failed in ["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"] {
+            assert!(matches!(
+                map(failed, false),
+                Err(ProviderError::Upstream {
+                    retryable: true,
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tool_call_cut_by_the_token_limit_is_reported_as_length() {
+        let resp: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{
+                "content": { "parts": [{ "functionCall": { "name": "f", "args": {} } }] },
+                "finishReason": "MAX_TOKENS"
+            }]
+        }))
+        .unwrap();
+        let out = translate_response(resp, "g", "google").unwrap();
+        assert_eq!(out.choices[0].finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn a_response_carries_an_id_a_time_and_the_cached_tokens() {
+        let body = json!({
+            "responseId": "resp-1",
+            "candidates": [{ "content": { "parts": [{ "text": "a" }] }, "finishReason": "STOP" }],
+            "usageMetadata": {
+                "promptTokenCount": 10_000,
+                "cachedContentTokenCount": 9_000,
+                "candidatesTokenCount": 5,
+                "totalTokenCount": 10_005
+            }
+        });
+        let translate = |body: serde_json::Value| {
+            translate_response(serde_json::from_value(body).unwrap(), "g", "google").unwrap()
+        };
+        let out = translate(body.clone());
+        assert_eq!(out.id, "resp-1");
+        assert!(out.created > 1_704_067_200);
+        let usage = out.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 10_000);
+        assert_eq!(usage.total_tokens, 10_005);
+        let details = usage.prompt_tokens_details.unwrap();
+        assert_eq!(details.cached_tokens, Some(9_000));
+
+        let mut anonymous = body;
+        anonymous.as_object_mut().unwrap().remove("responseId");
+        let (a, b) = (translate(anonymous.clone()), translate(anonymous));
+        assert!(a.id.starts_with("chatcmpl-"));
+        assert_ne!(a.id, b.id);
     }
 
     #[test]
@@ -1750,6 +1856,7 @@ mod tests {
     #[test]
     fn response_function_call_becomes_openai_tool_calls() {
         let resp = GeminiResponse {
+            response_id: None,
             candidates: vec![GeminiCandidate {
                 content: GeminiResponseContent {
                     parts: vec![GeminiResponsePart {
@@ -1765,6 +1872,7 @@ mod tests {
             }],
             prompt_feedback: None,
             usage_metadata: GeminiUsage {
+                cached_content: None,
                 prompt: 4,
                 candidates: 2,
                 tool_use_prompt: 0,
@@ -2081,5 +2189,77 @@ mod tests {
         let out = translate_request(&req, "google").unwrap();
         let cfg = out.generation_config.unwrap();
         assert_eq!(cfg.max_output_tokens, Some(500));
+    }
+
+    /// `depth` definitions, each using the next one twice.
+    fn doubling_schema(depth: usize) -> serde_json::Value {
+        let mut defs = serde_json::Map::new();
+        for i in 0..depth {
+            let next = json!({ "$ref": format!("#/$defs/d{}", i + 1) });
+            defs.insert(
+                format!("d{i}"),
+                json!({ "type": "object", "properties": { "a": next, "b": next } }),
+            );
+        }
+        defs.insert(format!("d{depth}"), json!({ "type": "string" }));
+        json!({ "$defs": defs, "$ref": "#/$defs/d0" })
+    }
+
+    fn with_schemas(
+        tools: usize,
+        tool: &serde_json::Value,
+        format: Option<serde_json::Value>,
+    ) -> ChatRequest {
+        let tools: Vec<_> = (0..tools)
+            .map(|i| {
+                json!({ "type": "function",
+                    "function": { "name": format!("f{i}"), "parameters": tool } })
+            })
+            .collect();
+        let mut req = request(vec![msg("user", "hi")]);
+        req.extra.insert("tools".to_owned(), json!(tools));
+        if let Some(schema) = format {
+            req.extra.insert(
+                "response_format".to_owned(),
+                json!({ "type": "json_schema", "json_schema": { "schema": schema } }),
+            );
+        }
+        req
+    }
+
+    #[test]
+    fn the_schemas_of_a_request_share_one_budget() {
+        // Each of these is far under the limit alone.
+        let small = doubling_schema(6);
+        assert!(translate_request(&with_schemas(4, &small, None), "google").is_ok());
+        let err = translate_request(&with_schemas(400, &small, None), "google")
+            .err()
+            .expect("refused");
+        assert!(matches!(err, ProviderError::UnsupportedInput { .. }));
+        let err = lumen_core::GatewayError::from_provider("google", err);
+        assert_eq!((err.code(), err.http_status()), ("LM-1001", 400));
+
+        // The response format counts with the tools.
+        let half = doubling_schema(10);
+        let format = Some(half.clone());
+        assert!(translate_request(&with_schemas(1, &half, None), "google").is_ok());
+        assert!(translate_request(&with_schemas(0, &half, format.clone()), "google").is_ok());
+        assert!(translate_request(&with_schemas(1, &half, format), "google").is_err());
+    }
+
+    #[test]
+    fn a_large_set_of_ordinary_tools_is_accepted() {
+        let properties: serde_json::Map<_, _> = (0..15)
+            .map(|i| {
+                let text = "What this argument means, in one ordinary sentence of text.";
+                (
+                    format!("argument_{i}"),
+                    json!({ "type": "string", "description": text }),
+                )
+            })
+            .collect();
+        let tool =
+            json!({ "type": "object", "properties": properties, "required": ["argument_0"] });
+        assert!(translate_request(&with_schemas(256, &tool, None), "google").is_ok());
     }
 }

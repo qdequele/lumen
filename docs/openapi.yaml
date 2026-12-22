@@ -407,6 +407,12 @@ components:
       required: [input_tokens, output_tokens, total_tokens]
       properties:
         input_tokens: { type: integer }
+        input_tokens_details:
+          type: object
+          description: "The text and image parts of `input_tokens`; absent when the upstream reported no usable split."
+          properties:
+            text_tokens: { type: integer }
+            image_tokens: { type: integer }
         output_tokens: { type: integer }
         total_tokens: { type: integer }
         estimated: { type: boolean, description: "True when the gateway estimated the counts (ADR 003); absent otherwise." }
@@ -615,7 +621,7 @@ components:
                     value: { type: [string, boolean, integer] }
                     label: { type: string, description: "`score` answers only." }
                     probability: { type: number }
-              confidence: { type: number, description: "The highest probability when the upstream gave none." }
+              confidence: { type: number, description: "The highest probability when the upstream gave none; absent when it gave no probabilities either (`probabilities` is then empty)." }
         usage:
           type: object
           required: [input_tokens, input_tokens_details, output_tokens, output_tokens_details, total_tokens]
@@ -992,8 +998,20 @@ components:
         cost_per_1m_cached_input: { type: number, minimum: 0, description: "USD per million input tokens read from the provider's prompt cache. Unset: `cost_per_1m_input`." }
         cost_per_1m_cache_write: { type: number, minimum: 0, description: "USD per million input tokens written to the provider's prompt cache. Unset: `cost_per_1m_input`." }
         cost_per_1m_output: { type: number, minimum: 0 }
+        cost_per_1m_decision_output: { type: number, minimum: 0, description: "USD per million output tokens of `/v1/decisions` calls. Unset: decision output is free, whatever `cost_per_1m_output` says." }
+        cost_per_1m_image_input: { type: number, minimum: 0, description: "USD per million image input tokens of an image call (the images of an edit). Unset: `cost_per_1m_input`." }
         cost_per_1k_searches: { type: number, minimum: 0 }
         cost_per_image: { type: number, minimum: 0, description: "USD per generated image, for image models billed per image. Added to the token cost." }
+        cost_per_image_by_size:
+          type: object
+          additionalProperties: { type: number, minimum: 0 }
+          example: { "1K": 0.0336, "4K": 0.113 }
+          description: >-
+            USD per generated image by requested size (`image_size`, `size`,
+            `resolution`, or `<width>x<height>`, in any case, among the fields
+            the provider sends upstream). Needs `cost_per_image`, the price of
+            a request that names no size or `auto`. Once set, a size it does
+            not list is refused with `LM-1001`.
         cost_per_minute: { type: number, minimum: 0, description: "USD per minute of audio, for speech-to-text models billed by duration. Added to the token cost." }
         cost_per_page: { type: number, minimum: 0, description: "USD per OCR'd page, for OCR models billed by page. Added to the token cost." }
         ocr_prompt:

@@ -5,7 +5,7 @@
 //! other non-2xx → fatal upstream error. Providers translate their own success
 //! bodies but share this failure classification.
 
-use lumen_core::{EmbedInput, ProviderError};
+use lumen_core::{ChatMessage, ChatRequest, EmbedInput, MessageContent, ProviderError};
 use std::future::Future;
 use std::time::Duration;
 
@@ -66,6 +66,127 @@ pub fn check_unsupported_chat_fields(
         }
     }
     Ok(())
+}
+
+/// Pre-flight of a chat request on a translated provider: everything the
+/// provider's wire schema cannot express is refused in strict mode (400,
+/// `LM-1001`) and dropped with a `debug!` trace otherwise, never lost
+/// invisibly. Covers the `unsupported` fields
+/// ([`check_unsupported_chat_fields`]), several completions (`n > 1`) and
+/// content parts: any part that is neither text nor an image (`file`,
+/// `input_audio`, ...), and an image in a message `carries_images` says the
+/// provider sends as text only. No content is ever logged.
+///
+/// # Errors
+///
+/// In strict mode, [`ProviderError::UnsupportedField`] or
+/// [`ProviderError::UnsupportedInput`] naming the first offender.
+pub fn check_chat_request(
+    provider: &str,
+    strict: bool,
+    req: &ChatRequest,
+    unsupported: &[&str],
+    carries_images: impl Fn(&ChatMessage) -> bool,
+) -> Result<(), ProviderError> {
+    check_unsupported_chat_fields(provider, strict, &req.extra, unsupported)?;
+    if req.n.is_some_and(|n| n > 1) {
+        if strict {
+            return Err(ProviderError::UnsupportedField {
+                provider: provider.to_owned(),
+                field: "n".to_owned(),
+            });
+        }
+        tracing::debug!(
+            provider,
+            n = req.n,
+            "this provider returns one completion; `n` is dropped"
+        );
+    }
+    for message in &req.messages {
+        let Some(MessageContent::Parts(parts)) = &message.content else {
+            continue;
+        };
+        for part in parts {
+            let what = if part.image_url.is_some() {
+                if carries_images(message) {
+                    continue;
+                }
+                format!("an image in a `{}` message", shown_token(&message.role))
+            } else if part.kind == "text" {
+                continue;
+            } else {
+                format!("a `{}` content part", shown_token(&part.kind))
+            };
+            if strict {
+                return Err(ProviderError::UnsupportedInput {
+                    provider: provider.to_owned(),
+                    reason: what,
+                });
+            }
+            tracing::debug!(
+                provider,
+                what,
+                "dropping message content this provider cannot take"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The OpenAI `finish_reason` for an upstream reason with no equivalent:
+/// `stop`, with a trace naming the reason. Clients validate the field against
+/// OpenAI's values, so an upstream one is never passed through.
+#[must_use]
+pub fn unknown_finish_reason(provider: &str, reason: &str) -> String {
+    tracing::debug!(
+        provider,
+        reason = shown_token(reason),
+        "finish reason without an OpenAI equivalent, reported as `stop`"
+    );
+    "stop".to_owned()
+}
+
+/// The error for a generation the upstream itself reports as failed in a 200
+/// answer (Cohere's `ERROR`, a malformed Gemini function call): a retryable
+/// upstream failure, so a retry or a fallback can answer instead of an empty
+/// success.
+#[must_use]
+pub fn failed_generation(provider: &str, reason: &str) -> ProviderError {
+    tracing::warn!(
+        provider,
+        reason = shown_token(reason),
+        "the upstream reported a failed generation"
+    );
+    classify_status(provider, 502, None)
+}
+
+/// Whether a message is translated with its images by the providers that
+/// carry them in user and plain assistant messages only: not a system
+/// message, a tool result, or an assistant message with `tool_calls`.
+#[must_use]
+pub fn is_plain_turn(message: &ChatMessage) -> bool {
+    !message.is_system_role()
+        && message.role != "tool"
+        && !(message.role == "assistant"
+            && message
+                .extra
+                .get("tool_calls")
+                .is_some_and(serde_json::Value::is_array))
+}
+
+/// A client-sent identifier fit to name in an error or a trace: a short
+/// token of letters, digits, `_` and `-`, else `unknown`.
+fn shown_token(token: &str) -> &str {
+    let fits = !token.is_empty()
+        && token.len() <= 40
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if fits {
+        token
+    } else {
+        "unknown"
+    }
 }
 
 /// Classify a non-success upstream status into a [`ProviderError`].

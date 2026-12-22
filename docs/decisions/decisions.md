@@ -174,7 +174,8 @@ When the upstream is not OpenAI, `usage` is completed to OpenAI's schema so
 typed SDKs deserialize it, and `"estimated": true` is added only when LUMEN
 estimated the count. The OpenAI SDKs type `confidence` as required on `choice`
 and `score` answers: when the upstream gave none, LUMEN uses the highest
-probability.
+probability. An upstream that sends no probability for its choice gets an empty
+`probabilities` and no `confidence`: LUMEN never makes one up.
 
 With the OpenAI SDK, point `base_url` at LUMEN (use an SDK release that
 includes `client.decisions`):
@@ -384,7 +385,9 @@ Every `/v1/decisions` response carries a token count (ADR 003):
   estimate before the upstream call.
 
 Decision models bill **input tokens only**, so price them with
-`cost_per_1m_input` and no output price:
+`cost_per_1m_input`. Their output is recorded and costs nothing, even on a
+model that also serves chat and sets `cost_per_1m_output`. For a vendor that
+does bill decision output, set `cost_per_1m_decision_output`.
 
 | Model | `cost_per_1m_input` |
 |---|---|

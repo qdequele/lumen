@@ -218,6 +218,12 @@ pub trait ImageProvider: Send + Sync {
         })
     }
 
+    /// The image sizes the upstream is asked for when a request carries these
+    /// `extra` fields (`<width>x<height>` for a pair of sides). Only what
+    /// this provider sends counts: the price of an image can depend on it, and
+    /// a field that is not sent must neither be charged nor refused.
+    fn requested_sizes(&self, extra: &serde_json::Map<String, serde_json::Value>) -> Vec<String>;
+
     /// The configured provider name, for errors.
     fn image_provider_name(&self) -> &str;
 }

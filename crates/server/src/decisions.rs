@@ -86,7 +86,8 @@ async fn handle(
     // Each link is retried on its own provider's policy (ADR 021).
     state.resilience.apply_retry_overrides(&mut links);
     // Admission BEFORE the upstream call (M5 §5.2): reserve the input
-    // estimate; decisions bill input only, so no output is reserved.
+    // estimate. Decision output is free unless the model prices it, and tiny
+    // then, so none is reserved.
     let pricing = state.pricing();
     let estimated_input = tokens::estimate_decisions(&req);
     // A primary served by the group's own keys (BYOK) reserves no cost.
@@ -99,7 +100,7 @@ async fn handle(
     let estimated_cost = if keys.has_usable_pool(&first.route.provider_name) {
         0.0
     } else {
-        pricing.token_cost(&primary, estimated_input, 0)
+        pricing.decision_cost(&primary, estimated_input, 0)
     };
     let mut accounting = Accounting::begin(
         &state,
@@ -177,7 +178,7 @@ async fn handle(
     );
     let tokens_in = u64::from(usage.input_tokens);
     let tokens_out = u64::from(usage.output_tokens);
-    let cost = pricing.token_cost(&executed.model_used, tokens_in, tokens_out);
+    let cost = pricing.decision_cost(&executed.model_used, tokens_in, tokens_out);
     // Render before settling: a render failure returns a 500 and drops
     // `accounting` (refunding the reservation), never billing an error.
     let bytes = format::render(format, &response, &req)?;

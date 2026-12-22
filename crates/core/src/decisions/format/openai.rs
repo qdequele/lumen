@@ -363,10 +363,10 @@ impl Serialize for AnswerOut<'_> {
                 map.serialize_entry("name", name)?;
                 map.serialize_entry("choice", &Value(choice))?;
                 map.serialize_entry("probabilities", &ChoiceProbs(probabilities))?;
-                map.serialize_entry(
-                    "confidence",
-                    &confidence.unwrap_or_else(|| max_p(probabilities.iter().map(|(_, p)| *p))),
-                )?;
+                let highest = highest(probabilities.iter().map(|(_, p)| *p));
+                if let Some(confidence) = confidence.or(highest) {
+                    map.serialize_entry("confidence", &confidence)?;
+                }
             }
             Answer::Score {
                 score,
@@ -381,10 +381,10 @@ impl Serialize for AnswerOut<'_> {
                     _ => &[],
                 };
                 map.serialize_entry("probabilities", &ScoreProbs(probabilities, levels))?;
-                map.serialize_entry(
-                    "confidence",
-                    &confidence.unwrap_or_else(|| max_p(probabilities.iter().map(|(_, p)| *p))),
-                )?;
+                let highest = highest(probabilities.iter().map(|(_, p)| *p));
+                if let Some(confidence) = confidence.or(highest) {
+                    map.serialize_entry("confidence", &confidence)?;
+                }
             }
             Answer::Refusal => {
                 map.serialize_entry("type", "refusal")?;
@@ -395,8 +395,10 @@ impl Serialize for AnswerOut<'_> {
     }
 }
 
-fn max_p(ps: impl Iterator<Item = f64>) -> f64 {
-    ps.fold(0.0, f64::max)
+/// The highest probability; `None` for an answer without a distribution, so
+/// a confidence is never invented.
+fn highest(ps: impl Iterator<Item = f64>) -> Option<f64> {
+    ps.reduce(f64::max)
 }
 
 struct Value<'a>(&'a ChoiceValue);
@@ -687,6 +689,25 @@ mod tests {
                 r#""usage":{"input_tokens":10,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":2,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":12,"estimated":true}}"#
             )
         );
+    }
+
+    #[test]
+    fn an_answer_without_a_distribution_has_no_confidence() {
+        let choice = Question {
+            name: None,
+            instructions: None,
+            kind: QuestionKind::Choice { choices: vec![] },
+            raw: None,
+        };
+        let answer = Answer::Choice {
+            choice: ChoiceValue::Bool(true),
+            probabilities: vec![],
+            confidence: None,
+        };
+        let out = serde_json::to_value(AnswerOut(&answer, &choice)).unwrap();
+        assert_eq!(out["choice"], true);
+        assert_eq!(out["probabilities"], serde_json::json!([]));
+        assert!(out.get("confidence").is_none(), "{out}");
     }
 
     #[test]

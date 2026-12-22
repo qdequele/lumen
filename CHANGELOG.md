@@ -6,6 +6,20 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- `cost_per_1m_decision_output` on a model: USD per million output tokens of
+  `/v1/decisions` calls, for a vendor that bills them.
+- `cost_per_1m_image_input` on a model: USD per million image tokens in an
+  image call's input (the images of an edit). Unset, they cost
+  `cost_per_1m_input` as before. The response's `usage` now carries the
+  upstream's `input_tokens_details`; without a usable count in it, the image
+  part is estimated.
+- `cost_per_image_by_size` on a model: USD per generated image by requested
+  size, used by the budget reservation and the settled cost. Once set, a size
+  it does not list is refused with `LM-1001`. Only a size the provider sends
+  upstream counts (`image_size` on `google`), and `auto` names none.
+
 ### Changed
 
 - **Request limits.** Each is refused with `400 LM-1001` before any upstream
@@ -53,6 +67,13 @@ All notable changes to LUMEN are documented here. The format is based on
 - Migration 0024 adds an index on `usage_log (group_id, ts)`: account and
   project usage reports read only their time window. It is built at the first
   boot, in time proportional to the usage log.
+- **Decision output is free** unless the model sets
+  `cost_per_1m_decision_output`: a model serving both chat and decisions no
+  longer applies its `cost_per_1m_output` to decisions. The output tokens are
+  still recorded.
+- Virtual models: an override that sets `max_tokens` or
+  `max_completion_tokens` replaces the client's value under either name,
+  instead of sending both to an OpenAI-compatible provider.
 
 ### Fixed
 
@@ -89,6 +110,61 @@ All notable changes to LUMEN are documented here. The format is based on
   when it is sent.
 - Resolving a virtual model whose nested targets are all skipped no longer
   walks a shared child once per path.
+- JSON objects keep the key order the client sent, end to end: a structured
+  output or tool schema reaches every provider with its `properties` in the
+  order they were written, which models follow when they generate.
+- Gemini and Vertex AI: full JSON Schema works in structured outputs and tool
+  parameters. `$ref`, `const`, `["string", "null"]`, `oneOf`, `allOf` and
+  exclusive bounds are rewritten for Gemini's schema type, and keywords it has
+  no equivalent for are dropped. A request whose schemas (every tool and
+  the response format together) grow too large once their references are
+  resolved is refused with `LM-1001`.
+- Anthropic, Gemini, Vertex AI, Cohere and Bedrock: with `strict = true`, a
+  request is refused with `LM-1001` when it carries something the provider
+  cannot take: a `file` or `input_audio` content part, an image in a message
+  sent as text only (a tool result, for example), `reasoning_effort`, or
+  `n > 1`. Without `strict` these are still dropped, now with a `debug` log
+  that names the kind of content, never the content.
+- Vertex AI: the `global` location and the `us` and `eu` multi-regions reach
+  their own endpoints, and a location that is not a region name is a
+  configuration error.
+- Gemini and Vertex AI: tokens read from the provider's cache are reported in
+  `prompt_tokens_details.cached_tokens` and priced at
+  `cost_per_1m_cached_input` when the model sets it.
+- `finish_reason` is always one of OpenAI's values on Anthropic, Gemini,
+  Vertex AI, Cohere and Bedrock: refusals are `content_filter`, a full context
+  window is `length`, and a tool call cut by the token limit is `length`. A
+  generation the provider reports as failed is a retryable upstream error, so
+  retries and fallbacks run. Once a stream has begun it ends with the error
+  frame, after a usage chunk when the provider reported the tokens used: they
+  are what is settled. OpenAI-compatible providers do the same.
+- Gemini and Vertex AI: an error sent inside a stream is returned as the
+  upstream error it is, and before any chunk when the stream opens on it.
+- Gemini, Vertex AI and Cohere answers carry a real `created` time, and Gemini
+  ones a non-empty `id`, the same on every chunk of a stream.
+- ElevenLabs transcriptions are measured by the audio length ElevenLabs
+  reports (`audio_duration_secs`), silence included, with or without word
+  timings. The end of the last word is used only when there is no length.
+- Anthropic: `temperature` and `top_p` are no longer sent to the Claude models
+  that take neither (version 4.7 and later), and a `temperature` above 1 is
+  sent as 1. With `strict = true` such a value is refused with `LM-1001`.
+- Bedrock: an empty tool result or message no longer makes the request fail,
+  and `tool_choice: "none"` is honoured. Once the history holds a tool call it
+  cannot be: the request is then refused with `LM-1001` when `strict = true`.
+- Image fetching and webhooks: benchmarking (`198.18.0.0/15`), site-local
+  (`fec0::/10`) and IPv6 documentation addresses are treated as non-public. An
+  image URL whose host is an IPv6 address is fetched, or refused with
+  `LM-2006` when the address is not public.
+- Decisions: a choice whose probability the upstream did not send is returned
+  with an empty `probabilities` and no `confidence`, not with zeros.
+- Streaming from OpenAI-compatible providers, Azure and Mistral: a stream that
+  opens on an `error` event, or that holds only comments, is retried or served
+  by a fallback, as any failure before the first content. An `error` event
+  later in the stream ends it with the gateway's own error frame; an empty
+  `error` (`null`, `false`, `""` or `{}`) is none. `[DONE]` is forwarded as
+  soon as it is complete, with or without a line feed. An upstream
+  that sends only comments for longer than `first_token_timeout_ms` now times
+  out.
 
 ## [0.16.0] - 2026-12-17
 

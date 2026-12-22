@@ -784,6 +784,86 @@ async fn streaming_empty_first_frame_falls_over_and_penalises_the_breaker() {
     assert_eq!(fallback.received_requests().await.unwrap().len(), 2);
 }
 
+// A 200 whose first event is an error, or that only ever sends comments, has
+// delivered no content either: the fallback answers, the breaker is charged,
+// and the upstream's error text stays in the gateway.
+#[tokio::test]
+async fn streaming_error_event_or_comments_first_fall_over_like_an_open_failure() {
+    let good = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\ndata: [DONE]\n\n";
+    for opening in [
+        "data: {\"error\":{\"message\":\"org-SECRET\",\"code\":503}}\n\ndata: [DONE]\n\n",
+        ": PROCESSING\n\n: PROCESSING\n\n",
+    ] {
+        let primary = MockServer::start().await;
+        let fallback = MockServer::start().await;
+        for (server, body) in [(&primary, opening), (&fallback, good)] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .insert_header("content-type", "text/event-stream")
+                        .set_body_string(body),
+                )
+                .mount(server)
+                .await;
+        }
+        let base = spawn(&config_from(&fallback_config(
+            &primary.uri(),
+            &fallback.uri(),
+            1,
+            1,
+            30_000,
+        )))
+        .await;
+        for _ in 0..2 {
+            let body = stream_chat(&base, "gpt").await;
+            assert_eq!(body, good);
+        }
+        // The first failure opened the breaker.
+        assert_eq!(primary.received_requests().await.unwrap().len(), 1);
+    }
+}
+
+// After content was sent, an in-stream error ends the stream with the
+// gateway's own error frame.
+#[tokio::test]
+async fn streaming_error_event_after_content_becomes_the_gateways_error_frame() {
+    let upstream = MockServer::start().await;
+    let hello = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(format!(
+                    "{hello}data: {{\"error\":{{\"message\":\"org-SECRET\",\"code\":503}}}}\n\ndata: [DONE]\n\n"
+                )),
+        )
+        .mount(&upstream)
+        .await;
+    let base = spawn(&config_from(&single_provider_config(&upstream.uri()))).await;
+    let body = stream_chat(&base, "primary/gpt").await;
+    assert!(body.starts_with(hello), "{body}");
+    assert!(body.contains("LM-3003"), "{body}");
+    assert!(!body.contains("SECRET"), "{body}");
+}
+
+/// The whole body of one streamed chat.
+async fn stream_chat(base: &str, model: &str) -> String {
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({
+            "model": model,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap()
+}
+
 // First-frame-peek (issue #7): a silent upstream that opens but sends no bytes
 // must fail over on the first_token timeout, not hang the peek. (wiremock cannot
 // send headers then stall the body, so the whole response is delayed past the

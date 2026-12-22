@@ -56,6 +56,8 @@ pub(super) struct AnthropicTranslator {
     /// Set once `message_stop` or an `error` event was seen; later events are
     /// ignored.
     finished: bool,
+    /// What the last event read says was used, reported if it is a failure.
+    failed_usage: Option<Usage>,
 }
 
 impl AnthropicTranslator {
@@ -70,6 +72,7 @@ impl AnthropicTranslator {
             tool_indices: HashMap::new(),
             next_tool_index: 0,
             finished: false,
+            failed_usage: None,
         }
     }
 
@@ -201,9 +204,13 @@ impl SseTranslator for AnthropicTranslator {
                     usage.output_tokens,
                     self.prompt_details(),
                 );
+                self.failed_usage = Some(usage);
+                let finish_reason =
+                    map_finish_reason(&self.provider_name, delta.stop_reason.as_deref())
+                        .inspect_err(|_| self.finished = true)?;
                 Ok(vec![StreamItem::Chunk(self.chunk(
                     ChatDelta::default(),
-                    map_finish_reason(delta.stop_reason.as_deref()),
+                    finish_reason,
                     Some(usage),
                 ))])
             }
@@ -218,6 +225,13 @@ impl SseTranslator for AnthropicTranslator {
             }
             AnthropicEvent::Ignored => Ok(Vec::new()),
         }
+    }
+
+    fn failed_usage(&self) -> Option<ChatChunk> {
+        self.failed_usage.map(|usage| ChatChunk {
+            choices: Vec::new(),
+            ..self.chunk(ChatDelta::default(), None, Some(usage))
+        })
     }
 }
 

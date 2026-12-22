@@ -44,7 +44,11 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `preserve_order`: request bodies are parsed and re-serialized, and the key
+# order of a JSON schema (`response_format`, `tools`) is part of its meaning,
+# since models generate structured fields in schema order. `Map::remove` moves
+# the last entry into the hole: use `shift_remove` where order matters.
+serde_json = { version = "1", features = ["preserve_order"] }
 # OpenAPI document (docs/openapi.yaml): parsed once to serve GET /openapi.json and to pin the router against it in tests. Maintained fork of serde_yaml, MIT/Apache-2.0.
 serde_yaml_ng = "0.10"
 # Virtual-model `switch` conditions (ADR 014): `regex` operator, compiled at load.

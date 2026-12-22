@@ -37,6 +37,7 @@ pub mod ocr;
 pub mod ocr_chat;
 pub mod ollama;
 pub mod openai;
+mod passthrough;
 pub mod pinecone;
 pub mod quiver;
 pub mod registry;

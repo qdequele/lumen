@@ -494,6 +494,20 @@ async fn resolve_vetted_addr(
     cancel: &CancellationToken,
 ) -> Result<std::net::SocketAddr, GatewayError> {
     let allow_private = policy.allow_private_ips;
+    // An IP literal needs no lookup, and `Url` writes an IPv6 one in brackets,
+    // which the resolver does not take. The connection goes to the literal
+    // itself, so checking it is enough.
+    let literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = literal.parse::<IpAddr>() {
+        if !allow_private && !is_public_ip(&ip) {
+            tracing::debug!("image fetch rejected: non-public address");
+            return Err(GatewayError::ImageUrlRejected);
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
     let host_owned = host.to_owned();
     // std DNS resolution is blocking - keep it off the runtime. Bound it by the
     // per-fetch timeout and honor cancellation so a slow resolver cannot exceed
@@ -569,8 +583,8 @@ async fn read_capped(
 }
 
 /// Whether an IP address is a routable public address. Any loopback, private,
-/// link-local, unique-local, unspecified, shared, documentation, or multicast
-/// address returns `false` - the SSRF block that cannot be disabled.
+/// link-local, unique-local, site-local, unspecified, shared, benchmarking,
+/// documentation, or multicast address returns `false` - the SSRF block that cannot be disabled.
 #[must_use]
 pub fn is_public_ip(ip: &IpAddr) -> bool {
     match ip {
@@ -587,6 +601,8 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
                 // 192.0.0.0/24 IETF protocol assignments.
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                // 198.18.0.0/15 network benchmarking (RFC 2544).
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
                 // 224.0.0.0/4 multicast and 240.0.0.0/4 reserved.
                 || o[0] >= 224)
         }
@@ -602,6 +618,10 @@ pub fn is_public_ip(ip: &IpAddr) -> bool {
                 || (seg[0] & 0xfe00) == 0xfc00
                 // fe80::/10 link-local unicast.
                 || (seg[0] & 0xffc0) == 0xfe80
+                // fec0::/10 site-local (deprecated).
+                || (seg[0] & 0xffc0) == 0xfec0
+                // 2001:db8::/32 documentation.
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
                 // ff00::/8 multicast.
                 || (seg[0] & 0xff00) == 0xff00
                 // Transition ranges that embed an IPv4 address an attacker
@@ -667,6 +687,23 @@ mod tests {
         assert!(!is_public_ip(&"2002:7f00:1::".parse().unwrap())); // 6to4
         assert!(!is_public_ip(&"2001:0:abcd::".parse().unwrap())); // Teredo
         assert!(!is_public_ip(&"::7f00:1".parse().unwrap())); // IPv4-compatible
+        for special in [
+            "192.0.2.1",  // documentation
+            "198.18.0.1", // benchmarking, both ends
+            "198.19.255.254",
+            "198.51.100.1",    // documentation
+            "203.0.113.1",     // documentation
+            "224.0.0.1",       // multicast
+            "240.0.0.1",       // reserved
+            "255.255.255.255", // broadcast
+            "::ffff:198.18.0.1",
+            "fec0::1",     // site-local
+            "feff::1",     // site-local, last /16
+            "2001:db8::1", // documentation
+            "ff02::1",     // multicast
+        ] {
+            assert!(!is_public_ip(&special.parse().unwrap()), "{special}");
+        }
     }
 
     #[test]
@@ -674,6 +711,10 @@ mod tests {
         assert!(is_public_ip(&v4(1, 1, 1, 1)));
         assert!(is_public_ip(&v4(8, 8, 8, 8)));
         assert!(is_public_ip(&"2606:4700:4700::1111".parse().unwrap()));
+        // The neighbours of the special ranges.
+        for public in ["198.17.255.255", "198.20.0.1", "2001:db7::1", "2001:db9::1"] {
+            assert!(is_public_ip(&public.parse().unwrap()), "{public}");
+        }
     }
 
     #[test]
@@ -766,6 +807,41 @@ mod tests {
             .mount(&server)
             .await;
         server
+    }
+
+    /// An IPv6 literal needs no lookup: it is vetted and fetched as it is.
+    #[tokio::test]
+    async fn an_ipv6_literal_host_is_fetched_or_refused_as_an_address() {
+        let Ok(listener) = std::net::TcpListener::bind("[::1]:0") else {
+            return; // no IPv6 on this machine
+        };
+        let server = MockServer::builder().listener(listener).start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(b"PNG".to_vec())
+                    .insert_header("content-type", "image/png"),
+            )
+            .mount(&server)
+            .await;
+        let target = format!("http://[::1]:{}/img.png", server.address().port());
+        let mut policy = ImageFetchPolicy {
+            enabled: true,
+            allowed_schemes: vec!["http".to_owned()],
+            allow_private_ips: true,
+            ..ImageFetchPolicy::default()
+        };
+        let fetched = AtomicU64::new(0);
+        let cancel = CancellationToken::new();
+        let uri = fetch_to_data_uri(&target, &policy, &fetched, &cancel)
+            .await
+            .unwrap();
+        assert!(uri.starts_with("data:image/png;base64,"), "{uri}");
+
+        policy.allow_private_ips = false;
+        let refused = fetch_to_data_uri(&target, &policy, &fetched, &cancel).await;
+        assert!(matches!(refused, Err(GatewayError::ImageUrlRejected)));
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     /// The shared client reaches a NAMED host only through the address pinned

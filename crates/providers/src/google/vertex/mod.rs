@@ -118,6 +118,16 @@ pub enum VertexConfigError {
         name: String,
     },
 
+    /// The location is not a region name, so it can name no endpoint.
+    #[error(
+        "Vertex AI provider '{name}' has an invalid location (a region such as `us-central1`, \
+         `global`, `us` or `eu`)"
+    )]
+    InvalidLocation {
+        /// The offending provider's name.
+        name: String,
+    },
+
     /// No GCP project id was configured or present in the credentials.
     #[error("Vertex AI provider '{name}' requires a GCP project id")]
     MissingProject {
@@ -134,6 +144,16 @@ pub enum VertexConfigError {
     },
 }
 
+/// The aiplatform endpoint of a location: the global one, a multi-region
+/// (`us`, `eu`), or a region.
+fn default_endpoint(location: &str) -> String {
+    match location {
+        "global" => "https://aiplatform.googleapis.com".to_owned(),
+        "us" | "eu" => format!("https://aiplatform.{location}.rep.googleapis.com"),
+        region => format!("https://{region}-aiplatform.googleapis.com"),
+    }
+}
+
 impl VertexProvider {
     /// Construct a Vertex AI provider.
     ///
@@ -142,13 +162,14 @@ impl VertexProvider {
     ///   `token_uri` is the OAuth endpoint (a wiremock URL in tests). `None`
     ///   builds an unconfigured provider whose requests fail with a
     ///   provider-named upstream error (the gateway still boots).
-    /// * `location` is the GCP region (e.g. `us-central1`).
+    /// * `location` is the GCP region (e.g. `us-central1`), `global`, or the
+    ///   `us` / `eu` multi-region.
     /// * `endpoint_base` overrides the derived aiplatform host; when `None` the
-    ///   standard `https://{location}-aiplatform.googleapis.com` is used.
+    ///   location's own endpoint is used.
     ///
     /// # Errors
     /// Returns a [`VertexConfigError`] if supplied credentials are unparseable,
-    /// or the project id or region cannot be determined.
+    /// or the project id or region is missing or invalid.
     pub fn new(
         client: reqwest::Client,
         provider_name: impl Into<String>,
@@ -182,8 +203,18 @@ impl VertexProvider {
             name: provider_name.clone(),
         })?;
 
+        if location.is_empty()
+            || !location
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(VertexConfigError::InvalidLocation {
+                name: provider_name,
+            });
+        }
+
         let endpoint_base = endpoint_base
-            .unwrap_or_else(|| format!("https://{location}-aiplatform.googleapis.com"))
+            .unwrap_or_else(|| default_endpoint(&location))
             .trim_end_matches('/')
             .to_owned();
 
@@ -239,11 +270,12 @@ impl VertexProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<StreamItem, ProviderError>>, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             super::UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         let ready = self.ready()?;
         let token = ready.auth.token(&cancel).await?;
@@ -272,11 +304,12 @@ impl ChatProvider for VertexProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<ChatResponse, ProviderError> {
-        crate::mapping::check_unsupported_chat_fields(
+        crate::mapping::check_chat_request(
             &self.provider_name,
             self.strict,
-            &req.extra,
+            &req,
             super::UNSUPPORTED_CHAT_FIELDS,
+            crate::mapping::is_plain_turn,
         )?;
         let ready = self.ready()?;
         let token = ready.auth.token(&cancel).await?;
@@ -363,6 +396,41 @@ mod tests {
             "https://us-central1-aiplatform.googleapis.com/v1/projects/my-project/\
              locations/us-central1/publishers/google/models/gemini-2.0-flash:streamGenerateContent?alt=sse"
         );
+    }
+
+    #[test]
+    fn each_location_has_its_own_endpoint() {
+        let build = |location: &str| {
+            VertexProvider::new(
+                reqwest::Client::new(),
+                "vertex",
+                Some(&creds()),
+                None,
+                Some(location.to_owned()),
+                None,
+            )
+        };
+        for (location, host) in [
+            ("global", "aiplatform.googleapis.com"),
+            ("us", "aiplatform.us.rep.googleapis.com"),
+            ("eu", "aiplatform.eu.rep.googleapis.com"),
+            ("europe-west1", "europe-west1-aiplatform.googleapis.com"),
+        ] {
+            let p = build(location).expect("builds");
+            assert_eq!(
+                ready(&p).model_url("m", false),
+                format!(
+                    "https://{host}/v1/projects/key-project/locations/{location}/\
+                     publishers/google/models/m:generateContent"
+                )
+            );
+        }
+        for bad in ["", "a/b", "example.com#", "US"] {
+            assert!(
+                matches!(build(bad), Err(VertexConfigError::InvalidLocation { .. })),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

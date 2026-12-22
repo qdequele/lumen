@@ -389,7 +389,7 @@ async fn jina_text_embed_omits_dimensions_by_default() {
         .keys()
         .map(String::as_str)
         .collect();
-    assert_eq!(keys, vec!["input", "model"], "got body: {body}");
+    assert_eq!(keys, vec!["model", "input"], "got body: {body}");
 }
 
 // --------------------------------------------------------------------------

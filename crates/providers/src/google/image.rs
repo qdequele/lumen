@@ -134,6 +134,11 @@ struct Generated {
     output_tokens: u64,
 }
 
+/// The one size field the Interactions API takes (`1K`, `2K`, `4K`).
+fn image_size(extra: &Map<String, Value>) -> Option<&str> {
+    extra.get("image_size").and_then(Value::as_str)
+}
+
 impl GoogleProvider {
     async fn generate_one(
         &self,
@@ -150,7 +155,7 @@ impl GoogleProvider {
                     .output_format
                     .map(|format| format!("image/{}", format.to_ascii_lowercase())),
                 aspect_ratio: text_field("aspect_ratio"),
-                image_size: text_field("image_size"),
+                image_size: image_size(job.extra),
             },
             store: false,
         };
@@ -254,6 +259,10 @@ impl ImageProvider for GoogleProvider {
         self.run(&job, req.count(), &cancel).await
     }
 
+    fn requested_sizes(&self, extra: &Map<String, Value>) -> Vec<String> {
+        image_size(extra).map(str::to_owned).into_iter().collect()
+    }
+
     fn image_provider_name(&self) -> &str {
         &self.provider_name
     }
@@ -307,6 +316,7 @@ impl GoogleProvider {
             usage: (input_tokens > 0 || output_tokens > 0).then_some(ImageUsage {
                 input_tokens,
                 output_tokens,
+                input_tokens_details: None,
                 total_tokens: input_tokens.saturating_add(output_tokens),
                 estimated: None,
             }),

@@ -41,25 +41,43 @@ pub trait SseTranslator: Send + 'static {
     /// Returns a [`ProviderError`] if the event is malformed or the upstream
     /// signalled an in-stream error.
     fn translate(&mut self, event: &SseEvent) -> Result<Vec<StreamItem>, ProviderError>;
+
+    /// A chunk with the token counts of the event [`translate`] just failed
+    /// on, when it carried any: a generation the upstream reports as failed
+    /// is still counted, and the stream settles on that count.
+    ///
+    /// [`translate`]: SseTranslator::translate
+    fn failed_usage(&self) -> Option<ChatChunk>;
 }
 
 /// Pipe an upstream byte stream through the incremental SSE parser and a
-/// provider translator, yielding translated [`StreamItem`]s.
+/// provider translator, yielding translated [`StreamItem`]s. A failure is
+/// preceded by its usage ([`SseTranslator::failed_usage`]), unless it is the
+/// first thing the stream yields: the request can then be served elsewhere.
 pub fn translate_sse_stream<T: SseTranslator>(
     bytes: BoxStream<'static, Result<Bytes, ProviderError>>,
     translator: T,
 ) -> BoxStream<'static, Result<StreamItem, ProviderError>> {
     bytes
         .scan(
-            (SseParser::new(), translator),
-            |(parser, translator), item| {
+            (SseParser::new(), translator, false),
+            |(parser, translator, started), item| {
                 let out: Vec<Result<StreamItem, ProviderError>> = match item {
                     Ok(chunk) => match parser.push(&chunk) {
                         Ok(events) => events
                             .iter()
                             .flat_map(|event| match translator.translate(event) {
-                                Ok(items) => items.into_iter().map(Ok).collect::<Vec<_>>(),
-                                Err(e) => vec![Err(e)],
+                                Ok(items) => {
+                                    *started |= !items.is_empty();
+                                    items.into_iter().map(Ok).collect::<Vec<_>>()
+                                }
+                                Err(e) => translator
+                                    .failed_usage()
+                                    .filter(|chunk| *started && counts_tokens(chunk))
+                                    .map(|usage| Ok(StreamItem::Chunk(usage)))
+                                    .into_iter()
+                                    .chain([Err(e)])
+                                    .collect(),
                             })
                             .collect(),
                         Err(e) => vec![Err(e)],
@@ -71,6 +89,12 @@ pub fn translate_sse_stream<T: SseTranslator>(
         )
         .flatten()
         .boxed()
+}
+
+fn counts_tokens(chunk: &ChatChunk) -> bool {
+    chunk
+        .usage
+        .is_some_and(|usage| usage.prompt_tokens > 0 || usage.completion_tokens > 0)
 }
 
 /// Adapt a translated item stream to the `chat_stream_bytes` signature:

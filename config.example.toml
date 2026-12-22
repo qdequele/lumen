@@ -371,6 +371,23 @@ health_check_interval_ms = 30000  # probe cadence (must not be 0 when enabled)
 #                 optional prices (USD), the source of cost counting and hard
 #                 budgets (cost_per_minute: per minute of audio, speech to text;
 #                 cost_per_page: per OCR'd page)
+#   cost_per_1m_decision_output
+#                 optional price (USD) of the output tokens of /v1/decisions
+#                 calls. Unset: free, even when cost_per_1m_output is set, so
+#                 a model can serve both chat and decisions.
+#   cost_per_1m_image_input
+#                 optional price (USD) of the image part of an image call's
+#                 input (the images of an edit), for vendors that price it
+#                 apart from text. Defaults to cost_per_1m_input.
+#   cost_per_image_by_size
+#                 optional prices (USD) per generated image by requested size,
+#                 e.g. { "2K" = 0.134, "4K" = 0.24 }. Needs cost_per_image, the
+#                 price when a request names no size, or "auto". The size is
+#                 what the request puts in image_size, size, resolution or
+#                 width and height ("1024x1536"), in any case, among the
+#                 fields the provider sends upstream (google: image_size
+#                 only); a size not listed is refused with LM-1001 before any
+#                 upstream call.
 #   ocr_prompt / ocr_max_tokens / ocr_temperature
 #                 an "ocr" model on a kind served through its chat route
 #                 (every kind with chat but mistral): the prompt sent with
@@ -680,6 +697,7 @@ capabilities = ["rerank"]
 # upstream_id = "gpt-image-2.6-flare"
 # capabilities = ["image_generation"]
 # cost_per_1m_input = 5.0
+# cost_per_1m_image_input = 8.0    # the input images of an edit
 # cost_per_1m_output = 30.0
 #
 # [[providers.models]]            # under the `google` provider
@@ -687,6 +705,7 @@ capabilities = ["rerank"]
 # upstream_id = "gemini-nano-banana-2.1"
 # capabilities = ["image_generation"]
 # cost_per_image = 0.0336
+# cost_per_image_by_size = { "1K" = 0.0336, "4K" = 0.113 }   # refuse any other size
 
 # ElevenLabs: speech to text (Scribe models), served on
 # POST /v1/audio/transcriptions in OpenAI's multipart format (ADR 026). Auth is
