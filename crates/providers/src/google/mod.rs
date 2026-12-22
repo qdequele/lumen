@@ -935,7 +935,7 @@ fn translate_response_format(
         }
         Some(other) => {
             tracing::debug!(
-                response_format_type = other,
+                response_format_type = crate::mapping::shown_token(other),
                 "gemini chat: unrecognised response_format type dropped"
             );
             (None, None)

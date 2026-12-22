@@ -176,7 +176,7 @@ pub fn is_plain_turn(message: &ChatMessage) -> bool {
 
 /// A client-sent identifier fit to name in an error or a trace: a short
 /// token of letters, digits, `_` and `-`, else `unknown`.
-fn shown_token(token: &str) -> &str {
+pub(crate) fn shown_token(token: &str) -> &str {
     let fits = !token.is_empty()
         && token.len() <= 40
         && token

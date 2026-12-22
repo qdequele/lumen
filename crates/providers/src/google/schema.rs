@@ -65,6 +65,49 @@ const KEPT: &[&str] = &[
     "propertyOrdering",
 ];
 
+/// JSON Schema keywords Gemini has no equivalent for: the only ones a trace
+/// names. Any other key is the client's own text, which is not logged.
+const DROPPED: &[&str] = &[
+    "$schema",
+    "$id",
+    "$anchor",
+    "$comment",
+    "$defs",
+    "$dynamicAnchor",
+    "$dynamicRef",
+    "$recursiveAnchor",
+    "$recursiveRef",
+    "$vocabulary",
+    "additionalItems",
+    "additionalProperties",
+    "contains",
+    "contentEncoding",
+    "contentMediaType",
+    "contentSchema",
+    "definitions",
+    "dependencies",
+    "dependentRequired",
+    "dependentSchemas",
+    "deprecated",
+    "discriminator",
+    "else",
+    "examples",
+    "if",
+    "maxContains",
+    "minContains",
+    "multipleOf",
+    "not",
+    "patternProperties",
+    "prefixItems",
+    "propertyNames",
+    "readOnly",
+    "then",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+    "uniqueItems",
+    "writeOnly",
+];
+
 /// Rewrite a client's JSON Schema for Gemini (see the module docs). Property
 /// names are never touched and their order is kept.
 ///
@@ -296,7 +339,7 @@ impl<'a> Converter<'a, '_> {
                         out.insert(kept.to_owned(), value.clone());
                     }
                 }
-                dropped => trace_dropped(dropped),
+                dropped => trace_dropped(known_keyword(dropped)),
             }
         }
         if ["$ref", "allOf", "anyOf", "oneOf"]
@@ -378,6 +421,15 @@ fn one(key: &str, value: Value) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert(key.to_owned(), value);
     map
+}
+
+/// `key` when it is one of [`DROPPED`], else `unknown`.
+fn known_keyword(key: &str) -> &str {
+    if DROPPED.contains(&key) {
+        key
+    } else {
+        "unknown"
+    }
 }
 
 fn trace_dropped(keyword: &str) {
@@ -783,5 +835,16 @@ mod tests {
         let mut budget = SchemaBudget::default();
         assert!(gemini_schema(&one, "google", &mut budget).is_ok());
         assert!(gemini_schema(&other, "google", &mut budget).is_ok());
+    }
+
+    #[test]
+    fn a_trace_names_known_keywords_only() {
+        assert_eq!(
+            known_keyword("additionalProperties"),
+            "additionalProperties"
+        );
+        for own in ["my-notes", "x\nlevel=error", "AdditionalProperties", ""] {
+            assert_eq!(known_keyword(own), "unknown");
+        }
     }
 }

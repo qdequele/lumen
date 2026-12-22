@@ -269,7 +269,7 @@ fn translate_response_format(format: &Value) -> Option<Value> {
         )),
         other => {
             tracing::debug!(
-                response_format_type = other,
+                response_format_type = other.map(crate::mapping::shown_token),
                 "cohere chat: unrecognised response_format shape dropped"
             );
             None

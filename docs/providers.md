@@ -1503,7 +1503,7 @@ tool and the `response_format` together, grow by more than about 4 MiB once
 their references are inlined is refused (400 `LM-1001`); what the client
 wrote itself does not count. Note that `additionalProperties: false` is
 therefore **dropped, not enforced**, on Gemini: the model may still emit
-extra keys (each strip is logged at `debug` level).
+extra keys (each strip is logged at `debug` level, naming JSON Schema keywords only).
 
 ² Cohere v2 has no separate `json_schema` type: OpenAI's
 `{"type": "json_schema", "json_schema": {"schema": ...}}` collapses onto
