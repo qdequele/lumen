@@ -119,3 +119,10 @@ the bench rules of decision 3 (and those of ADR 018, which team pools share):
 The key's shown status stays its last observed health. A key refused for one
 model keeps showing `failing` for up to 10 minutes while it serves others, so
 the Lab gets one alert and not one per alternation.
+
+A platform key that cannot be decrypted (sealed with another master key) keeps
+its place in the pool, is shown as `failing` and serves nothing. When no enabled
+key can be decrypted, the request fails `LM-5002` (500) without calling
+upstream: the fault is the gateway's, not a rate limit of the provider. It is
+not retried and the breaker ignores it; a chain may move on under
+`provider_error`.

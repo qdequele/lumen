@@ -59,8 +59,10 @@ All notable changes to LUMEN are documented here. The format is based on
 - **Team keys fail closed at boot.** A stored team or platform key that cannot
   be decrypted (sealed with another master key) keeps its place in its pool and
   serves nothing, so its team is not served on the platform's key unless it
-  turned the fallback on; the log names the key's id. If the key tables cannot
-  be read at all, the gateway refuses to start.
+  turned the fallback on; the log names the key's id and the admin API lists it
+  as `failing`. A provider none of whose platform keys can be decrypted answers
+  `500 LM-5002` (new code), not a rate limit, and its chains move on. If the key
+  tables cannot be read at all, the gateway refuses to start.
 - `PUT /admin/provider-keys/{name}` refuses, with `400 LM-1001`, a key the
   provider's kind cannot use (service-account credentials that do not parse),
   and config writes are validated with the stored keys a restart would use.

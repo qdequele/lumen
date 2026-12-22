@@ -104,7 +104,10 @@ downgrading the binary.
 
 - A pool key that cannot be decrypted stays in its pool as a key that serves
   nothing, so decision 2 holds for its team (fallback off: the request fails)
-  and no other team's keys are affected. The error log names the key id. If the
+  and no other team's keys are affected. It never counts as usable: with the
+  fallback on, the platform's cost is reserved and the platform's breaker
+  applies. The admin API shows it as `failing`, and the error log names the key
+  id. If the
   key tables cannot be read at boot, the gateway refuses to start.
 - A pool write (key added or deleted, fallback switched, platform keys alike)
   rebuilds the live pools before it answers, under the guard a reload's own

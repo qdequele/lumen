@@ -297,7 +297,8 @@ nothing to back up.
 - **Restore needs the matching `LUMEN_MASTER_KEY`.** Stored provider keys
   are encrypted under it; a restored database without the same master key
   serves virtual keys and history fine, but every stored provider key is
-  undecryptable (re-enter them via the admin API). Per
+  undecryptable (re-enter them via the admin API; pool keys are listed as
+  `failing`, and a platform pool with no other key answers `LM-5002`). Per
   [SECURITY.md](https://github.com/qdequele/lumen/blob/main/SECURITY.md),
   the key and the database are a pair: back up and protect them together,
   but never in the same place.

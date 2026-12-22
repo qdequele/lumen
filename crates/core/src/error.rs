@@ -184,6 +184,17 @@ pub enum ProviderError {
         /// The provider whose platform pool has no enabled key.
         provider: String,
     },
+
+    /// No enabled key of the provider's platform pool (ADR 019) can be
+    /// decrypted with this gateway's master key. A fault of the gateway, found
+    /// without calling upstream: never retried, never a provider fault (the
+    /// breaker is untouched); a fallback chain may move on under its
+    /// `provider_error` trigger. Maps to LM-5002.
+    #[error("no platform key for provider '{provider}' can be decrypted")]
+    PlatformKeysUnreadable {
+        /// The provider whose platform keys cannot be decrypted.
+        provider: String,
+    },
 }
 
 impl ProviderError {
@@ -212,7 +223,8 @@ impl ProviderError {
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
             | ProviderError::PlatformKeysRateLimited { .. }
-            | ProviderError::PlatformKeysDisabled { .. } => false,
+            | ProviderError::PlatformKeysDisabled { .. }
+            | ProviderError::PlatformKeysUnreadable { .. } => false,
         }
     }
 
@@ -254,7 +266,8 @@ impl ProviderError {
             | ProviderError::ContentFiltered { .. }
             | ProviderError::TeamKeysExhausted { .. }
             | ProviderError::PlatformKeysRateLimited { .. }
-            | ProviderError::PlatformKeysDisabled { .. } => false,
+            | ProviderError::PlatformKeysDisabled { .. }
+            | ProviderError::PlatformKeysUnreadable { .. } => false,
         }
     }
 
@@ -523,6 +536,12 @@ pub enum GatewayError {
     #[error("No key is enabled for provider '{provider}' on this gateway.")]
     PlatformKeysDisabled { provider: String },
 
+    /// No enabled key of the provider's platform key pool (ADR 019) can be
+    /// decrypted: a fault of this gateway (its master key, or the stored
+    /// row), which an operator must fix. Never names a key.
+    #[error("This gateway cannot read the keys it stores for provider '{provider}'.")]
+    PlatformKeysUnreadable { provider: String },
+
     // ---- Auth / budget errors (LM-4xxx, codes pinned by the M5 spec) --------
     /// A hard budget the key is subject to is exhausted: its own
     /// `budget_max`, or its budget group's shared pool (ADR 009). Enforced
@@ -612,6 +631,7 @@ impl GatewayError {
             GatewayError::Unauthorized => "LM-4004",
             GatewayError::PlatformOnly => "LM-4005",
             GatewayError::Internal(_) => "LM-5001",
+            GatewayError::PlatformKeysUnreadable { .. } => "LM-5002",
             GatewayError::ClientCancelled => "LM-6001",
         }
     }
@@ -650,7 +670,7 @@ impl GatewayError {
             // exists for logs/metrics, not for anything the client reads. Not
             // a 5xx - never counted against internal-error rates (issue #11).
             GatewayError::ClientCancelled => 499,
-            GatewayError::Internal(_) => 500,
+            GatewayError::Internal(_) | GatewayError::PlatformKeysUnreadable { .. } => 500,
             GatewayError::Upstream { .. }
             | GatewayError::UpstreamInvalidResponse { .. }
             | GatewayError::UpstreamStreamInterrupted { .. }
@@ -703,7 +723,9 @@ impl GatewayError {
             | GatewayError::TeamKeysExhausted { .. }
             | GatewayError::PlatformKeysDisabled { .. }
             | GatewayError::UpstreamRateLimited { .. } => ErrorType::UpstreamError,
-            GatewayError::Internal(_) => ErrorType::Internal,
+            GatewayError::Internal(_) | GatewayError::PlatformKeysUnreadable { .. } => {
+                ErrorType::Internal
+            }
             GatewayError::ClientCancelled => ErrorType::ClientCancelled,
         }
     }
@@ -846,6 +868,11 @@ impl GatewayError {
             },
             ProviderError::PlatformKeysDisabled { provider: p } => {
                 GatewayError::PlatformKeysDisabled {
+                    provider: p_or(provider, p),
+                }
+            }
+            ProviderError::PlatformKeysUnreadable { provider: p } => {
+                GatewayError::PlatformKeysUnreadable {
                     provider: p_or(provider, p),
                 }
             }
@@ -1170,6 +1197,23 @@ mod tests {
         assert_eq!(
             ge.public_message(),
             "No key is enabled for provider 'openai' on this gateway."
+        );
+    }
+
+    #[test]
+    fn unreadable_platform_keys_are_an_internal_lm_5002_that_never_retries() {
+        let err = ProviderError::PlatformKeysUnreadable {
+            provider: "openai".into(),
+        };
+        assert!(!err.is_retryable());
+        assert!(!err.is_provider_fault(), "the breaker must ignore it");
+        let ge = GatewayError::from_provider("ignored", err);
+        assert_eq!(ge.code(), "LM-5002");
+        assert_eq!(ge.http_status(), 500);
+        assert_eq!(ge.error_type(), ErrorType::Internal);
+        assert_eq!(
+            ge.public_message(),
+            "This gateway cannot read the keys it stores for provider 'openai'."
         );
     }
 

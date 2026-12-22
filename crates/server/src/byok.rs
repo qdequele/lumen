@@ -212,6 +212,17 @@ impl PoolKey {
         }
     }
 
+    /// Whether the stored key could not be decrypted (its secret is then
+    /// empty): it keeps its place in the pool, and never serves.
+    fn sealed(&self) -> bool {
+        self.secret.trim().is_empty()
+    }
+
+    /// Whether this key can serve `model` right now.
+    fn can_serve(&self, now_ms: i64, model: &str) -> bool {
+        !self.sealed() && self.bench(now_ms, model).is_none()
+    }
+
     /// Report a team key the provider refuses, once until it works again.
     /// Nothing outside Lab mode or for a key that is not a Lab team's.
     fn report_failing(
@@ -375,7 +386,7 @@ impl Pool {
     /// Whether a key of the pool can serve `model` right now.
     fn usable(&self, model: &str) -> bool {
         let now = now_ms();
-        self.keys.iter().any(|k| k.bench(now, model).is_none())
+        self.keys.iter().any(|k| k.can_serve(now, model))
     }
 
     /// How long until a key rate-limited for `model` may serve it again: the
@@ -485,7 +496,7 @@ impl TeamPools {
             let previous = old
                 .get(&record.group_id)
                 .and_then(|providers| providers.get(&record.provider))
-                .and_then(|pool| pool.keys.iter().find(|k| k.id == record.id))
+                .and_then(|pool| pool.keys.iter().find(|k| k.id == record.id && !k.sealed()))
                 .cloned();
             if let Some(previous) = &previous {
                 previous.label.store(Arc::new(record.label.clone()));
@@ -598,7 +609,7 @@ impl TeamPools {
             }
             let previous = old
                 .get(&record.provider)
-                .and_then(|pool| pool.keys.iter().find(|k| k.id == record.id))
+                .and_then(|pool| pool.keys.iter().find(|k| k.id == record.id && !k.sealed()))
                 .cloned();
             pool.push(
                 previous.unwrap_or_else(|| Arc::new(PoolKey::new(record.id, record.label, secret))),
@@ -689,6 +700,12 @@ impl TeamPools {
 /// A key's health as the admin API shows it: a status and a secret-free
 /// detail when it is not healthy.
 fn health_status(key: &PoolKey) -> (&'static str, Option<String>) {
+    if key.sealed() {
+        return (
+            "failing",
+            Some("the stored key cannot be decrypted: delete it and add it again".to_owned()),
+        );
+    }
     match lock(&key.state).health.clone() {
         Health::Unused => ("unused", None),
         Health::Ok => ("ok", None),
@@ -925,7 +942,8 @@ impl RequestKeys {
     /// configured key (`platform`). A pool, even with every key disabled,
     /// replaces the configured key: an exhausted pool ends the attempt with
     /// an error naming the cause ([`Pool::exhausted`]), and a pool with no
-    /// enabled key with [`ProviderError::PlatformKeysDisabled`].
+    /// enabled key with [`ProviderError::PlatformKeysDisabled`], or with
+    /// [`ProviderError::PlatformKeysUnreadable`] when none can be decrypted.
     async fn serve_platform<T, P, PF, K, KF>(
         &self,
         registry: &Registry,
@@ -949,6 +967,11 @@ impl RequestKeys {
                 Rotation::Failed(error) => return Err(error),
                 Rotation::Exhausted { .. } if pool.keys.is_empty() => {
                     return Err(ProviderError::PlatformKeysDisabled {
+                        provider: provider.to_owned(),
+                    });
+                }
+                Rotation::Exhausted { .. } if pool.keys.iter().all(|k| k.sealed()) => {
+                    return Err(ProviderError::PlatformKeysUnreadable {
                         provider: provider.to_owned(),
                     });
                 }
@@ -1031,7 +1054,7 @@ where
         let Some(key) = pool.keys.get(index) else {
             continue;
         };
-        if key.bench(now_ms(), model).is_some() {
+        if !key.can_serve(now_ms(), model) {
             continue;
         }
         let Some(set) = key.providers(registry, provider) else {
@@ -1054,7 +1077,11 @@ where
                     (Some(wait), _) => Some(wait.min(MAX_RATE_LIMIT_BENCH)),
                     // Nothing else can serve: leave the key to the executor's
                     // backoff, as a configured key would be.
-                    (None, Owner::Platform) if count == 1 => None,
+                    (None, Owner::Platform)
+                        if pool.keys.iter().filter(|k| !k.sealed()).count() == 1 =>
+                    {
+                        None
+                    }
                     (None, _) => Some(RATE_LIMIT_BENCH),
                 };
                 key.rate_limited(model, bench);
@@ -1551,6 +1578,51 @@ mod tests {
             .expect("served by the configured key");
         assert_eq!(served, Served::Platform);
         assert_eq!(configured.load(Ordering::SeqCst), 1);
+    }
+
+    /// A platform key row whose secret could not be decrypted.
+    fn sealed_platform(id: &str) -> (PlatformProviderKeyRecord, Zeroizing<String>) {
+        (platform_record(id, true).0, Zeroizing::default())
+    }
+
+    #[test]
+    fn a_link_whose_team_keys_cannot_be_decrypted_keeps_the_platform_breaker() {
+        let reg = registry(ProviderKind::Openai);
+        let pools = TeamPools::default();
+        let sealed = (record("k1", "g").0, Zeroizing::default());
+        pools.replace(vec![sealed], &[]);
+        let keys = keys_for(&pools, "g");
+        assert!(!keys.has_usable_pool("p", "p/m"));
+        assert_eq!(pools.status("g", "k1").0, "failing");
+        assert!(!keys.platform_may_serve(&reg, 0, "p"), "fails closed");
+
+        pools.replace(
+            vec![
+                (record("k1", "g").0, Zeroizing::default()),
+                record("k2", "g"),
+            ],
+            &[],
+        );
+        assert!(keys_for(&pools, "g").has_usable_pool("p", "p/m"));
+
+        // The secret can be opened again: the key serves.
+        pools.replace(vec![record("k1", "g")], &[]);
+        assert!(keys_for(&pools, "g").has_usable_pool("p", "p/m"));
+        assert_eq!(pools.status("g", "k1").0, "unused");
+    }
+
+    #[tokio::test]
+    async fn the_only_key_that_can_serve_is_not_benched_without_a_hint() {
+        let reg = registry(ProviderKind::Openai);
+        let pools = Arc::new(TeamPools::default());
+        pools.replace_platform(vec![sealed_platform("pk1"), platform_record("pk2", true)]);
+        let configured = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let err = platform_attempt(&pools, &reg, &configured, || Err(rate_limited()))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, ProviderError::RateLimited { .. }), "{err}");
+        }
     }
 
     #[tokio::test]

@@ -45,6 +45,11 @@ fn master() -> MasterKey {
     MasterKey::from_env_value(&"b".repeat(64)).expect("master key")
 }
 
+/// Another master key: what it seals, the gateway cannot decrypt.
+fn other_master() -> MasterKey {
+    MasterKey::from_env_value(&"c".repeat(64)).expect("master key")
+}
+
 /// Two OpenAI-kind providers (one per mock server), priced so platform
 /// traffic has a visible cost, and fallback virtual models a -> b and b -> a.
 fn config_text(a: &str, b: &str, kind_a: &str) -> String {
@@ -1558,10 +1563,9 @@ async fn an_undecryptable_team_key_refuses_its_own_team_only() {
     mount_ok(&a, PLATFORM).await;
     mount_ok(&a, TEAM_2).await;
     let h = harness(&a, &b).await;
-    let other_master = MasterKey::from_env_value(&"c".repeat(64)).expect("master key");
     h.runtime
         .store
-        .add_group_provider_key(&h.group_a, "a", "team", TEAM_1, &other_master)
+        .add_group_provider_key(&h.group_a, "a", "team", TEAM_1, &other_master())
         .await
         .expect("add key");
     h.add_key(&h.group_b, "a", TEAM_2).await;
@@ -1573,6 +1577,64 @@ async fn an_undecryptable_team_key_refuses_its_own_team_only() {
     let (status, body) = h.chat(&h.key_b, "a/model-a").await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(hits(&a, TEAM_2).await, 1);
+}
+
+/// With the fallback on, a team whose only key cannot be decrypted is served by
+/// the platform's key and reserves its price; the key is listed as failing.
+#[tokio::test]
+async fn an_undecryptable_team_key_with_the_fallback_on_reserves_the_platform_cost() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    let h = harness(&a, &b).await;
+    let sealed = h
+        .runtime
+        .store
+        .add_group_provider_key(&h.group_a, "a", "team", TEAM_1, &other_master())
+        .await
+        .expect("add key");
+    h.set_fallback(&h.group_a, "a", true).await;
+    h.set_budget(&h.group_a, 1.0).await;
+
+    // 1000 output tokens at $2000 per 1M: $2.
+    let (status, body) = h.chat_with(&json!({ "max_tokens": 1000 })).await;
+    assert_eq!(status, 402, "{body}");
+    assert!(body.contains("LM-4001"), "{body}");
+    assert_eq!(hits(&a, PLATFORM).await, 0);
+    let (status, body) = h.chat_with(&json!({ "max_tokens": 100 })).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&a, PLATFORM).await, 1);
+
+    let view = h.key_view("a", &sealed.id).await;
+    assert_eq!(view["status"], "failing", "{view}");
+    let detail = view["status_detail"].as_str().expect("detail");
+    assert!(detail.contains("cannot be decrypted"), "{detail}");
+}
+
+/// A platform pool whose keys cannot be decrypted is the gateway's fault: it
+/// never reads as a rate limit of the provider, and calls nobody.
+#[tokio::test]
+async fn an_undecryptable_platform_pool_is_a_gateway_fault() {
+    let (a, b) = servers().await;
+    mount_ok(&a, PLATFORM).await;
+    mount_ok(&b, PLATFORM).await;
+    let h = harness(&a, &b).await;
+    h.runtime
+        .store
+        .add_platform_provider_key("a", "pool", TEAM_1, &other_master())
+        .await
+        .expect("add platform key");
+    h.reload().await;
+
+    for n in 0..8 {
+        let (status, body) = h.chat(&h.key_b, "a/model-a").await;
+        assert_eq!(status, 500, "request {n}: {body}");
+        assert!(body.contains("LM-5002"), "request {n}: {body}");
+    }
+    assert_eq!(hits(&a, PLATFORM).await, 0);
+    // Another provider of a chain can still serve.
+    let (status, body) = h.chat(&h.key_b, "acme/chat").await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(hits(&b, PLATFORM).await, 1);
 }
 
 /// The row went, but the live pool still had the key (an earlier delete was

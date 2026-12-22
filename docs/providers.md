@@ -1746,7 +1746,9 @@ Bedrock, Vertex AI, self-hosted and keyless kinds are not.
 
   A 401, 402 or 403 marks the key `failing`. In Lab mode the change to failing, and back to working, is
   reported to the Lab as `provider_key.status_changed`
-  ([Lab integration](operations/lab-integration.md#alerts)).
+  ([Lab integration](operations/lab-integration.md#alerts)). A stored key that
+  cannot be decrypted is `failing` too and is never used: delete it and add it
+  again.
 - When no team key is usable, the request goes to the platform's key only if
   the provider's `fallback` is on (default off); otherwise it fails with
   `LM-3021` (429) without calling upstream. With fallback off, later links of
@@ -1789,7 +1791,9 @@ under `/admin/platform-keys` (platform-only: master key, no
   only waits for a rate limit, else `LM-3003` (502) with the status the
   provider refused the keys with. Neither counts against the circuit breaker
   when no call was made. When every key is disabled,
-  it fails `LM-3022` (503) without calling upstream.
+  it fails `LM-3022` (503) without calling upstream. When none of the enabled
+  keys can be decrypted (another `LUMEN_MASTER_KEY` sealed them), it fails
+  `LM-5002` (500).
 - Only once the provider's last platform key is deleted does its configured
   key serve again.
 - A team whose fallback is off never reaches the platform pool, directly or

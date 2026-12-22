@@ -63,7 +63,7 @@ retried on a fallback before surfacing.
 | `LM-3012` | 504  | The connection to an upstream could not be established within the connect timeout. |
 | `LM-3013` | 504  | The whole request (all retries + fallbacks) exceeded the total timeout. Names the provider that was being called when the deadline fired. |
 | `LM-3020` | 503  | The named provider's circuit breaker is open and the chain does not move past it: it is the last link, or its level's `fallback_on` does not list `circuit_open`. Any link of the chain, not only the first. |
-| `LM-3021` | 429  | Every team (BYOK) key of the caller's group for the provider is rate-limited or failing, and the group's fallback to the platform's keys is off. |
+| `LM-3021` | 429  | Every team (BYOK) key of the caller's group for the provider is rate-limited or failing (a stored key that cannot be decrypted included), and the group's fallback to the platform's keys is off. |
 | `LM-3022` | 503  | The provider has a platform key pool (ADR 019) and every key of it is disabled. The pool replaces the configured key, so nothing can serve the request until an operator enables or adds a key. |
 
 For `LM-3001`, `LM-3020` (and `LM-4002`/`LM-4003`), a `Retry-After` value may be
@@ -151,9 +151,16 @@ upstream call - a rejected request never leaks spend to a provider.
 | Code      | HTTP | Meaning                                                        |
 |-----------|------|----------------------------------------------------------------|
 | `LM-5001` | 500  | Internal gateway malfunction.                                  |
+| `LM-5002` | 500  | No enabled platform key of the named provider ([ADR 019](adr/019-platform-provider-key-pools.md)) can be decrypted with the gateway's master key. |
 
-Internal errors return an opaque `"internal error"` message to the client; the
+`LM-5001` returns an opaque `"internal error"` message to the client; the
 underlying detail is written only to the server logs, never the response.
+
+`LM-5002` names the provider, never a key. No upstream was called, it is never
+retried and never counts against the circuit breaker; a fallback chain may move
+on under its `provider_error` trigger. The operator restores the
+`LUMEN_MASTER_KEY` the keys were stored with, or deletes them and adds them
+again. The logs name each key's id, and the admin API lists it as `failing`.
 
 ## Client-cancellation - `LM-6xxx` · `type: client_cancelled`
 
