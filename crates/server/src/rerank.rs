@@ -18,7 +18,8 @@ use lumen_providers::rerank;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
@@ -111,6 +112,8 @@ pub async fn rerank_handler(
         pricing.clone(),
     )?;
 
+    accounting.expect(estimated_tokens, Units::Searches(estimated_units));
+
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
@@ -125,6 +128,11 @@ pub async fn rerank_handler(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let attempt = &decision.attempts[i];
             let (keys, registry, mark, req, cancel) =
                 (&keys, &*state.registry, &mark, &req, &cancel);
@@ -143,7 +151,7 @@ pub async fn rerank_handler(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.rerank.clone()),
                 )
@@ -153,7 +161,6 @@ pub async fn rerank_handler(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     let billable = matches!(served, Served::Platform);

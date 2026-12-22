@@ -74,6 +74,23 @@ cheap heuristic fills in the response `usage` field, flagged `estimated`,
 and never blocks or slows the request. Streaming chat estimates the same
 way when the upstream sends no usage at all in its final chunk.
 
+For chat, the input estimate covers the messages, the tool definitions and
+the tool calls of earlier messages. The output estimate covers everything the
+model wrote: content, reasoning, refusals, and the names and arguments of its
+tool calls.
+
+**Requests that did not finish.** A call sent on a platform key whose outcome
+is unknown (the gateway timed out, the client left, the gateway stopped) is
+settled at an estimate, flagged `estimated`: the input, plus only the output
+that was actually seen. Models priced per image, page, second of audio or
+search unit settle the units asked for. A call the provider refused, or that
+could not be sent, costs nothing; when a request was split over several calls
+and one of them fails, the completed ones are settled. Each such call has its
+own `usage_log` row, with status `504` (timeout) or `499` (client gone), so a
+request that timed out on one target and was answered by the next has two
+rows. Calls on a team's own key always cost $0. See
+[ADR 030](../adr/030-settling-unfinished-calls.md).
+
 **Images.** Upstream-reported usage already folds in image cost (OpenAI,
 Anthropic and Gemini all report image tokens as part of `prompt_tokens`),
 so a vision request with upstream usage is exactly as accurate as a

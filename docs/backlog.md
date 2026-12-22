@@ -322,10 +322,10 @@ Follow-ups of the decisions spec (`docs/superpowers/specs/2026-10-08-decisions-d
   "opt-in accurate tokenizer" addendum. Remaining follow-up: streaming input
   counts stay heuristic (no buffered prompt to BPE under the ADR 004
   passthrough rule).
-- **Streaming output estimation = data-frame count.** When a stream carries no
-  usage (rare: `include_usage` is auto-requested and translators always emit
-  usage), the output-token estimate is the number of `data:` frames (~1 token
-  per delta for OpenAI-style streams). Crude but honest (`estimated=true`).
+- **Streaming output estimation = data-frame count.** ~~When a stream carries
+  no usage, the output-token estimate is the number of `data:` frames.~~
+  RESOLVED (ADR 030): the estimate is the length of the output text seen
+  (content, reasoning, refusals, tool names and arguments).
 - **usage_log records successful requests only.** ~~Refusals (401/402/429) and
   upstream failures are visible in logs/metrics but produce no usage row.~~
   RESOLVED (issue #26, ADR 007): admission refusals (402/429) now enqueue a

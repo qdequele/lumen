@@ -29,7 +29,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
@@ -230,6 +231,8 @@ async fn run(
         pricing.clone(),
     )?;
 
+    accounting.expect(estimated_input, Units::Images(u64::from(job.count())));
+
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
@@ -243,6 +246,11 @@ async fn run(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let (keys, registry, job, cancel) = (&keys, &*state.registry, &job, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
@@ -257,7 +265,7 @@ async fn run(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.image.clone()),
                 )
@@ -267,7 +275,6 @@ async fn run(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);

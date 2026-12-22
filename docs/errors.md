@@ -119,8 +119,12 @@ The mapping between a failure and the code that eventually surfaces:
   rather than hanging. The error names the provider of the link that was
   being called when the deadline fired, and that link's circuit breaker
   records a failure.
-- **`LM-3011` / `LM-3012` (504)** - first-token and connect timeouts; each is a
-  retryable failure on its own before it surfaces.
+- **`LM-3011` / `LM-3012` (504)** - first-token and connect timeouts. A connect
+  timeout is retried before it surfaces, and so is a first-token timeout while
+  opening a stream. A non-streaming call is not sent again to the target it
+  timed out on; a fallback target is still tried. The timed-out call is
+  settled at an input estimate
+  ([ADR 030](adr/030-settling-unfinished-calls.md)).
 
 A hard upstream client error (a 4xx bad request) is **never** retried or failed
 over - a different provider would reject it too - and surfaces immediately.
@@ -169,4 +173,6 @@ disconnects mid-stream never sees a frame at all, but the request's
 accounting record (`usage_log.status` and the
 `lumen_request_duration_seconds{status="499"}` sample) is settled at 499
 instead of being miscounted as a 200 success. A non-streaming disconnect
-drops the request before any outcome is recorded and produces no sample.
+produces no latency sample; when the upstream call had been sent, it leaves a
+`usage_log` row at 499 with the estimate it is settled at
+([ADR 030](adr/030-settling-unfinished-calls.md)).

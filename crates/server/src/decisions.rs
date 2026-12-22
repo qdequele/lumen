@@ -20,7 +20,8 @@ use lumen_core::{tokens, Answer, Capability, DecisionUsage};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
@@ -116,6 +117,8 @@ async fn handle(
         pricing.clone(),
     )?;
 
+    accounting.expect(estimated_input, Units::None);
+
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
@@ -130,6 +133,11 @@ async fn handle(
             let mut attempt = req.clone();
             chain[i].route.upstream_id.clone_into(&mut attempt.model);
             let (keys, registry) = (&keys, &*state.registry);
+            let called = Called {
+                provider: chain[i].route.provider_name.as_str(),
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             async move {
                 // Marked only when an upstream call is actually sent.
                 let call = |provider: Option<Arc<dyn lumen_core::DecisionProvider>>| {
@@ -145,7 +153,7 @@ async fn handle(
                 keys.attempt(
                     registry,
                     i,
-                    &provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.decide.clone()),
                 )
@@ -155,7 +163,6 @@ async fn handle(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);

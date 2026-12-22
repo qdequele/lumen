@@ -33,7 +33,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
-use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
@@ -154,6 +155,8 @@ async fn run(
         pricing.clone(),
     )?;
 
+    accounting.expect(estimated_input, Units::Pages(expected_pages));
+
     // Per-request cancellation. The guard fires on handler drop (client
     // disconnect), aborting the in-flight upstream call.
     let cancel = CancellationToken::new();
@@ -165,6 +168,11 @@ async fn run(
             let link = &chain[i].route;
             let platform = link.provider.clone();
             let provider_name = link.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &links[i].model_id,
+                log: accounting.attempts(),
+            };
             let (keys, registry, req, cancel) = (&keys, &*state.registry, &req, &cancel);
             async move {
                 // Marked only when an upstream call is actually sent.
@@ -183,7 +191,7 @@ async fn run(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     // A chat-backed model's adapter is rebuilt over the
                     // set's chat provider with the route's prompt (D6).
@@ -195,7 +203,6 @@ async fn run(
         .await
         // Every attempt failed: still leave a status-only usage row.
         .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
 
     let (mut response, served) = executed.value;
     // The document services (Azure, Textract, Document AI) name no model:

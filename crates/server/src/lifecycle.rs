@@ -6,6 +6,7 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 /// Wrap the accept loop so every accepted client socket gets `TCP_NODELAY`.
 ///
@@ -102,6 +103,22 @@ pub async fn shutdown_signal() {
     }
 
     tracing::info!("shutdown signal received; draining");
+}
+
+/// Wait, for at most `timeout`, until every open accounting record is closed:
+/// the requests [`serve`] just cut, and the background token recounts of
+/// requests already answered (ADR 030). Returns whether they all were. The
+/// final budget flush comes after.
+pub async fn settle_open_accounting(open: &TaskTracker, timeout: Duration) -> bool {
+    open.close();
+    let settled = tokio::time::timeout(timeout, open.wait()).await.is_ok();
+    if !settled {
+        tracing::warn!(
+            open = open.len(),
+            "requests still open after the shutdown wait; their usage may not be recorded"
+        );
+    }
+    settled
 }
 
 #[cfg(test)]

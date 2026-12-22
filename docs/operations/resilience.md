@@ -14,7 +14,10 @@ design.
 
 Applied **only** to retryable upstream failures: 5xx, connect/read timeouts,
 and 429. A client 4xx is **never** retried - a fallback provider would reject
-it too. Backoff is exponential with **equal jitter**, and honors an upstream
+it too. A non-streaming call that ran into the first-token or read timeout is
+not sent again to the same target, since the provider may still be working on
+(and billing) it; the next target of the virtual model is still tried. Opening
+a stream is retried after a timeout, and so is a failed connection. Backoff is exponential with **equal jitter**, and honors an upstream
 wait hint as a floor: a 429 or 503 `Retry-After` header (a `Retry-After: 3`
 guarantees at least a 3-second wait), or, on a 503 without that header, the
 `estimated_time` of a Hugging Face loading response. A hint longer than
@@ -51,8 +54,11 @@ kept: up to `min(3, retry_max_attempts)` calls per sub-batch, with at most
 `retry_max_attempts = 1`, globally or on the provider called, a failed
 sub-batch is not retried.
 
-A retry never bills twice: a request is admitted once before the first
-attempt and settled once with the usage of the attempt that succeeded.
+A failed attempt the provider refused costs nothing. One that was sent and
+never answered is settled at an input estimate, next to the attempt that
+succeeded, because the provider bills both
+([ADR 030](../adr/030-settling-unfinished-calls.md)). The request is admitted
+once and counts as one request.
 
 ### Scale-to-zero upstreams (cold start)
 

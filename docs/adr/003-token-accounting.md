@@ -90,7 +90,9 @@ order above; they sharpen what "estimation" means when tier 2 fires.
   one - no special-casing needed.
 - **The local estimation fallback counts text plus a flat per-image estimate.**
   When the upstream omits usage, the heuristic estimator (`estimate_chat_prompt`,
-  `crates/core/src/tokens.rs`) sums `MessageContent::text()` per message (the
+  `crates/core/src/tokens.rs`) counts tool definitions and earlier tool calls
+  ([ADR 030](030-settling-unfinished-calls.md)), and sums
+  `MessageContent::text()` per message (the
   concatenation of `text` parts) plus, for every `image_url` part, a flat
   per-image token constant chosen from the part's `detail` hint:
   `"low"` -> `85` tokens (OpenAI's exact, resolution-independent low-detail

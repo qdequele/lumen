@@ -528,7 +528,9 @@ impl ResilienceRuntime {
     }
 
     /// The execution knobs (retry + timeouts) for `model`, applying the
-    /// per-model timeout override when present.
+    /// per-model timeout override when present. A call that timed out is not
+    /// sent again to the same target (ADR 030); a caller opening a stream
+    /// turns [`ExecConfig::retry_timeouts`] on.
     #[must_use]
     pub fn exec_config(&self, model: &str) -> ExecConfig {
         let policy = self.policy.load();
@@ -539,6 +541,7 @@ impl ResilienceRuntime {
             .unwrap_or(policy.default_timeouts);
         ExecConfig {
             retry: policy.retry,
+            retry_timeouts: false,
             first_token: t.first_token,
             total: t.total,
         }

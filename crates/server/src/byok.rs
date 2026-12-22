@@ -54,6 +54,7 @@ use lumen_providers::{ProviderKind, ProviderSet, Registry};
 use lumen_router::executor::Link;
 use zeroize::Zeroizing;
 
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 
 /// Shortest bench for a rate-limited key.
@@ -635,10 +636,13 @@ impl RequestKeys {
         lock(&self.locked).clone()
     }
 
-    /// Run one attempt for link `link` of the chain, served by `provider`:
+    /// Run one attempt for link `link` of the chain, served by
+    /// `called.provider`:
     /// `keyed` with each usable team key's provider instances, or `platform`
     /// with the platform key, per the module rules. `platform` is called at
-    /// most once, and never on a refused link.
+    /// most once, and never on a refused link. Every upstream call made on a
+    /// platform key is recorded in `called.log`, for what it costs when it
+    /// does not end in an answer (ADR 030); a team key's calls cost nothing.
     ///
     /// # Errors
     /// The attempt's own error, or [`ProviderError::TeamKeysExhausted`] when
@@ -649,7 +653,7 @@ impl RequestKeys {
         &self,
         registry: &Registry,
         link: usize,
-        provider: &str,
+        called: Called<'_>,
         platform: P,
         mut keyed: K,
     ) -> Result<(T, Served), ProviderError>
@@ -659,12 +663,13 @@ impl RequestKeys {
         K: FnMut(Arc<ProviderSet>) -> KF,
         KF: Future<Output = Result<T, ProviderError>>,
     {
+        let provider = called.provider;
         let Some(pool) = self.team_pool(registry, provider) else {
             if let Some(locked) = self.refusal(link) {
                 return Err(ProviderError::TeamKeysExhausted { provider: locked });
             }
             return self
-                .serve_platform(registry, provider, platform, &mut keyed)
+                .serve_platform(registry, called, platform, &mut keyed)
                 .await;
         };
         // A pool with the fallback off locks the rest of the request before
@@ -677,9 +682,8 @@ impl RequestKeys {
         match rotate(
             pool,
             registry,
-            provider,
-            "team",
-            self.team.as_deref(),
+            called,
+            Owner::Team(self.team.as_deref()),
             &mut keyed,
         )
         .await
@@ -691,7 +695,7 @@ impl RequestKeys {
 
         if pool.fallback {
             return self
-                .serve_platform(registry, provider, platform, &mut keyed)
+                .serve_platform(registry, called, platform, &mut keyed)
                 .await;
         }
         Err(ProviderError::TeamKeysExhausted {
@@ -708,7 +712,7 @@ impl RequestKeys {
     async fn serve_platform<T, P, PF, K, KF>(
         &self,
         registry: &Registry,
-        provider: &str,
+        called: Called<'_>,
         platform: P,
         keyed: &mut K,
     ) -> Result<(T, Served), ProviderError>
@@ -718,11 +722,12 @@ impl RequestKeys {
         K: FnMut(Arc<ProviderSet>) -> KF,
         KF: Future<Output = Result<T, ProviderError>>,
     {
+        let provider = called.provider;
         let eligible = registry
             .provider_kind(provider)
             .is_some_and(ProviderKind::byok_eligible);
         if let Some(pool) = self.platform.get(provider).filter(|_| eligible) {
-            match rotate(pool, registry, provider, "platform", None, keyed).await {
+            match rotate(pool, registry, called, Owner::Platform, keyed).await {
                 Rotation::Served(value, _) => return Ok((value, Served::Platform)),
                 Rotation::Failed(error) => return Err(error),
                 Rotation::Exhausted(Some(last)) => return Err(last),
@@ -739,8 +744,21 @@ impl RequestKeys {
                 }
             }
         }
-        platform().await.map(|value| (value, Served::Platform))
+        called
+            .on_platform_key(platform())
+            .await
+            .map(|value| (value, Served::Platform))
     }
+}
+
+/// Whose pool a rotation runs over.
+#[derive(Clone, Copy)]
+enum Owner<'a> {
+    /// A group's own keys (BYOK), with the authenticated key the Lab status
+    /// alerts are reported for.
+    Team(Option<&'a KeyEntry>),
+    /// The platform's keys (ADR 019).
+    Platform,
 }
 
 /// How one pass over a pool ended.
@@ -756,21 +774,23 @@ enum Rotation<T> {
 
 /// One pass over `pool`, from its cursor: each key not benched is tried
 /// with `keyed`; a rate limit benches it `max(retry_after, 30s)`, a 401/403
-/// or a 402 marks it failing for 10 minutes, and the next key is tried. `who`
-/// names the pool in logs (`team` | `platform`), never a secret. `team` is
-/// the authenticated key of a team pool, for the Lab status alerts.
+/// or a 402 marks it failing for 10 minutes, and the next key is tried.
 async fn rotate<T, K, KF>(
     pool: &Pool,
     registry: &Registry,
-    provider: &str,
-    who: &'static str,
-    team: Option<&KeyEntry>,
+    called: Called<'_>,
+    owner: Owner<'_>,
     keyed: &mut K,
 ) -> Rotation<T>
 where
     K: FnMut(Arc<ProviderSet>) -> KF,
     KF: Future<Output = Result<T, ProviderError>>,
 {
+    let provider = called.provider;
+    let (who, team) = match owner {
+        Owner::Team(team) => ("team", team),
+        Owner::Platform => ("platform", None),
+    };
     let count = pool.keys.len();
     let start = pool.cursor.load(Ordering::Relaxed);
     let mut last = None;
@@ -785,7 +805,11 @@ where
         let Some(set) = key.providers(registry, provider) else {
             continue;
         };
-        match keyed(set).await {
+        let result = match owner {
+            Owner::Team(_) => called.on_team_key(keyed(set)).await,
+            Owner::Platform => called.on_platform_key(keyed(set)).await,
+        };
+        match result {
             Ok(value) => {
                 key.set_health(Health::Ok);
                 key.report_ok(team, provider);
@@ -851,6 +875,16 @@ mod tests {
     use lumen_core::Capability;
     use lumen_providers::{ModelSpec, ProviderSpec};
     use std::sync::atomic::AtomicUsize;
+
+    /// The target of a call, whose unfinished attempts nobody reads here.
+    fn called(provider: &str) -> Called<'_> {
+        static LOG: crate::attempts::AttemptLog = crate::attempts::AttemptLog::new();
+        Called {
+            provider,
+            model: "p/m",
+            log: &LOG,
+        }
+    }
 
     fn registry(kind: ProviderKind) -> Registry {
         registry_with(kind, Some("platform"))
@@ -933,7 +967,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || {
                     platform_calls.fetch_add(1, Ordering::SeqCst);
                     async { Ok::<_, ProviderError>(()) }
@@ -979,7 +1013,7 @@ mod tests {
             .attempt(
                 reg,
                 0,
-                "p",
+                called("p"),
                 || {
                     configured.fetch_add(1, Ordering::SeqCst);
                     async { Ok::<_, ProviderError>(()) }
@@ -1087,7 +1121,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Err(rate_limited()) },
             )
@@ -1104,7 +1138,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| {
                     calls.fetch_add(1, Ordering::SeqCst);
@@ -1138,7 +1172,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| {
                     let n = calls.fetch_add(1, Ordering::SeqCst);
@@ -1168,7 +1202,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Ok(()) },
             )
@@ -1195,7 +1229,9 @@ mod tests {
             async { Ok::<_, ProviderError>(()) }
         };
         let err = keys
-            .attempt(&reg, 0, "p", platform, |_| async { Err(rate_limited()) })
+            .attempt(&reg, 0, called("p"), platform, |_| async {
+                Err(rate_limited())
+            })
             .await
             .unwrap_err();
         assert!(
@@ -1207,7 +1243,7 @@ mod tests {
             .attempt(
                 &reg,
                 1,
-                "other",
+                called("other"),
                 || {
                     platform_calls.fetch_add(1, Ordering::SeqCst);
                     async { Ok::<_, ProviderError>(()) }
@@ -1233,7 +1269,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Ok(()) },
             )
@@ -1253,7 +1289,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| {
                     let n = calls.fetch_add(1, Ordering::SeqCst);
@@ -1329,7 +1365,7 @@ mod tests {
             .attempt(
                 reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async move {
                     if status == 429 {
@@ -1431,7 +1467,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async {
                     Err::<(), _>(ProviderError::Upstream {
@@ -1470,7 +1506,7 @@ mod tests {
             .attempt(
                 &vllm,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Err(rate_limited()) },
             )
@@ -1494,7 +1530,7 @@ mod tests {
         // open circuit skipped it, or a timeout dropped it).
         let keys = keys_for(&pools, "g").for_chain(&reg, ["p", "other"]);
         let err = keys
-            .attempt(&reg, 1, "other", platform, |_| async { Ok(()) })
+            .attempt(&reg, 1, called("other"), platform, |_| async { Ok(()) })
             .await
             .unwrap_err();
         assert!(
@@ -1508,7 +1544,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "other",
+                called("other"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Ok(()) },
             )
@@ -1523,7 +1559,7 @@ mod tests {
             .attempt(
                 &reg,
                 1,
-                "other",
+                called("other"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Ok(()) },
             )
@@ -1543,7 +1579,7 @@ mod tests {
             .attempt(
                 &reg,
                 0,
-                "p",
+                called("p"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async {
                     Err::<(), _>(ProviderError::Upstream {
@@ -1561,7 +1597,7 @@ mod tests {
             .attempt(
                 &reg,
                 1,
-                "other",
+                called("other"),
                 || async { Ok::<_, ProviderError>(()) },
                 |_| async { Ok(()) },
             )
@@ -1582,7 +1618,7 @@ mod tests {
                 .attempt(
                     &reg,
                     0,
-                    "p",
+                    called("p"),
                     || async { Ok::<_, ProviderError>(()) },
                     |_| async { Ok(()) },
                 )

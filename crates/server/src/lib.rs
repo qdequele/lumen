@@ -11,6 +11,7 @@ pub mod accounting;
 pub mod admin;
 pub mod admin_scope;
 pub mod app;
+pub mod attempts;
 pub mod auth;
 pub mod bandwidth;
 pub mod budget_flush;

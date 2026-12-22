@@ -29,12 +29,35 @@ All notable changes to LUMEN are documented here. The format is based on
 - `GET /admin/config/virtual_models/{id}/plan` expands a virtual model that
   is reached several times once; its other targets carry `"repeated": true`
   instead of `plan`.
+- **A call that was sent and not answered is charged**
+  ([ADR 030](docs/adr/030-settling-unfinished-calls.md)). When the gateway
+  timed out, the client left or the gateway stopped, a call made on a platform
+  key is settled at an estimate marked `estimated`: the input, plus only the
+  output already seen, never the output reserved; for models priced per image,
+  page, second of audio or search unit, the units asked for. A call the
+  provider refused, or that was never sent, still costs nothing, and so does
+  any call on a team's own key. Such a call has its own `usage_log` row (`504`
+  or `499`), so a request that timed out and fell back can have two rows.
+- A non-streaming call that ran into the first-token or read timeout is no
+  longer sent again to the same target. Fallback targets are still tried.
+- The local input estimate of a chat request, used for admission and when the
+  provider reports no usage, now counts tool definitions and earlier tool
+  calls.
 
 ### Fixed
 
 - A crash or a forced stop no longer leaves the estimates of in-flight
   requests in the stored budget of a key or a group: only settled spend is
   written to the database ([ADR 030](docs/adr/030-settling-unfinished-calls.md)).
+- When a split request (embedding batches, a rerank over several decision
+  calls, several images) fails part way, the calls that completed are charged
+  at their reported usage. So is a refused or filtered OCR page, image or
+  rerank whose reply reports the tokens it was billed.
+- A chat stream that ends without a usage report counts all the output seen
+  (content, reasoning, refusals, tool calls) by the length of its text, and
+  uses the prompt usage the provider reported at the start of the stream.
+- A chat reply made of tool calls or reasoning, from a provider that reports
+  no usage, no longer counts zero output tokens.
 - Memory use of split embedding requests and of reranking through a decision
   model no longer grows with the number of upstream calls: each call is built
   when it is sent.

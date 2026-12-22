@@ -114,6 +114,7 @@ fn bench_executor(c: &mut Criterion) {
     let breakers = CircuitBreakers::new(BreakerConfig::default(), None);
     let config = ExecConfig {
         retry: RetryPolicy::default(),
+        retry_timeouts: false,
         first_token: Duration::from_secs(30),
         total: Duration::from_secs(600),
     };

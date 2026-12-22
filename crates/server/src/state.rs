@@ -120,6 +120,10 @@ pub struct AppState {
     /// Every group's team provider key pools (BYOK), rebuilt by the reloader
     /// from the store; empty until auth loads them.
     pub team_pools: Arc<crate::byok::TeamPools>,
+    /// Tracks every open accounting record (background token recounts
+    /// included), so a shutdown can wait for the last one to be settled
+    /// before its final flush (ADR 030).
+    pub open_accounting: tokio_util::task::TaskTracker,
 }
 
 impl AppState {
@@ -160,6 +164,7 @@ impl AppState {
             token_counter: Arc::new(ArcSwap::from_pointee(TokenCounter::Heuristic)),
             webhooks: None,
             team_pools: Arc::new(crate::byok::TeamPools::default()),
+            open_accounting: tokio_util::task::TaskTracker::new(),
         }
     }
 

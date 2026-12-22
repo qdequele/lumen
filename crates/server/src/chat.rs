@@ -42,13 +42,15 @@ use futures::FutureExt;
 use lumen_auth::state::usd_to_micro;
 use std::sync::Arc;
 
+use lumen_core::attempt;
 use lumen_core::{
     tokens, Capability, ChatCompletion, ChatProvider, ChatRequest, GatewayError, ProviderError,
     Usage,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use crate::accounting::{Accounting, Outcome, StreamAccounting, Target, TokenBreakdown};
+use crate::accounting::{Accounting, Outcome, StreamAccounting, Target, TokenBreakdown, Units};
+use crate::attempts::Called;
 use crate::auth::AuthedKey;
 use crate::bandwidth::UpstreamMark;
 use crate::byok::{RequestKeys, Served};
@@ -119,7 +121,10 @@ pub async fn chat(
         &decision,
         chain.iter().map(|l| l.route.provider_name.as_str()),
     );
-    let exec = state.resilience.exec_config(&primary);
+    let mut exec = state.resilience.exec_config(&primary);
+    // Opening a stream that stayed silent is tried again: no output was
+    // produced yet (ADR 005). A whole completion is not (ADR 030).
+    exec.retry_timeouts = req.stream;
     // Each link is retried on its own provider's policy (ADR 021).
     state.resilience.apply_retry_overrides(&mut links);
 
@@ -143,7 +148,7 @@ pub async fn chat(
     } else {
         pricing.token_cost(&primary, estimated_input, reserved_output)
     };
-    let accounting = Accounting::begin(
+    let mut accounting = Accounting::begin(
         &state,
         &headers,
         key.as_deref(),
@@ -157,6 +162,8 @@ pub async fn chat(
         estimated_cost,
         pricing,
     )?;
+
+    accounting.expect(estimated_input, Units::None);
 
     // Per-request cancellation. The guard fires on drop (client disconnect).
     let cancel = CancellationToken::new();
@@ -431,6 +438,11 @@ async fn chat_streaming(
         |i| {
             let platform = ctx.chain[i].route.provider.clone();
             let provider_name = ctx.chain[i].route.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &ctx.links[i].model_id,
+                log: accounting.attempts(),
+            };
             let cancel = ctx.cancel;
             let (keys, registry, mark) = (ctx.keys, &*ctx.state.registry, ctx.mark);
             async move {
@@ -450,12 +462,15 @@ async fn chat_streaming(
                     mark.mark();
                     let req = ctx.attempt_request(i, true);
                     let stream = provider.chat_stream_bytes(req, cancel.clone()).await?;
-                    lumen_router::peek::peek_first_frame(stream, provider_name, cancel).await
+                    let stream =
+                        lumen_router::peek::peek_first_frame(stream, provider_name, cancel).await?;
+                    // Kept with the stream: its translator reports to it.
+                    Ok((stream, attempt::current()))
                 };
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || open(Some(platform)),
                     |set| open(set.chat.clone()),
                 )
@@ -466,8 +481,7 @@ async fn chat_streaming(
     .await
     // Every attempt failed: still leave a status-only usage row.
     .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
-    let (stream, served) = executed.value;
+    let ((stream, attempt), served) = executed.value;
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = ctx.decision.route_of(executed.index);
     accounting.set_route(route, ctx.decision.account);
@@ -482,6 +496,7 @@ async fn chat_streaming(
         accounting,
         ctx.estimated_input,
         matches!(served, Served::Platform),
+        attempt,
     );
     let body = Body::from_stream(to_event_stream(
         stream,
@@ -518,6 +533,11 @@ async fn chat_non_streaming(
         |i| {
             let platform = ctx.chain[i].route.provider.clone();
             let provider_name = ctx.chain[i].route.provider_name.as_str();
+            let called = Called {
+                provider: provider_name,
+                model: &ctx.links[i].model_id,
+                log: accounting.attempts(),
+            };
             let cancel = ctx.cancel;
             let (keys, registry, mark) = (ctx.keys, &*ctx.state.registry, ctx.mark);
             async move {
@@ -533,7 +553,7 @@ async fn chat_non_streaming(
                 keys.attempt(
                     registry,
                     i,
-                    provider_name,
+                    called,
                     || call(Some(platform)),
                     |set| call(set.chat.clone()),
                 )
@@ -544,7 +564,6 @@ async fn chat_non_streaming(
     .await
     // Every attempt failed: still leave a status-only usage row.
     .map_err(|e| accounting.fail(e))?;
-    // (an early return above drops `accounting`, refunding the reservation)
     accounting.served_by(&executed.model_used, &executed.provider_used);
     let route = ctx.decision.route_of(executed.index);
     accounting.set_route(route, ctx.decision.account);
@@ -637,16 +656,7 @@ fn settle_non_streaming(
 
     // Upstream reported nothing: the envelope gets the inline heuristic.
     let tokens_in = ctx.estimated_input;
-    let tokens_out: u64 = response
-        .choices
-        .iter()
-        .map(|c| {
-            c.message
-                .content
-                .as_ref()
-                .map_or(0, |c| tokens::estimate_text(&c.text()))
-        })
-        .sum();
+    let tokens_out = tokens::estimate_chat_output(response);
     response.usage = Some(Usage {
         prompt_tokens: u32::try_from(tokens_in).unwrap_or(u32::MAX),
         completion_tokens: u32::try_from(tokens_out).unwrap_or(u32::MAX),
@@ -734,15 +744,13 @@ fn defer_chat_refinement(
                 .unwrap_or_default()
         })
         .collect();
-    // The refined output counts the concatenated completion text in one BPE
-    // pass (choices beyond the first are rare).
-    let output_text: String = response
-        .choices
-        .iter()
-        .filter_map(|c| c.message.content.as_ref().map(|c| c.text()))
-        .collect();
-    // The recount covers the text only: images keep their flat estimate, so
-    // a vision prompt is not refined down to its text (as for embeddings).
+    // The refined output counts everything the model wrote, concatenated, in
+    // one BPE pass (choices beyond the first are rare).
+    let mut output_text = String::new();
+    tokens::for_each_output_text(response, |text| output_text.push_str(text));
+    // The recount covers the text only: images and tools keep their estimate,
+    // so a vision or a tool prompt is not refined down to its text (as for
+    // embeddings).
     let non_text = tokens::estimate_chat_non_text(ctx.req);
     tokio::spawn(async move {
         let (refined_in, refined_out) = counter

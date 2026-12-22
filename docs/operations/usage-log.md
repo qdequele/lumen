@@ -34,6 +34,13 @@ twice. The server log tells them apart: the second case logs
 `usage-log batch write failed twice; the batch is discarded` with the row
 count.
 
+A request usually has one row. It has more when an upstream call was sent and
+not answered, or was only partly completed, before another one served the
+request: each such call has its own row (status `504`, `499` or its error
+status) with the model and the provider called, so `GET /admin/usage` counts
+it as well. See
+[Token accounting](token-accounting.md#how-estimation-works).
+
 Rows age out on their own: an hourly task purges `usage_log` rows older than
 `retention_days` days. It deletes oldest first, 5000 rows per statement, so
 a large backlog never holds the SQLite write lock long enough to stall the

@@ -274,15 +274,18 @@ mode = "heuristic"                # "heuristic" (default) or "accurate"
 # an upstream 429 storm can never destabilise the gateway itself.
 # ---------------------------------------------------------------------------
 [resilience]
-# Retries - applied ONLY to retryable upstream failures (5xx, connect/read
+# Retries - applied ONLY to retryable upstream failures (5xx, connect
 # timeout, 429). A client 4xx is NEVER retried (a fallback would reject it too).
 # Backoff is exponential with equal jitter, and honours an upstream wait hint
 # as a floor: a 429/503 `Retry-After`, or the `estimated_time` of a Hugging
 # Face loading 503. A hint above `retry_after_max_ms` is not waited for (the
 # error is returned or failed over at once), and no wait starts that would end
 # past the total timeout (ADR 021). While streaming, a retry happens only if
-# no chunk has yet reached the client. A retry never bills twice. All four
-# retry knobs can be overridden per provider (see the ollama-local block).
+# no chunk has yet reached the client. A non-streaming call that ran into the
+# first-token or read timeout is not sent again to the same target (the
+# provider may still be running and billing it); a fallback target still is.
+# All four retry knobs can be overridden per provider (see the ollama-local
+# block).
 # An embeddings request split into several upstream calls (more inputs than
 # the provider takes per call) also retries a failed sub-batch on its own,
 # keeping the completed ones: up to min(3, retry_max_attempts) calls per

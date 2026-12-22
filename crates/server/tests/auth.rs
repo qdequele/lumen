@@ -669,9 +669,9 @@ async fn jev_rerank_is_billed_per_input_token() {
 }
 
 #[tokio::test]
-async fn decisions_reservation_is_refunded_on_upstream_error_and_disconnect() {
-    // ADR 003 / ADR 013: an admitted request that never settles (upstream
-    // 502, or the client hanging up mid-call) leaves the key's spend at 0.
+async fn decisions_are_refunded_on_an_upstream_error_and_settled_on_a_disconnect() {
+    // ADR 030: a request the upstream refused leaves the key's spend at 0; one
+    // the client abandoned mid-call settles its input estimate.
     let failing = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/v1/systemone"))
@@ -723,18 +723,16 @@ async fn decisions_reservation_is_refunded_on_upstream_error_and_disconnect() {
         .send()
         .await;
     assert!(result.is_err(), "client should have timed out");
-    // The upstream call was in flight, so the reservation was live...
     assert_eq!(slow.received_requests().await.expect("reqs").len(), 1);
-    // ...and the dropped handler refunds it.
-    let mut refunded = false;
-    for _ in 0..100 {
-        if entry.spent_micro() == 0 {
-            refunded = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(refunded, "refunded after the client hung up");
+    h.wait_usage_rows(1).await;
+    let (cost, estimated, status): (f64, bool, i64) =
+        sqlx::query_as("SELECT cost, estimated, status FROM usage_log")
+            .fetch_one(h.store.pool())
+            .await
+            .expect("row");
+    assert!(cost > 0.0);
+    assert_eq!((estimated, status), (true, 499));
+    assert_eq!(entry.spent_micro(), lumen_auth::state::usd_to_micro(cost));
 }
 
 #[tokio::test]
