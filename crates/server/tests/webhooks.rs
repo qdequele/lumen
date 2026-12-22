@@ -1597,3 +1597,55 @@ async fn put_webhooks_reports_an_internal_preflight_failure_as_a_500() {
         "a document that could not be applied must not reach storage"
     );
 }
+
+/// Admin writes take turns from the database write to the live pipeline, so
+/// both always end on the same settings.
+#[tokio::test]
+async fn webhook_writes_take_turns() {
+    let receiver = MockServer::start().await;
+    let h = spawn_gateway_without_webhooks(chat_registry("http://127.0.0.1:9")).await;
+    let turn = h.controller.write_guard().await;
+    let body = put_body(&receiver.uri());
+    let put = h.put_webhooks(&body);
+    tokio::pin!(put);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut put)
+            .await
+            .is_err(),
+        "a write must wait for the one in progress"
+    );
+    assert!(h.store.load_webhook_config().await.unwrap().is_none());
+    drop(turn);
+    assert_eq!(put.await.status(), 200);
+
+    let turn = h.controller.write_guard().await;
+    let delete = h.delete_webhooks();
+    tokio::pin!(delete);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), &mut delete)
+            .await
+            .is_err(),
+        "a write must wait for the one in progress"
+    );
+    assert!(
+        h.store
+            .load_webhook_config()
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
+    drop(turn);
+    assert_eq!(delete.await.status(), 200);
+    assert!(h.controller.live_settings().is_none());
+}
+
+#[test]
+fn a_log_line_names_the_receiver_without_its_path_query_or_credentials() {
+    use lumen_server::webhooks::receiver_origin;
+    assert_eq!(
+        receiver_origin("https://user:pw@hooks.example.com:8443/e/abc?token=t"),
+        "https://hooks.example.com:8443"
+    );
+    assert_eq!(receiver_origin("not a url"), "unparseable");
+}

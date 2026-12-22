@@ -1207,11 +1207,11 @@ async fn boot_webhooks(
                 .live_settings()
                 .unwrap_or_else(|| unreachable!("an applied source always has live settings"));
             let events: Vec<&str> = settings.events.iter().map(|e| e.as_str()).collect();
-            // The URL is operator-configured and secret-free; the signing
-            // secret and even its resolved value never appear here.
+            // Only where the events go: the rest of the URL may identify or
+            // authenticate the receiver. The signing secret never appears.
             tracing::info!(
                 ?source,
-                url = %settings.url,
+                receiver = %lumen_server::webhooks::receiver_origin(&settings.url),
                 ?events,
                 thresholds = ?settings.thresholds,
                 signed = controller.is_signed(),

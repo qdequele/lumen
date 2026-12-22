@@ -1131,6 +1131,7 @@ pub async fn put_webhooks(
     // Everything `apply` can refuse (an unresolvable signing secret above
     // all) is checked before the write: a rejected document must not replace
     // a stored row that works with one no reload or restart can apply.
+    let _write = controller.write_guard().await;
     controller
         .preflight(&settings)
         .map_err(webhook_apply_error)?;
@@ -1166,6 +1167,7 @@ pub async fn delete_webhooks(
 ) -> Result<Json<WebhookStatus>, ApiError> {
     let auth = runtime(&state)?;
     let controller = webhooks(&state)?;
+    let _write = controller.write_guard().await;
     match controller.live_settings() {
         // Store the live settings as a DISABLED row: the `[webhooks]` config
         // block cannot then re-enable them on the next reload, and a later
@@ -1211,6 +1213,7 @@ pub async fn put_webhook_signing_key(
             "no master key is available to seal the webhook secret".to_owned(),
         ))
     })?;
+    let _write = controller.write_guard().await;
     auth.store
         .store_webhook_secret(&body.secret, master)
         .await
@@ -1240,6 +1243,7 @@ pub async fn delete_webhook_signing_key(
 ) -> Result<StatusCode, ApiError> {
     let auth = runtime(&state)?;
     let controller = webhooks(&state)?;
+    let _write = controller.write_guard().await;
     // Refuse before deleting: a 400 that had already removed the secret would
     // leave the live pipeline signing with a key no restart can find again.
     controller
