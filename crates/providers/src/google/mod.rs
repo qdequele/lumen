@@ -32,6 +32,7 @@
 
 mod embed;
 mod image;
+mod schema;
 mod stream;
 pub mod vertex;
 
@@ -49,6 +50,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
+use self::schema::gemini_schema;
 use self::stream::GoogleTranslator;
 use crate::chat::{items_to_chunks, items_to_sse_bytes, translate_sse_stream, StreamItem};
 use crate::http::{open_stream_with_headers, post_json_with_headers};
@@ -325,8 +327,7 @@ struct GeminiGenerationConfig {
     #[serde(rename = "responseMimeType", skip_serializing_if = "Option::is_none")]
     response_mime_type: Option<String>,
     /// OpenAI `response_format.json_schema.schema` -> Gemini's OpenAPI-subset
-    /// schema (unsupported JSON Schema keys stripped - see
-    /// [`sanitize_gemini_schema`]).
+    /// schema (converted by [`gemini_schema`]).
     #[serde(rename = "responseSchema", skip_serializing_if = "Option::is_none")]
     response_schema: Option<serde_json::Value>,
     /// OpenAI `seed` passes through natively (issue #72).
@@ -594,7 +595,8 @@ fn translate_request(
     let (response_mime_type, response_schema) = req
         .extra
         .get("response_format")
-        .map(translate_response_format)
+        .map(|format| translate_response_format(format, provider_name))
+        .transpose()?
         .unwrap_or_default();
     let generation_config = GeminiGenerationConfig {
         max_output_tokens: req.effective_max_tokens(),
@@ -626,7 +628,7 @@ fn translate_request(
             })
         },
         generation_config: Some(generation_config),
-        tools: translate_tools(req),
+        tools: translate_tools(req, provider_name)?,
         tool_config: req.extra.get("tool_choice").and_then(translate_tool_choice),
     })
 }
@@ -725,37 +727,45 @@ fn tool_response_value(text: &str) -> serde_json::Value {
 /// parameters}}`) → one Gemini `tools[]` entry whose `functionDeclarations`
 /// hold every function. Non-function entries are skipped. `parameters` is the
 /// same OpenAPI-subset `Schema` type as `responseSchema`, so it goes through
-/// the same [`sanitize_gemini_schema`] pass: OpenAI clients (and strict-mode
-/// tool schemas in particular) routinely send `additionalProperties: false`
-/// and `$schema`, which Gemini rejects as unknown fields.
-fn translate_tools(req: &ChatRequest) -> Vec<GeminiTool> {
-    let Some(tools) = req.extra.get("tools").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let declarations: Vec<GeminiFunctionDeclaration> = tools
-        .iter()
-        .filter_map(|tool| {
-            let function = tool.get("function")?;
-            Some(GeminiFunctionDeclaration {
-                name: function.get("name")?.as_str()?.to_owned(),
-                description: function
-                    .get("description")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_owned),
-                parameters: function.get("parameters").cloned().map(|mut schema| {
-                    sanitize_gemini_schema(&mut schema);
-                    schema
-                }),
-            })
-        })
-        .collect();
-    if declarations.is_empty() {
+/// the same [`gemini_schema`] conversion.
+///
+/// # Errors
+/// [`gemini_schema`]'s.
+fn translate_tools(req: &ChatRequest, provider: &str) -> Result<Vec<GeminiTool>, ProviderError> {
+    let mut declarations = Vec::new();
+    for tool in req
+        .extra
+        .get("tools")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(function) = tool.get("function") else {
+            continue;
+        };
+        let Some(name) = function.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        declarations.push(GeminiFunctionDeclaration {
+            name: name.to_owned(),
+            description: function
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+            parameters: function
+                .get("parameters")
+                .filter(|schema| !schema.is_null())
+                .map(|schema| gemini_schema(schema, provider))
+                .transpose()?,
+        });
+    }
+    Ok(if declarations.is_empty() {
         Vec::new()
     } else {
         vec![GeminiTool {
             function_declarations: declarations,
         }]
-    }
+    })
 }
 
 /// OpenAI `tool_choice` → Gemini `toolConfig.functionCallingConfig`. Unknown
@@ -825,21 +835,26 @@ fn gemini_parts(
 /// OpenAI `response_format` -> Gemini `generationConfig` JSON-mode fields
 /// (issue #72): `{"type": "json_object"}` becomes
 /// `responseMimeType: "application/json"`; `{"type": "json_schema"}`
-/// additionally carries `json_schema.schema` as `responseSchema` (sanitized to
-/// Gemini's OpenAPI subset). `{"type": "text"}` is the default and unknown
+/// additionally carries `json_schema.schema` as `responseSchema` (converted to
+/// Gemini's OpenAPI subset by [`gemini_schema`]). `{"type": "text"}` is the default and unknown
 /// shapes are dropped with a `debug` trace, not guessed (matching the
 /// `tool_choice` precedent).
+///
+/// # Errors
+/// [`gemini_schema`]'s.
 fn translate_response_format(
     format: &serde_json::Value,
-) -> (Option<String>, Option<serde_json::Value>) {
+    provider: &str,
+) -> Result<(Option<String>, Option<serde_json::Value>), ProviderError> {
     const JSON_MIME: &str = "application/json";
-    match format.get("type").and_then(|v| v.as_str()) {
+    Ok(match format.get("type").and_then(|v| v.as_str()) {
         Some("json_object") => (Some(JSON_MIME.to_owned()), None),
         Some("json_schema") => {
-            let schema = format.pointer("/json_schema/schema").cloned().map(|mut s| {
-                sanitize_gemini_schema(&mut s);
-                s
-            });
+            let schema = format
+                .pointer("/json_schema/schema")
+                .filter(|schema| !schema.is_null())
+                .map(|schema| gemini_schema(schema, provider))
+                .transpose()?;
             if schema.is_none() {
                 tracing::debug!(
                     "gemini chat: response_format type json_schema without a \
@@ -860,42 +875,7 @@ fn translate_response_format(
             );
             (None, None)
         }
-    }
-}
-
-/// Strip JSON Schema keywords Gemini's OpenAPI-subset `Schema` type (used by
-/// `responseSchema` and by function-declaration `parameters`) rejects
-/// (`additionalProperties`, `$schema`), recursing only through positions that
-/// hold sub-SCHEMAS (`properties` values, `items`, `anyOf`/`allOf`/`oneOf`
-/// entries) so a property literally named `additionalProperties` is untouched.
-fn sanitize_gemini_schema(schema: &mut serde_json::Value) {
-    let Some(map) = schema.as_object_mut() else {
-        return;
-    };
-    for keyword in ["additionalProperties", "$schema"] {
-        if map.shift_remove(keyword).is_some() {
-            tracing::debug!(
-                keyword,
-                "gemini chat: stripped a JSON Schema keyword Gemini's \
-                 Schema type does not accept (it is dropped, not enforced)"
-            );
-        }
-    }
-    if let Some(props) = map.get_mut("properties").and_then(|v| v.as_object_mut()) {
-        for sub in props.values_mut() {
-            sanitize_gemini_schema(sub);
-        }
-    }
-    if let Some(items) = map.get_mut("items") {
-        sanitize_gemini_schema(items);
-    }
-    for key in ["anyOf", "allOf", "oneOf"] {
-        if let Some(subs) = map.get_mut(key).and_then(|v| v.as_array_mut()) {
-            for sub in subs {
-                sanitize_gemini_schema(sub);
-            }
-        }
-    }
+    })
 }
 
 /// OpenAI `stop` is a string or array of strings; normalise to a list.

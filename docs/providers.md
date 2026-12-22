@@ -246,9 +246,9 @@ capabilities = ["chat"]
   / `presence_penalty` to `generationConfig.frequencyPenalty` /
   `presencePenalty`; `logprobs` and `parallel_tool_calls` have no mapping - see
   [chat extras](#openai-chat-extras-on-translated-providers).
-- **Tool calls**: tool `parameters` schemas go through the same clean-up as
-  `responseSchema` (`additionalProperties` and `$schema` are stripped, so
-  they are dropped, not enforced). Gemini returns no tool-call id, so the
+- **Tool calls**: tool `parameters` schemas are converted like
+  `responseSchema` (see note 1 of
+  [chat extras](#openai-chat-extras-on-translated-providers)). Gemini returns no tool-call id, so the
   gateway makes one up per call, unique across responses. A `thoughtSignature`
   on a `functionCall` part is returned as
   `tool_calls[].extra_content.google.thought_signature` (the place Google's
@@ -1472,9 +1472,13 @@ so each of these is either **mapped** onto a native equivalent or explicitly
 
 ¹ `{"type": "json_object"}` becomes `generationConfig.responseMimeType:
 "application/json"`; `{"type": "json_schema"}` additionally carries
-`json_schema.schema` as `generationConfig.responseSchema`, with JSON Schema
-keywords Gemini's OpenAPI-subset schema rejects (`additionalProperties`,
-`$schema`) stripped recursively. Note that `additionalProperties: false` is
+`json_schema.schema` as `generationConfig.responseSchema`, converted to
+Gemini's OpenAPI subset: `$ref` is inlined (a recursive one is cut to its
+type), `["string", "null"]` and a `null` branch become `nullable`, `oneOf`
+becomes `anyOf`, `allOf` is merged, a string `const` becomes a one-value
+`enum`, exclusive bounds become inclusive ones, and any other keyword it has
+no equivalent for is dropped. A schema that grows too large once its
+references are inlined is refused (400 `LM-1001`). Note that `additionalProperties: false` is
 therefore **dropped, not enforced**, on Gemini: the model may still emit
 extra keys (each strip is logged at `debug` level).
 
