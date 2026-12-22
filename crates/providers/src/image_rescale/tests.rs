@@ -354,6 +354,28 @@ async fn new_limits_keep_counting_the_memory_in_use() {
     assert_eq!(cut.memory.used(), 0);
 }
 
+/// Once a cut has returned, nothing starts that does not fit under it: a
+/// reservation that succeeds is one the cut already saw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_never_falls_between_the_check_and_the_reservation() {
+    for _ in 0..20_000 {
+        let budget = Arc::new(Budget::with_at_once(100, 2));
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let reserving = tokio::spawn({
+            let (budget, start) = (Arc::clone(&budget), Arc::clone(&start));
+            async move {
+                start.wait();
+                budget.reserve(100).await
+            }
+        });
+        start.wait();
+        budget.resize(50);
+        let seen = budget.used();
+        let reserved = reserving.await.unwrap();
+        assert_eq!(seen, if reserved.is_some() { 100 } else { 0 });
+    }
+}
+
 #[test]
 fn a_cancelled_decode_stops() {
     let url = uri(&jpeg(&halves(800, 600), None));
