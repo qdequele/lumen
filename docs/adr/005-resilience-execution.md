@@ -419,7 +419,9 @@ The first-frame-peek amendment made a gap on a later frame a terminal SSE
 error. Its bound is `server.stream_idle_timeout_ms` (boot layer, default
 300 000): with no byte from the upstream for that long, mid-event included, the
 stream ends with `LM-3005`, the call is dropped and the request settled at what
-was received. An upstream's own keepalive comments count as life, the
-gateway's pings do not. A stream that already sent `[DONE]` ends cleanly. Five
+was received. The silence is the one of the raw upstream bytes, not of the
+frames forwarded: keepalive events and thinking blocks a translator drops count
+as life, the gateway's pings do not. Such bytes do not postpone the pings, since
+the client sees none of them. A stream that already sent `[DONE]` ends cleanly. Five
 minutes leaves room for a model that reasons after its first chunk, while the
 client's total timeout (`total_timeout_ms` plus 30 s) stays the last resort.

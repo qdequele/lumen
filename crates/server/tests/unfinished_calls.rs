@@ -76,6 +76,17 @@ fn config(main: &str, backup: &str, total_ms: u64, first_token_ms: u64) -> Confi
             cost_per_image = 1.0
 
             [[providers]]
+            name = "claude"
+            kind = "anthropic"
+            base_url = "{main}"
+            [[providers.models]]
+            id = "claude/chat"
+            upstream_id = "claude"
+            capabilities = ["chat"]
+            cost_per_1m_input = 1000000.0
+            cost_per_1m_output = 1000000.0
+
+            [[providers]]
             name = "backup"
             kind = "openai"
             base_url = "{backup}"
@@ -527,6 +538,80 @@ async fn endless_stream(frames: &'static [&'static str]) -> String {
         }
     });
     base
+}
+
+/// An Anthropic upstream that thinks for `events` events, 25 ms apart, half of
+/// them keepalives, then answers when `answers`, else stays silent.
+async fn thinking_stream(events: usize, answers: bool) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = format!("http://{}", listener.local_addr().expect("addr"));
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let mut request = [0; 4096];
+        let _ = socket.read(&mut request).await;
+        let start = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n\
+            data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"claude\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n\
+            data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n";
+        let _ = socket.write_all(start.as_bytes()).await;
+        for event in 0..events {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let frame = if event % 2 == 0 {
+                "data: {\"type\":\"ping\"}\n\n"
+            } else {
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"hmm.\"}}\n\n"
+            };
+            let _ = socket.write_all(frame.as_bytes()).await;
+        }
+        if answers {
+            let end = "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n\
+                data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n\
+                data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":9}}\n\n\
+                data: {\"type\":\"message_stop\"}\n\n";
+            let _ = socket.write_all(end.as_bytes()).await;
+        }
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    base
+}
+
+/// The whole body of a stream from [`thinking_stream`], and its usage row,
+/// under a 400 ms idle timeout and a 100 ms heartbeat.
+async fn thinking_reply(events: usize, answers: bool) -> (String, Row) {
+    let upstream = thinking_stream(events, answers).await;
+    let mut gw = gateway(&upstream, &upstream, 60_000, 60_000).await;
+    gw.state = gw.state.clone().with_guards(StreamGuards {
+        first_token_timeout: Duration::from_secs(60),
+        heartbeat_interval: Duration::from_millis(100),
+        idle_timeout: Duration::from_millis(400),
+    });
+    let base = gw.spawn().await;
+    let mut body = chat("claude/chat");
+    body["stream"] = json!(true);
+    let reply = gw.post(&base, "/v1/chat/completions", &body).send();
+    let reply = async { reply.await.expect("send").text().await.expect("body") };
+    let text = tokio::time::timeout(Duration::from_secs(20), reply)
+        .await
+        .expect("the stream ends");
+    (text, gw.rows(1).await.remove(0))
+}
+
+#[tokio::test]
+async fn a_stream_is_not_idle_while_the_upstream_thinks() {
+    let (text, row) = thinking_reply(40, true).await;
+    assert!(text.contains("answer") && text.contains("[DONE]"), "{text}");
+    assert!(!text.contains("LM-3005"), "{text}");
+    assert!(text.contains(": ping"), "the heartbeat goes on: {text}");
+    assert_eq!((row.1, row.2, row.5), (5, 9, 200));
+}
+
+#[tokio::test]
+async fn a_stream_whose_upstream_stops_thinking_aloud_is_idle() {
+    let (text, row) = thinking_reply(4, false).await;
+    assert!(text.contains("LM-3005"), "{text}");
+    // Two "hmm.": the thinking read counts as output.
+    assert_eq!((row.1, row.2, row.5), (5, 2, 504));
 }
 
 /// 12 bytes of tool call (3 + 9), 8 of reasoning and 4 of content: 6 tokens.

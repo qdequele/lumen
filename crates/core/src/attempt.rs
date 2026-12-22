@@ -76,6 +76,8 @@ pub struct Attempt {
     sent: AtomicBool,
     /// A connection to the provider could not be made.
     unreachable: AtomicBool,
+    /// Bytes read from the provider's response stream.
+    received: AtomicU64,
     /// Bytes of output read from a stream but not forwarded to the client.
     hidden_output: AtomicU64,
     calls: Mutex<Calls>,
@@ -154,6 +156,19 @@ impl Attempt {
     #[must_use]
     pub fn stream_usage(&self) -> Option<Usage> {
         self.calls().stream_usage
+    }
+
+    /// Note `bytes` read from the provider's response stream, whatever a
+    /// translator makes of them: some (keepalives, thinking blocks) produce no
+    /// frame for the client.
+    pub fn note_received(&self, bytes: usize) {
+        self.received.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    /// Bytes noted with [`note_received`](Self::note_received).
+    #[must_use]
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
     }
 
     /// Note `bytes` of output text the translator read and does not forward

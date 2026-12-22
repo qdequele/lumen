@@ -120,7 +120,8 @@ All notable changes to LUMEN are documented here. The format is based on
   reports no count.
 - A chat stream whose upstream goes silent after it started ends with an
   `LM-3005` error frame after five minutes without a byte (new
-  `server.stream_idle_timeout_ms`), instead of being kept open by heartbeats.
+  `server.stream_idle_timeout_ms`). Thinking and keepalive events that are not
+  forwarded count as bytes.
 - Costs under one micro-USD add up: a key carries the fraction over to its next
   request instead of rounding each request on its own, so spend, budgets and
   usage events follow the real cost of many small requests.

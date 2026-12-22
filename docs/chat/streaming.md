@@ -42,7 +42,9 @@ comment to keep intermediate proxies from reaping the connection as silent.
 The heartbeat does not keep a dead stream alive: when the upstream has sent
 nothing for `stream_idle_timeout_ms` (five minutes by default) after a stream
 started, the stream ends with an `LM-3005` error frame, the upstream call is
-dropped and the request is settled at what was received.
+dropped and the request is settled at what was received. Any byte from the
+upstream counts, thinking and keepalive events the gateway does not forward
+included, so a model that reasons for longer than that is not cut.
 
 ## Commitment: the first content frame, not the open
 

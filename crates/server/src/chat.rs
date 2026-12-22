@@ -21,8 +21,9 @@
 //! * **first-token timeout** - no first frame within the configured window →
 //!   LM-3011 error frame (or a plain 504 when the upstream never even answered
 //!   the request);
-//! * **idle timeout** - a started stream gets nothing from the upstream for
-//!   the configured window → LM-3005 error frame;
+//! * **idle timeout** - a started stream gets no byte from the upstream for
+//!   the configured window, keepalives and thinking the client does not see
+//!   included → LM-3005 error frame;
 //! * **missing terminator** - the upstream ends the stream without ever sending
 //!   `data: [DONE]` → LM-3010 error frame (the terminator only ever comes from
 //!   the provider byte stream: verbatim upstream for passthrough, translated
@@ -44,7 +45,7 @@ use futures::FutureExt;
 use lumen_auth::state::usd_to_micro;
 use std::sync::Arc;
 
-use lumen_core::attempt;
+use lumen_core::attempt::{self, Attempt};
 use lumen_core::{
     tokens, Capability, ChatCompletion, ChatProvider, ChatRequest, GatewayError, ProviderError,
     Usage,
@@ -497,6 +498,7 @@ async fn chat_streaming(
     // M4 frame guards (LM-3010/3011, heartbeat) own the stream from here - no
     // more retries.
     let deadline = tokio::time::Instant::now() + ctx.exec.first_token;
+    let call = attempt.clone();
     let stream_accounting = StreamAccounting::new(
         accounting,
         ctx.estimated_input,
@@ -509,6 +511,7 @@ async fn chat_streaming(
         guard,
         ctx.state.guards,
         deadline,
+        call,
         Some(stream_accounting),
     ));
     Ok((
@@ -897,7 +900,7 @@ enum Step {
     Ping,
     /// The first frame never arrived within the first-token window.
     FirstTokenTimeout,
-    /// A started stream got nothing from the upstream for the idle window.
+    /// A started stream got no byte from the upstream for the idle window.
     IdleTimeout,
 }
 
@@ -926,9 +929,15 @@ struct EventStreamState {
     /// wait (a new timer per wait is registered with the time driver, then
     /// cancelled, for every chunk that has to be waited for).
     heartbeat: std::pin::Pin<Box<tokio::time::Sleep>>,
-    /// When the wait for the next upstream frame began, across the pings sent
-    /// meanwhile; `None` once a frame has arrived.
-    waiting_since: Option<tokio::time::Instant>,
+    /// When the upstream was last heard from, as far as the wait for its next
+    /// frame knows: the start of that wait, across the pings sent meanwhile, or
+    /// the last bytes read since. `None` once a frame has arrived.
+    last_heard: Option<tokio::time::Instant>,
+    /// The upstream call behind the stream, which counts the raw bytes read:
+    /// some (keepalives, thinking blocks) give no frame to forward.
+    call: Option<Arc<Attempt>>,
+    /// [`Attempt::received`] when the stream was last polled.
+    received: u64,
     /// Token/cost accounting riding along the stream (M5). `None` in unit
     /// tests that only exercise the guards. Its `Drop` settles the books, so
     /// a client disconnect can never leak a budget reservation.
@@ -936,6 +945,91 @@ struct EventStreamState {
 }
 
 impl EventStreamState {
+    /// The next frame from the upstream. Bytes that arrive without making one
+    /// move `last_heard`.
+    async fn next_frame(
+        inner: &mut BoxStream<'static, Result<Bytes, ProviderError>>,
+        call: Option<&Attempt>,
+        received: &mut u64,
+        last_heard: &mut Option<tokio::time::Instant>,
+    ) -> Option<Result<Bytes, ProviderError>> {
+        std::future::poll_fn(|cx| {
+            let next = inner.poll_next_unpin(cx);
+            let read = call.map_or(0, Attempt::received);
+            if read != *received {
+                *received = read;
+                *last_heard = Some(tokio::time::Instant::now());
+            }
+            next
+        })
+        .await
+    }
+
+    /// Wait for what the client gets next: an upstream frame, a heartbeat, or
+    /// the end of the first-token or idle window.
+    async fn next_step(&mut self) -> Step {
+        // Each wait gets a full heartbeat interval, whatever the upstream sent
+        // that made no frame: the client saw nothing of it.
+        let mut ping_at = None;
+        loop {
+            // A frame that is already there is forwarded without touching a
+            // timer (the upstream always wins a tie, as in the waits below).
+            if let Some(item) = self.inner.next().now_or_never() {
+                return Step::Item(item);
+            }
+            // Re-arming the timer to a later deadline leaves it registered: no
+            // per-chunk registration with the time driver.
+            let now = tokio::time::Instant::now();
+            let ping = *ping_at.get_or_insert(now + self.guards.heartbeat_interval);
+            let step = if self.got_first_frame {
+                // The one timer serves both waits: it fires at the nearest.
+                let heard = *self.last_heard.get_or_insert(now);
+                self.heartbeat
+                    .as_mut()
+                    .reset(ping.min(heard + self.guards.idle_timeout));
+                let next = Self::next_frame(
+                    &mut self.inner,
+                    self.call.as_deref(),
+                    &mut self.received,
+                    &mut self.last_heard,
+                );
+                let item = tokio::select! {
+                    biased;
+                    item = next => Some(item),
+                    () = self.heartbeat.as_mut() => None,
+                };
+                let now = tokio::time::Instant::now();
+                match (item, self.last_heard) {
+                    (Some(item), _) => Step::Item(item),
+                    (None, Some(heard)) if heard + self.guards.idle_timeout <= now => {
+                        Step::IdleTimeout
+                    }
+                    (None, _) if ping <= now => Step::Ping,
+                    // The upstream was heard from since the timer was set.
+                    (None, _) => continue,
+                }
+            } else {
+                self.heartbeat.as_mut().reset(ping);
+                tokio::select! {
+                    biased;
+                    item = self.inner.next() => Step::Item(item),
+                    // On a tie, the harder deadline wins over a mere ping.
+                    () = tokio::time::sleep_until(self.first_frame_deadline) => {
+                        Step::FirstTokenTimeout
+                    }
+                    () = self.heartbeat.as_mut() => Step::Ping,
+                }
+            };
+            // The upstream paused in the middle of an event: a ping inserted
+            // there would be glued into it. Keep waiting instead.
+            if matches!(step, Step::Ping) && !self.on_event_boundary() {
+                ping_at = None;
+                continue;
+            }
+            return step;
+        }
+    }
+
     /// Record a forwarded frame, detecting `data: [DONE]` even when the marker
     /// is split across frame boundaries.
     fn scan_frame(&mut self, frame: &[u8]) {
@@ -1001,6 +1095,7 @@ fn to_event_stream(
     guard: DropGuard,
     guards: StreamGuards,
     first_frame_deadline: tokio::time::Instant,
+    call: Option<Arc<Attempt>>,
     accounting: Option<StreamAccounting>,
 ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
     let state = EventStreamState {
@@ -1014,7 +1109,9 @@ fn to_event_stream(
         ended: false,
         tail: Tail::line_start(),
         heartbeat: Box::pin(tokio::time::sleep(guards.heartbeat_interval)),
-        waiting_since: None,
+        last_heard: None,
+        received: call.as_deref().map_or(0, Attempt::received),
+        call,
         accounting,
     };
 
@@ -1023,53 +1120,12 @@ fn to_event_stream(
             return None;
         }
 
-        let step = loop {
-            // A frame that is already there is forwarded without touching a
-            // timer (the upstream always wins a tie, as in the waits below).
-            if let Some(item) = s.inner.next().now_or_never() {
-                break Step::Item(item);
-            }
-            // Each wait gets a full heartbeat interval, as a fresh timer
-            // would give it. Re-arming to a later deadline leaves the timer
-            // registered: no per-chunk registration with the time driver.
-            let now = tokio::time::Instant::now();
-            let rearmed = now + s.guards.heartbeat_interval;
-            let step = if s.got_first_frame {
-                // The one timer serves both waits: it fires at the nearest.
-                let since = *s.waiting_since.get_or_insert(now);
-                let idle = since + s.guards.idle_timeout;
-                s.heartbeat.as_mut().reset(rearmed.min(idle));
-                tokio::select! {
-                    biased;
-                    item = s.inner.next() => Step::Item(item),
-                    () = s.heartbeat.as_mut() => {
-                        if idle <= rearmed { Step::IdleTimeout } else { Step::Ping }
-                    }
-                }
-            } else {
-                s.heartbeat.as_mut().reset(rearmed);
-                tokio::select! {
-                    biased;
-                    item = s.inner.next() => Step::Item(item),
-                    // On a tie, the harder deadline wins over a mere ping.
-                    () = tokio::time::sleep_until(s.first_frame_deadline) => {
-                        Step::FirstTokenTimeout
-                    }
-                    () = s.heartbeat.as_mut() => Step::Ping,
-                }
-            };
-            // The upstream paused in the middle of an event: a ping inserted
-            // there would be glued into it. Keep waiting instead.
-            if matches!(step, Step::Ping) && !s.on_event_boundary() {
-                continue;
-            }
-            break step;
-        };
+        let step = s.next_step().await;
 
         let frame = match step {
             Step::Item(Some(Ok(frame))) => {
                 s.got_first_frame = true;
-                s.waiting_since = None;
+                s.last_heard = None;
                 s.scan_frame(&frame);
                 if s.saw_done {
                     // Clean terminator observed: settle now. A client that
@@ -1186,6 +1242,53 @@ mod tests {
         let out = collect(wrap(slow, guards)).await;
         assert_eq!(out.len(), 6, "{out:?}");
         assert!(!out.concat().contains("error"), "{out:?}");
+    }
+
+    /// One frame, then `hidden` upstream chunks 30 ms apart that give no
+    /// frame, then silence, under a 40 ms idle timeout and a 25 ms heartbeat.
+    async fn hidden_after_a_frame(hidden: usize) -> (Vec<String>, Duration) {
+        let call = Arc::new(Attempt::default());
+        let upstream = Arc::clone(&call);
+        let stream = stream::iter(0..=hidden)
+            .chain(stream::pending())
+            .filter_map(move |i| {
+                let upstream = Arc::clone(&upstream);
+                async move {
+                    if i > 0 {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    upstream.note_received(1);
+                    (i == 0).then(|| Ok(Bytes::from_static(b"data: 1\n\n")))
+                }
+            })
+            .boxed();
+        let guards = StreamGuards {
+            idle_timeout: Duration::from_millis(40),
+            ..guards(50, 25)
+        };
+        let start = tokio::time::Instant::now();
+        let stream = to_event_stream(
+            stream,
+            "p".to_owned(),
+            drop_guard(),
+            guards,
+            start + guards.first_token_timeout,
+            Some(call),
+            None,
+        );
+        (collect(stream.take(50)).await, start.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn upstream_bytes_that_make_no_frame_postpone_the_idle_timeout_only() {
+        for (hidden, ends_ms) in [(0, 40), (4, 4 * 30 + 40)] {
+            let (out, elapsed) = hidden_after_a_frame(hidden).await;
+            assert!(out.last().is_some_and(|f| f.contains("LM-3005")), "{out:?}");
+            assert_eq!(elapsed.as_millis(), ends_ms, "{out:?}");
+            // A ping every 25 ms: the client sees none of those bytes.
+            let pings = out.iter().filter(|f| *f == ": ping\n\n").count();
+            assert_eq!(pings as u128, ends_ms / 25, "{out:?}");
+        }
     }
 
     fn drop_guard() -> DropGuard {
@@ -1313,7 +1416,15 @@ mod tests {
         g: StreamGuards,
     ) -> impl futures::Stream<Item = Result<Bytes, Infallible>> {
         let deadline = tokio::time::Instant::now() + g.first_token_timeout;
-        to_event_stream(stream, "p".to_owned(), drop_guard(), g, deadline, None)
+        to_event_stream(
+            stream,
+            "p".to_owned(),
+            drop_guard(),
+            g,
+            deadline,
+            None,
+            None,
+        )
     }
 
     fn frames(
