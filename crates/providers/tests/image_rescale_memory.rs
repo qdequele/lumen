@@ -119,6 +119,19 @@ fn sequential_jpeg(width: u16, height: u16) -> Vec<u8> {
     out
 }
 
+/// A JPEG whose header says `width` x `height`, with the data of a small one.
+/// `sampling` is that of the first component, the others having 1x1.
+fn truncated_jpeg(width: u16, height: u16, sampling: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let small = picture(64, 64).into_rgb8();
+    JpegEncoder::new(&mut out).encode_image(&small).unwrap();
+    let frame = out.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+    out[frame + 5..frame + 7].copy_from_slice(&height.to_be_bytes());
+    out[frame + 7..frame + 9].copy_from_slice(&width.to_be_bytes());
+    out[frame + 11] = sampling;
+    out
+}
+
 /// Bits written from the lowest, as in a WebP lossless stream.
 #[derive(Default)]
 struct Bits(Vec<u8>, u32);
@@ -249,11 +262,32 @@ async fn the_peak_stays_within_what_is_reserved() {
     // Rescaled or not, it stays within.
     let _ = check("png profile bomb", &bomb, 100).await;
 
+    // A small JPEG with 7 MB of colour profile, which is kept.
+    let mut profile = vec![0; 7 << 20];
+    profile[16..20].copy_from_slice(b"RGB ");
+    let mut heavy = Vec::new();
+    let mut encoder = JpegEncoder::new(&mut heavy);
+    encoder.set_icc_profile(profile).unwrap();
+    encoder.encode_image(&picture(128, 128).to_rgb8()).unwrap();
+    assert!(heavy.len() > 7 << 20);
+    check("jpeg profile", &heavy, 64).await.unwrap();
+
     // Every coefficient of a 12 megapixel frame, from a file of 1 KB.
     let jpeg = sequential_jpeg(4000, 3000);
     assert!(jpeg.len() < 2000);
     let result = check("jpeg, one scan per component", &jpeg, 500).await;
     assert_eq!(result, Err(Outcome::Failed));
+
+    // The planes, pixels and working rows of a reduced decode, for a large
+    // frame and for one that is all width.
+    for (width, height) in [(8000, 6000), (60_001, 1)] {
+        for sampling in [0x11, 0x21, 0x22, 0x44] {
+            let name = format!("jpeg {width}x{height}, sampling {sampling:x}, truncated");
+            let jpeg = truncated_jpeg(width, height, sampling);
+            let result = check(&name, &jpeg, 64).await;
+            assert_eq!(result, Err(Outcome::Failed));
+        }
+    }
 
     let tables = webp_of_tables(4096);
     let _ = check("webp tables", &tables, 500).await;

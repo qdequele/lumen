@@ -8,16 +8,17 @@
 //!
 //! Image bytes are request content: never logged, never in an error.
 
+mod budget;
 mod decode;
 mod probe;
 
 use std::cell::Cell;
 use std::sync::Arc;
 
-use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use budget::Budget;
 pub use decode::fit;
 pub use probe::{probe, Format, ImageInfo};
 
@@ -25,9 +26,6 @@ pub use probe::{probe, Format, ImageInfo};
 pub const MIN_MAX_SIDE: u32 = 64;
 /// Largest accepted limit for the longest side, in pixels.
 pub const MAX_MAX_SIDE: u32 = 16_384;
-
-/// Bytes per permit of the memory budget.
-const PERMIT_BYTES: u64 = 1024;
 
 /// The bounds of the decoding work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,10 +119,7 @@ pub type ReadImage<S> = fn(&S, ImageLocation) -> Option<&str>;
 #[derive(Debug, Clone)]
 pub struct Rescaler {
     limits: RescaleLimits,
-    memory: Arc<Semaphore>,
-    total_permits: u32,
-    /// Least an image reserves, so that small images cannot take every core.
-    min_permits: u32,
+    memory: Arc<Budget>,
 }
 
 impl Default for Rescaler {
@@ -137,32 +132,21 @@ impl Rescaler {
     /// A rescaler with its own memory budget.
     #[must_use]
     pub fn new(limits: RescaleLimits) -> Self {
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let at_once = u32::try_from(cores / 2).unwrap_or(u32::MAX).max(1);
-        let total_permits =
-            u32::try_from(limits.max_memory_bytes / PERMIT_BYTES).unwrap_or(u32::MAX);
         Self {
             limits,
-            memory: Arc::new(Semaphore::new(
-                usize::try_from(total_permits).unwrap_or(Semaphore::MAX_PERMITS),
-            )),
-            total_permits,
-            min_permits: (total_permits / at_once).max(1),
+            memory: Arc::new(Budget::new(limits.max_memory_bytes)),
         }
     }
 
-    /// The same budget with other `limits`. Images being decoded keep
-    /// counting against it, unless its size itself changed: a new budget then
-    /// starts empty.
+    /// The same budget under other `limits`, for a config reload. Its size
+    /// changes for every clone, and images being decoded keep counting: after
+    /// a cut, no other image starts until there is room under the new size.
     #[must_use]
     pub fn with_limits(&self, limits: RescaleLimits) -> Self {
-        if limits.max_memory_bytes == self.limits.max_memory_bytes {
-            Self {
-                limits,
-                ..self.clone()
-            }
-        } else {
-            Self::new(limits)
+        self.memory.resize(limits.max_memory_bytes);
+        Self {
+            limits,
+            memory: Arc::clone(&self.memory),
         }
     }
 
@@ -172,15 +156,14 @@ impl Rescaler {
         self.limits
     }
 
-    /// The memory permits `info` needs, or `None` when it cannot be decoded
-    /// within the limits.
-    fn permits(&self, info: &ImageInfo, encoded: u64, max_side: u32) -> Option<(u32, u64)> {
+    /// The bytes `info` needs, or `None` when it cannot be decoded within the
+    /// limits.
+    fn bytes_needed(&self, info: &ImageInfo, encoded: u64, max_side: u32) -> Option<u64> {
         if info.pixels() > self.limits.max_pixels {
             return None;
         }
         let bytes = decode::memory_needed(info, encoded, max_side);
-        let permits = u32::try_from(bytes.div_ceil(PERMIT_BYTES)).ok()?;
-        (permits <= self.total_permits).then(|| (permits.max(self.min_permits), bytes))
+        (bytes <= self.limits.max_memory_bytes).then_some(bytes)
     }
 
     /// Most bytes that rescaling `url` holds at one time.
@@ -199,7 +182,7 @@ impl Rescaler {
         if info.longest_side() <= max_side {
             Outcome::WithinLimit
         } else if self
-            .permits(info, url.len() as u64 / 4 * 3, max_side)
+            .bytes_needed(info, url.len() as u64 / 4 * 3, max_side)
             .is_none()
         {
             Outcome::OverLimit
@@ -229,23 +212,20 @@ impl Rescaler {
             Outcome::Rescaled => {}
             other => return Err(other),
         }
-        let (permits, max_alloc) = self
-            .permits(info, url.len() as u64 / 4 * 3, max_side)
+        let bytes = self
+            .bytes_needed(info, url.len() as u64 / 4 * 3, max_side)
             .ok_or(Outcome::OverLimit)?;
         // Stops the work when this future ends early, whatever the reason.
         let stop = cancel.child_token();
         let _stop_on_drop = stop.clone().drop_guard();
         let (source, info) = (Arc::clone(source), *info);
         let work = async move {
-            let permit = Arc::clone(&self.memory)
-                .acquire_many_owned(permits)
-                .await
-                .map_err(|_| Outcome::Failed)?;
+            let reserved = self.memory.reserve(bytes).await.ok_or(Outcome::OverLimit)?;
             tokio::task::spawn_blocking(move || {
                 // Held until the work ends, whether or not anyone still waits.
-                let _permit = permit;
+                let _reserved = reserved;
                 let url = read(&source, at).ok_or(Outcome::Failed)?;
-                contained(|| decode::rescale(url, &info, max_side, max_alloc, &stop))
+                contained(|| decode::rescale(url, &info, max_side, bytes, &stop))
                     .unwrap_or(Err(Outcome::Failed))
             })
             .await

@@ -53,6 +53,22 @@ fn jpeg_scale(info: &ImageInfo, max_side: u32) -> Option<JpegScale> {
         .find(|scale| info.longest_side() as usize / scale.denominator() >= max_side as usize)
 }
 
+/// Most bytes the JPEG decoder holds, its output included, when it decodes
+/// `info` at `1 / ratio` of its size.
+fn jpeg_decoding(info: &ImageInfo, ratio: u64) -> u64 {
+    // It works on whole blocks, of at most 32 pixels a side.
+    let (w, h) = (u64::from(info.width) + 32, u64::from(info.height) + 32);
+    let frame = if ratio > 1 && !info.whole_frame {
+        // Two bytes per sample in the planes, one in the pixels.
+        w.div_ceil(ratio) * h.div_ceil(ratio) * info.channels * 3
+    } else {
+        w * h * info.bytes_per_pixel
+    };
+    // One row of blocks at full width, whatever the ratio: 32 lines of two
+    // bytes per sample as decoded, as many upsampled, and a scratch buffer.
+    frame + w * 32 * info.channels * 5
+}
+
 /// Most bytes decoding `info` down to `max_side` holds at one time, the
 /// `encoded` bytes of the file included.
 pub(super) fn memory_needed(info: &ImageInfo, encoded: u64, max_side: u32) -> u64 {
@@ -65,12 +81,10 @@ pub(super) fn memory_needed(info: &ImageInfo, encoded: u64, max_side: u32) -> u6
         _ => 1,
     };
     let (w, h) = (info.width.div_ceil(ratio), info.height.div_ceil(ratio));
-    let decoding = if info.whole_frame {
-        info.pixels()
-    } else {
-        area(w, h)
-    }
-    .saturating_mul(info.bytes_per_pixel);
+    let decoding = match info.format {
+        Format::Jpeg => jpeg_decoding(info, u64::from(ratio)),
+        _ => info.pixels().saturating_mul(info.bytes_per_pixel),
+    };
     // Resizing goes one side at a time: the pixels, and those half done.
     let (to_w, to_h) = fit(info.width, info.height, max_side);
     let resizing = area(w, h)
@@ -82,6 +96,9 @@ pub(super) fn memory_needed(info: &ImageInfo, encoded: u64, max_side: u32) -> u6
         .max(resizing)
         .saturating_add(target)
         .saturating_add(encoded.saturating_mul(2))
+        // JPEG metadata comes before the scan, and is joined in a new buffer
+        // that grows by copying itself.
+        .saturating_add(info.scan_start as u64 * 3)
         .saturating_add(info.extra)
 }
 
@@ -168,6 +185,8 @@ fn decode_jpeg(
     if usize::try_from(scan_start).ok()? != info.scan_start {
         return None;
     }
+    // Now, before the pixels are there too.
+    let icc = decoder.icc_profile();
     let (channels, colorspace) = match decoder.input_colorspace()? {
         ColorSpace::Luma => (1, ColorSpace::Luma),
         // YCbCr and the CMYK family are converted.
@@ -190,7 +209,7 @@ fn decode_jpeg(
         height: u32::try_from(height).ok()?,
         channels,
         data,
-        icc: decoder.icc_profile(),
+        icc,
         orientation: decoder
             .exif()
             .and_then(|exif| Orientation::from_exif_chunk(exif))

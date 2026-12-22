@@ -275,23 +275,18 @@ async fn oversized_dimensions_are_refused_from_the_header() {
     );
     // The memory budget is whole again after a refusal or a failure.
     let rescaler = Rescaler::default();
-    let before = rescaler.memory.available_permits();
     assert_eq!(
         run_with(&rescaler, lying_png(2000, 2000), 1000).await,
         Err(Outcome::Failed)
     );
-    assert_eq!(rescaler.memory.available_permits(), before);
+    assert_eq!(rescaler.memory.used(), 0);
 }
 
 #[tokio::test(start_paused = true)]
 async fn a_full_budget_ends_in_busy_and_a_cancelled_wait_ends_at_once() {
     let rescaler = Rescaler::default();
-    let all = rescaler
-        .memory
-        .clone()
-        .acquire_many_owned(rescaler.total_permits)
-        .await
-        .unwrap();
+    let total = rescaler.limits().max_memory_bytes;
+    let all = rescaler.memory.reserve(total).await.unwrap();
     let url = Arc::new(uri(&jpeg(&halves(800, 600), None)));
     let info = probe(&url).unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -320,28 +315,43 @@ async fn a_full_budget_ends_in_busy_and_a_cancelled_wait_ends_at_once() {
     drop(all);
 }
 
-#[tokio::test]
-async fn new_limits_keep_the_budget_in_use() {
-    let rescaler = Rescaler::default();
-    let held = rescaler
-        .memory
-        .clone()
-        .acquire_many_owned(10)
-        .await
-        .unwrap();
-    let left = rescaler.memory.available_permits();
-    let same_memory = rescaler.with_limits(RescaleLimits {
-        max_pixels: 1,
+#[tokio::test(start_paused = true)]
+async fn new_limits_keep_counting_the_memory_in_use() {
+    const MIB: u64 = 1024 * 1024;
+    let with_memory = |max_memory_bytes| RescaleLimits {
+        max_memory_bytes,
         ..RescaleLimits::default()
+    };
+    let soon = Duration::from_millis(10);
+    let old = Rescaler {
+        limits: with_memory(100 * MIB),
+        memory: Arc::new(Budget::with_at_once(100 * MIB, 2)),
+    };
+    let held = old.memory.reserve(100 * MIB).await.unwrap();
+
+    // Cut: nothing starts until the old work leaves room under the new size.
+    let cut = old.with_limits(with_memory(50 * MIB));
+    assert_eq!(cut.limits().max_memory_bytes, 50 * MIB);
+    assert_eq!(cut.memory.used(), 100 * MIB);
+    let waiting = cut.memory.reserve(50 * MIB);
+    assert!(tokio::time::timeout(soon, waiting).await.is_err());
+    // A request that started before the reload is under the new size too.
+    assert!(old.memory.reserve(100 * MIB).await.is_none());
+
+    // Raised: only the difference is free, and a waiting image gets it.
+    let (raised, ()) = tokio::join!(cut.memory.reserve(50 * MIB), async {
+        tokio::time::sleep(soon).await;
+        let _ = cut.with_limits(with_memory(150 * MIB));
     });
-    assert_eq!(same_memory.memory.available_permits(), left);
-    assert_eq!(same_memory.limits().max_pixels, 1);
-    let more_memory = rescaler.with_limits(RescaleLimits {
-        max_memory_bytes: 512 * 1024 * 1024,
-        ..RescaleLimits::default()
-    });
-    assert!(more_memory.memory.available_permits() > left);
-    drop(held);
+    assert!(raised.is_some());
+    assert_eq!(cut.memory.used(), 150 * MIB);
+
+    // Two at a time, however much memory a reload adds.
+    let more = cut.with_limits(with_memory(1000 * MIB));
+    let waiting = more.memory.reserve(MIB);
+    assert!(tokio::time::timeout(soon, waiting).await.is_err());
+    drop((held, raised));
+    assert_eq!(cut.memory.used(), 0);
 }
 
 #[test]
