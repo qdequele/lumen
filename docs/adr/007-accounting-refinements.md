@@ -40,9 +40,11 @@ real count frees the window, a larger one overshoots and the *next* request is
 refused. The adjustment is a CAS loop (`adjust_window`) and is a no-op once the
 window has rolled to a new minute (the debited slot has already expired).
 
-**Asymmetry with the budget on drop.** Dropping a reservation unsettled (upstream
-failure / cancellation before `settle`) refunds the *budget* (no money was
-spent) but **keeps** the TPM debit. TPM is a rate limiter: a request that hit
+**Asymmetry with the budget on drop.** (Amended by
+[ADR 030](030-settling-unfinished-calls.md): a call that was sent and whose
+outcome is unknown is settled at an estimate, never dropped. What follows
+applies to a request that sent nothing, or that the provider refused.)
+Dropping a reservation unsettled refunds the *budget* (no money was spent) but **keeps** the TPM debit. TPM is a rate limiter: a request that hit
 the gateway counts against the per-minute rate even if the upstream call then
 failed. Only a successful `settle`, which knows the real token count, adjusts
 TPM. This preserves the established M5 principle ("refused/failed requests still

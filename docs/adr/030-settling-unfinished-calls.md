@@ -1,0 +1,112 @@
+# ADR 030 - Settling calls that did not finish
+
+- Status: Accepted
+- Date: 2026-12-22
+- Builds on: ADR 003, ADR 004, ADR 005, ADR 009, ADR 015, ADR 018
+- Amends: ADR 007 section 1 (what dropping a reservation means), ADR 005
+  (retry of a timed-out attempt)
+
+## Context
+
+Admission reserves an estimate and the end of the request settles it. A
+request can also end without an answer: the provider refuses it, the gateway
+stops waiting, the client leaves, the process stops. A provider bills the calls
+it works on, whether or not anybody reads the answer, so what such a request
+owes depends on what was sent and how each call ended. This ADR sets the rule
+for every outcome, for requests split over several upstream calls included.
+
+## Decision
+
+### 1. What each upstream attempt settles
+
+The gateway records, on the request's accounting, whether an attempt was sent
+to a provider **on a platform key**, and how it ended:
+
+| The attempt | Settles |
+|---|---|
+| was never sent, or could not connect | nothing |
+| was answered with an error status, or with a body the gateway cannot use | nothing, except what the provider reported or completed (sections 2 and 3) |
+| was sent, and its outcome is unknown: gateway timeout, client gone, cancelled | an estimate, marked `estimated` |
+| ran on a team's own key (BYOK, ADR 018) | $0, always |
+
+A connection that breaks before the answer counts as "could not connect": the
+HTTP client does not say whether the provider had taken the request.
+
+The estimate of an unknown outcome never includes output nobody saw. A
+customer must not pay for a guess:
+
+- billed by token: the input estimate, plus the output actually observed;
+- billed by unit (images, OCR pages, audio seconds, search units): the units
+  reserved at admission, since the provider bills those on acceptance.
+
+Every sent attempt is settled on its own, at the price of its own model. A
+request that timed out on one target and was answered by a fallback costs
+both calls, because the operator pays both. Each settled attempt has its own
+`usage_log` row, with the status it ended on (504 for a timeout, 499 for a
+client that left). The billing units still count one request.
+
+### 2. Split requests settle the calls that completed
+
+A request the gateway splits (embedding sub-batches, a rerank packed over
+several decision calls, several images from a model that makes one per call)
+reports each upstream call as it starts and completes. When the request fails,
+the completed calls are settled at their reported usage and the calls still in
+flight at their estimate, whatever ended the request: how one call failed says
+nothing of the others. A call that was never sent is never charged, and nothing
+is when the provider could not be reached and answered none of the calls.
+
+### 3. A refusal that reports usage is settled at that usage
+
+When a provider answers `200` with a refusal or a filtered reply and reports
+the tokens it billed, the client still gets the error, and the reported tokens
+are settled.
+
+### 4. Interrupted chat streams
+
+A stream that ends without an upstream usage report settles its input estimate
+plus every kind of output that was observed: content, reasoning, refusals and
+tool calls (names and arguments). The output is estimated from the length of
+that text, not from the number of frames. Text a translator reads but does not
+forward (thinking blocks) counts as observed. The prompt usage a provider
+reports at the start of the stream replaces the input estimate.
+
+For chat, the input estimate covers tool definitions and the tool calls of
+earlier messages, at admission as at settlement.
+
+### 5. A timed-out attempt is not repeated on the same target
+
+A non-streaming call that ran into the gateway's first-token, total or
+read timeout is not retried on the same target: the first call is still
+running at the provider, and a second one would take as long and cost as much.
+Moving to another target of the chain stays allowed. A connect timeout is
+still retried, since nothing was sent, and so is opening a stream.
+
+### 6. Shutdown and crash
+
+- **Committed spend is kept apart from reservations.** Keys and groups hold
+  two counters: `spent` (committed plus reserved), which admission checks, and
+  `committed`, which only a settlement or a bandwidth charge raises and which
+  is the only one written to the database. A crash therefore loses at most one
+  flush of accounting and never turns a reservation into spend. Admission
+  does not touch the second counter.
+- **The drain deadline closes what is still open.** After the 30 s drain, the
+  gateway closes the remaining connections. Their requests settle as in
+  section 1. It then waits, for a few seconds at most, until every open
+  accounting record is closed, background token recounts included, and only
+  then runs the final budget flush, event delivery and usage-log write.
+
+Requests cut by a shutdown are recorded as 499, as ADR 006 already states.
+
+## Consequences
+
+- A budget can be charged more than its reservation when a request used
+  several targets. The next request is the one refused, as for any settlement
+  above its estimate (ADR 007).
+- A client that sends a request and leaves at once pays for its input. That is
+  what the provider charges.
+- `usage_log` can hold more than one row for one request. Rows are attempts
+  that cost something, plus the one that ended the request.
+- Databases written before this change may hold reservations recorded as
+  spend by an earlier crash. They cannot be told apart from real spend, so
+  nothing is corrected automatically; an operator can compare a key's
+  `budget_spent` with its `billed_micro`.
