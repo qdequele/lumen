@@ -4,6 +4,8 @@
 //! [`EmbedRequest`]/[`EmbedResponse`], so translation is a near-passthrough.
 //! Later capabilities (chat, M4) will add a `translate.rs`.
 
+mod responses;
+
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
@@ -109,6 +111,19 @@ impl OpenAiProvider {
         // This entry point is non-streaming; never ask the upstream to stream.
         req.stream = false;
         self.prepare_roles(&mut req);
+        if self.native_developer_role && responses::required(&req) {
+            let body = responses::request(&req)?;
+            let bytes = post_json(
+                &self.client,
+                &format!("{}/responses", self.base_url),
+                &body,
+                self.api_key.as_deref(),
+                &self.provider_name,
+                cancel,
+            )
+            .await?;
+            return responses::completion(&bytes);
+        }
         let url = format!("{}/chat/completions", self.base_url);
         post_json(
             &self.client,
