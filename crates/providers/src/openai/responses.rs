@@ -18,56 +18,127 @@ pub(super) fn required(req: &ChatRequest) -> bool {
             || req.messages.iter().any(|m| m.role == "tool"))
 }
 
-pub(super) fn request(req: &ChatRequest) -> Result<Value, ProviderError> {
+fn invalid_input() -> ProviderError {
+    ProviderError::UnsupportedInput {
+        provider: "openai".into(),
+        reason: "invalid Responses text or function input".into(),
+    }
+}
+
+fn messages(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
     let mut input = Vec::new();
     for message in &req.messages {
         let text = match &message.content {
-            Some(MessageContent::Text(s)) => Some(s),
+            Some(MessageContent::Text(s)) => Some(s.clone()),
             None => None,
-            Some(MessageContent::Parts(_)) => return Err(invalid()),
+            Some(MessageContent::Parts(parts)) => {
+                let mut text = String::new();
+                for part in parts {
+                    text.push_str(part.text_str().ok_or_else(invalid_input)?);
+                }
+                Some(text)
+            }
         };
         if message.role == "tool" {
             let id = message
                 .extra
                 .get("tool_call_id")
                 .and_then(Value::as_str)
-                .ok_or_else(invalid)?;
-            input.push(json!({"type":"function_call_output","call_id":id,"output":text.ok_or_else(invalid)?}));
+                .ok_or_else(invalid_input)?;
+            input.push(json!({"type":"function_call_output","call_id":id,"output":text.ok_or_else(invalid_input)?}));
             continue;
         }
         if message.role == "assistant" {
             // Only replay opaque state, never accept arbitrary Responses items.
             if let Some(state) = message.extra.get("lumen_encrypted_state") {
-                for blob in state.as_array().ok_or_else(invalid)? {
-                    input.push(json!({"type":"reasoning","summary":[],"encrypted_content":blob.as_str().ok_or_else(invalid)?}));
+                for blob in state.as_array().ok_or_else(invalid_input)? {
+                    input.push(json!({"type":"reasoning","summary":[],"encrypted_content":blob.as_str().ok_or_else(invalid_input)?}));
                 }
             }
         }
         if let Some(s) = text.filter(|s| !s.is_empty()) {
-            input.push(json!({"role":message.role,"content":s}));
+            let mut item = json!({"role":message.role,"content":s});
+            if message.role == "assistant"
+                && message.extra.get("phase").is_some_and(Value::is_string)
+            {
+                item["phase"] = message.extra["phase"].clone();
+            }
+            input.push(item);
         }
         if let Some(calls) = message.extra.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
-                input.push(json!({"type":"function_call","call_id":call["id"].as_str().ok_or_else(invalid)?,
-                "name":call["function"]["name"].as_str().ok_or_else(invalid)?,
-                "arguments":call["function"]["arguments"].as_str().ok_or_else(invalid)?}));
+                input.push(json!({"type":"function_call","call_id":call["id"].as_str().ok_or_else(invalid_input)?,
+                "name":call["function"]["name"].as_str().ok_or_else(invalid_input)?,
+                "arguments":call["function"]["arguments"].as_str().ok_or_else(invalid_input)?}));
             }
         }
     }
+    Ok(input)
+}
+
+pub(super) fn request(req: &ChatRequest) -> Result<Value, ProviderError> {
+    for (field, unsupported) in [
+        ("n", req.n.is_some_and(|n| n != 1)),
+        ("stop", req.stop.is_some()),
+        ("store", req.extra.get("store") == Some(&Value::Bool(true))),
+    ] {
+        if unsupported {
+            return Err(ProviderError::UnsupportedField {
+                provider: "openai".into(),
+                field: field.into(),
+            });
+        }
+    }
+    let input = messages(req)?;
     let mut body = json!({"model":req.model,"input":input,"store":false,"include":["reasoning.encrypted_content"]});
     if let Some(tools) = req.extra.get("tools").and_then(Value::as_array) {
         let mut functions = Vec::new();
         for tool in tools {
             if tool["type"] != "function" {
-                return Err(invalid());
+                return Err(invalid_input());
             }
-            let mut f = tool["function"].as_object().ok_or_else(invalid)?.clone();
+            let mut f = tool["function"]
+                .as_object()
+                .ok_or_else(invalid_input)?
+                .clone();
             f.insert("type".into(), json!("function"));
             // Responses defaults to strict schemas. Chat functions often have optional arguments.
             f.entry("strict").or_insert(json!(false));
             functions.push(Value::Object(f));
         }
         body["tools"] = Value::Array(functions);
+    }
+    if let Some(t) = req.temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(p) = req.top_p {
+        body["top_p"] = json!(p);
+    }
+    for (key, value) in &req.extra {
+        if value.is_null() {
+            continue;
+        }
+        match key.as_str() {
+            "tools"
+            | "max_completion_tokens"
+            | "tool_choice"
+            | "response_format"
+            | "parallel_tool_calls"
+            | "reasoning_effort"
+            | "store" => {}
+            "user"
+            | "metadata"
+            | "service_tier"
+            | "safety_identifier"
+            | "prompt_cache_key"
+            | "prompt_cache_retention" => body[key] = value.clone(),
+            _ => {
+                return Err(ProviderError::UnsupportedField {
+                    provider: "openai".into(),
+                    field: key.clone(),
+                })
+            }
+        }
     }
     if let Some(cap) = req.effective_max_tokens() {
         body["max_output_tokens"] = json!(cap);
@@ -85,14 +156,14 @@ pub(super) fn request(req: &ChatRequest) -> Result<Value, ProviderError> {
     if let Some(parallel) = req.extra.get("parallel_tool_calls") {
         body["parallel_tool_calls"] = parallel.clone();
     }
-    if let Some(format) = req.extra.get("response_format") {
+    if let Some(format) = req.extra.get("response_format").filter(|v| !v.is_null()) {
         let mut format = if format["type"] == "json_schema" {
             format["json_schema"].clone()
         } else {
             format.clone()
         };
         if !format.is_object() {
-            return Err(invalid());
+            return Err(invalid_input());
         }
         format["type"] = req.extra["response_format"]["type"].clone();
         body["text"] = json!({"format":format});
@@ -107,18 +178,20 @@ pub(super) fn completion(bytes: &[u8]) -> Result<Bytes, ProviderError> {
         return Err(invalid());
     }
     let mut text = String::new();
+    let mut phase = None;
+    let mut refusal = String::new();
     let mut calls = Vec::new();
     let mut state = Vec::new();
     for item in response["output"].as_array().ok_or_else(invalid)? {
         match item["type"].as_str() {
             Some("message") => {
+                phase = item["phase"].as_str();
                 for part in item["content"].as_array().ok_or_else(invalid)? {
-                    text.push_str(
-                        part["text"]
-                            .as_str()
-                            .or_else(|| part["refusal"].as_str())
-                            .ok_or_else(invalid)?,
-                    );
+                    if let Some(r) = part["refusal"].as_str() {
+                        refusal.push_str(r);
+                    } else {
+                        text.push_str(part["text"].as_str().ok_or_else(invalid)?);
+                    }
                 }
             }
             Some("function_call") if !incomplete && item["status"] != "incomplete" => {
@@ -137,7 +210,18 @@ pub(super) fn completion(bytes: &[u8]) -> Result<Bytes, ProviderError> {
         }
     }
     let mut message = json!({"role":"assistant","content":text});
-    let finish = if incomplete {
+    if let Some(phase) = phase {
+        message["phase"] = json!(phase);
+    }
+    if !refusal.is_empty() {
+        message["refusal"] = json!(refusal);
+        if text.is_empty() {
+            message["content"] = Value::Null;
+        }
+    }
+    let finish = if incomplete && response["incomplete_details"]["reason"] == "content_filter" {
+        "content_filter"
+    } else if incomplete {
         "length"
     } else if calls.is_empty() {
         "stop"
@@ -181,6 +265,24 @@ mod tests {
         serde_json::from_value(json!({"model":model,"messages":[{"role":"user","content":"List"}],
             "tools":[{"type":"function","function":{"name":"list","parameters":{"type":"object","properties":{}}}}],
             "max_completion_tokens":256})).unwrap()
+    }
+
+    #[test]
+    fn text_parts_and_controls() {
+        let mut req: ChatRequest=serde_json::from_value(json!({"model":"gpt-6.2-sol","messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}],"response_format":null,"temperature":0.5,"top_p":0.25})).unwrap();
+        let body = request(&req).unwrap();
+        assert_eq!(body["input"][0]["content"], "ab");
+        assert_eq!(body["temperature"], 0.5);
+        assert_eq!(body["top_p"], 0.25);
+        assert!(body.get("text").is_none());
+        req.n = Some(2);
+        assert!(matches!(
+            request(&req),
+            Err(ProviderError::UnsupportedField { .. })
+        ));
+        req.n = None;
+        req.stop = Some(json!("stop"));
+        assert!(request(&req).is_err());
     }
 
     #[tokio::test]
