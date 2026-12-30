@@ -6,6 +6,8 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-30
+
 ### Fixed
 
 - Route non-streaming text chats with functions on OpenAI GPT-6.3 Astra and GPT-6.2 Sol through stateless Responses. The gateway still accepts Chat Completions messages. Keep the full assistant message for subsequent tool turns.
@@ -3395,7 +3397,8 @@ This closes every remaining streaming criterion:
 - Docs: error-code reference (`docs/errors.md`), ADR 001 (crate/lib naming),
   and this changelog.
 
-[Unreleased]: https://github.com/qdequele/lumen/compare/v0.17.1...HEAD
+[Unreleased]: https://github.com/qdequele/lumen/compare/v0.17.2...HEAD
+[0.17.2]: https://github.com/qdequele/lumen/compare/v0.17.1...v0.17.2
 [0.17.1]: https://github.com/qdequele/lumen/compare/v0.17.0...v0.17.1
 [0.17.0]: https://github.com/qdequele/lumen/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/qdequele/lumen/compare/v0.15.0...v0.16.0
