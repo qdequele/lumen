@@ -6,6 +6,10 @@ All notable changes to LUMEN are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- Route non-streaming text chats with functions on OpenAI GPT-6.3 Astra and GPT-6.2 Sol through stateless Responses. The gateway still accepts Chat Completions messages. Keep the full assistant message for subsequent tool turns.
+
 ## [0.17.1] - 2026-12-22
 
 First published release of the 0.17 line: 0.17.0 was tagged but never
